@@ -1,0 +1,1208 @@
+"""Dedicated-UID systemd TCB for run-envelope enrollment and finalization.
+
+This module is intended to run only inside the separately deployed
+frontier-tcb.service. It never runs inside a worker unit. The TCB owns the
+systemd transient unit and cgroup directory; the worker is created by the
+native C clone3 launcher and runs under a distinct UID.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import time
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path, PurePosixPath
+from typing import Any, Mapping, Sequence
+
+from cryptography.hazmat.primitives import serialization
+
+from sandbox.run_envelope import (
+    CgroupDirectoryPin,
+    RunEnvelopeAttestationBundle,
+    RunEnvelopeIdentity,
+    RunEnvelopeObservation,
+    build_enrollment_record_digest,
+)
+from sandbox.payload_binding import inspect_sealed_payload_fd
+from sandbox.policy_manifest import build_policy_digest
+
+from sandbox.tcb_ed25519 import (
+    Ed25519Attestation,
+    create_enrollment_signature,
+    create_observation_signature,
+    export_ed25519_public_key,
+    public_key_fingerprint,
+    read_ed25519_private_key_fd,
+    verify_enrollment_signature,
+)
+
+
+_RUN_ID_RE = re.compile(r"run-[0-9a-f]{24}", re.ASCII)
+_INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
+_SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+class TcbBlocked(RuntimeError):
+    """TCB admission or finalization failed closed."""
+
+
+@dataclass(frozen=True)
+class SystemdTcbLimits:
+    # Align fixed unit ceilings with the backend's default cgroup contract.
+    tasks_max: int = 16
+    memory_max_bytes: int = 268435456
+    cpu_quota_percent: int = 100
+    runtime_max_seconds: int = 120
+
+    def validate(self) -> None:
+        for name, value, minimum in (
+            ("tasks_max", self.tasks_max, 1),
+            ("memory_max_bytes", self.memory_max_bytes, 16 * 1024 * 1024),
+            ("cpu_quota_percent", self.cpu_quota_percent, 1),
+            ("runtime_max_seconds", self.runtime_max_seconds, 1),
+        ):
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"{name} must be an exact integer >= {minimum}")
+
+
+@dataclass
+class TcbRunHandle:
+    identity: RunEnvelopeIdentity
+    enrollment_signature: object
+    root_pin: CgroupDirectoryPin
+    parent_pin: CgroupDirectoryPin
+    leaf_fd: int
+    leaf_path: Path
+    root_path: Path
+    unit_policy: Mapping[str, str]
+    enrollment_record_path: Path
+    resource_policy_verified: bool
+    leaf_policy_verified: bool
+    policy_manifest: Mapping[str, Any]
+    closure_premise_verified: bool
+    post_invocation_id: str = ""
+    restart_policy: str = ""
+    n_restarts: int | None = None
+    unit_result: str = ""
+    oom_kill_count: int | None = None
+    finalizer_kill_attributed: bool = False
+
+
+class SystemdTcbController:
+    @staticmethod
+    def _proc_start_time(pid: int) -> str | None:
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError) as exc:
+            raise TcbBlocked("cannot inspect enrolled backend process identity") from exc
+        close = raw.rfind(")")
+        if close < 0:
+            raise TcbBlocked("backend /proc stat record is malformed")
+        fields = raw[close + 2:].split()
+        return fields[19] if len(fields) > 19 else None
+
+    @staticmethod
+    def _current_boot_id() -> str:
+        try:
+            value = Path("/proc/sys/kernel/random/boot_id").read_text(
+                encoding="ascii"
+            ).strip()
+        except (OSError, UnicodeError) as exc:
+            raise TcbBlocked("Linux boot identity is unavailable") from exc
+        return value
+
+    @staticmethod
+    def _mode_allows_worker_write(st: os.stat_result, worker_uid: int, worker_gid: int) -> bool:
+        mode = stat.S_IMODE(st.st_mode)
+        if worker_uid == st.st_uid:
+            return bool(mode & stat.S_IWUSR)
+        if worker_gid == st.st_gid:
+            return bool(mode & stat.S_IWGRP)
+        return bool(mode & stat.S_IWOTH)
+
+    def _verify_worker_dac_containment(
+        self,
+        parent_path: Path,
+        root_path: Path | None = None,
+        leaf_path: Path | None = None,
+    ) -> bool:
+        """Prove worker DAC cannot migrate to any cgroup outside its envelope.
+
+        The clone3 launcher clears supplementary groups before setting the
+        worker UID/GID. Scan the mounted cgroup-v2 tree and fail closed if the
+        worker could write any cgroup directory (create a new child) or any
+        cgroup.procs control file (migrate into an existing cgroup).
+        """
+        if (
+            self.worker_uid <= 0
+            or self.worker_uid == self.backend_uid
+            or self.worker_gid == self.backend_gid
+        ):
+            return False
+        try:
+            cgroup_root = self.cgroup_root.resolve(strict=True)
+            parent = parent_path.resolve(strict=True)
+            if parent != cgroup_root and cgroup_root not in parent.parents:
+                return False
+            if root_path is not None and leaf_path is not None:
+                root = root_path.resolve(strict=True)
+                leaf = leaf_path.resolve(strict=True)
+                if root.parent != parent or leaf.parent != root:
+                    return False
+
+            stack = [cgroup_root]
+            visited: set[tuple[int, int]] = set()
+            while stack:
+                directory = stack.pop()
+                directory_st = directory.stat(follow_symlinks=False)
+                if not stat.S_ISDIR(directory_st.st_mode):
+                    return False
+                inode_key = (directory_st.st_dev, directory_st.st_ino)
+                if inode_key in visited:
+                    return False
+                visited.add(inode_key)
+                if self._mode_allows_worker_write(
+                    directory_st, self.worker_uid, self.worker_gid
+                ):
+                    return False
+
+                control_st = (directory / "cgroup.procs").stat(follow_symlinks=False)
+                if (
+                    not stat.S_ISREG(control_st.st_mode)
+                    or self._mode_allows_worker_write(
+                        control_st, self.worker_uid, self.worker_gid
+                    )
+                ):
+                    return False
+
+                for entry in os.scandir(directory):
+                    if entry.is_symlink():
+                        return False
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+            return True
+        except (OSError, ValueError):
+            return False
+
+    @staticmethod
+    def _read_oom_kill_count(handle: TcbRunHandle) -> int | None:
+        fd = -1
+        try:
+            fd = handle.root_pin.open_child("memory.events", os.O_RDONLY)
+            raw = os.read(fd, 4096).decode("ascii", "strict")
+            values = {}
+            for line in raw.splitlines():
+                fields = line.split()
+                if len(fields) == 2 and fields[1].isdecimal():
+                    values[fields[0]] = int(fields[1], 10)
+            value = values.get("oom_kill")
+            return value if type(value) is int and value >= 0 else None
+        except (OSError, UnicodeError, ValueError):
+            return None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    def _backend_owner_is_live(self, identity: RunEnvelopeIdentity) -> bool:
+        if identity.backend_boot_id != self._current_boot_id():
+            return False
+        start_time = self._proc_start_time(identity.backend_pid)
+        if start_time is None or start_time != identity.backend_start_time:
+            return False
+        try:
+            status = Path(f"/proc/{identity.backend_pid}/status").read_text(
+                encoding="ascii"
+            )
+        except FileNotFoundError:
+            return False
+        except (OSError, UnicodeError) as exc:
+            raise TcbBlocked("cannot verify enrolled backend owner credentials") from exc
+        values = {}
+        for line in status.splitlines():
+            if (
+                line.startswith("Uid:")
+                or line.startswith("Gid:")
+                or line.startswith("State:")
+            ):
+                fields = line.split()
+                if len(fields) >= 2:
+                    values[fields[0][:-1]] = fields[1]
+        if (
+            values.get("Uid") != str(identity.backend_uid)
+            or values.get("Gid") != str(identity.backend_gid)
+            or values.get("State") in (None, "Z", "X")
+        ):
+            return False
+        return True
+
+    """Systemd/cgroup authority hosted by a dedicated, non-root TCB service."""
+
+    def __init__(
+        self,
+        *,
+        tcb_uid: int,
+        tcb_gid: int,
+        worker_uid: int,
+        worker_gid: int,
+        backend_uid: int,
+        backend_gid: int,
+        private_key_path: str | Path,
+        key_id: str,
+        expected_public_key_fingerprint: str,
+        state_dir: str | Path,
+        launcher_path: str | Path,
+        launcher_sha256: str,
+        cgroup_root: str | Path = "/sys/fs/cgroup",
+        systemd_run: str = "/usr/bin/systemd-run",
+        systemctl: str = "/usr/bin/systemctl",
+        limits: SystemdTcbLimits | None = None,
+        command_runner=None,
+    ):
+        if os.getuid() != tcb_uid or os.getgid() != tcb_gid:
+            raise TcbBlocked(
+                f"TCB process identity mismatch: expected uid/gid {tcb_uid}/{tcb_gid}, "
+                f"observed {os.getuid()}/{os.getgid()}"
+            )
+        if worker_uid == tcb_uid or worker_gid == tcb_gid:
+            raise ValueError("worker and TCB must use distinct UID and GID")
+        if backend_uid in (tcb_uid, worker_uid) or backend_gid in (tcb_gid, worker_gid):
+            raise ValueError("backend, TCB and worker must use distinct UID and GID")
+        if not _SHA256_RE.fullmatch(expected_public_key_fingerprint):
+            raise ValueError("expected public-key fingerprint must be SHA-256 hex")
+        if not _SHA256_RE.fullmatch(launcher_sha256):
+            raise ValueError("native launcher SHA-256 pin is malformed")
+        self.tcb_uid = tcb_uid
+        self.tcb_gid = tcb_gid
+        self.worker_uid = worker_uid
+        self.worker_gid = worker_gid
+        self.backend_uid = backend_uid
+        self.backend_gid = backend_gid
+        self.key_id = key_id
+        self.expected_public_key_fingerprint = expected_public_key_fingerprint
+        self.state_dir = Path(state_dir)
+        self.cgroup_root = Path(cgroup_root)
+        self.systemd_run = systemd_run
+        self.systemctl = systemctl
+        self.limits = limits or SystemdTcbLimits()
+        self.limits.validate()
+        self._runner = command_runner or subprocess.run
+        self._runs: dict[str, TcbRunHandle] = {}
+        self._self_cgroup_path = self._read_self_cgroup_path()
+
+        self._validate_private_state_dir()
+        self.private_key_fd = os.open(
+            private_key_path,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        self.private_key = read_ed25519_private_key_fd(
+            self.private_key_fd, expected_uid=tcb_uid
+        )
+        public_key = self.private_key.public_key()
+        self.public_key_raw = export_ed25519_public_key(self.private_key)
+        if public_key_fingerprint(public_key) != expected_public_key_fingerprint:
+            os.close(self.private_key_fd)
+            raise TcbBlocked("private key does not match the out-of-band pinned public-key fingerprint")
+
+        self.launcher_path = Path(launcher_path)
+        self.launcher_fd = self._open_verified_launcher(self.launcher_path, launcher_sha256)
+        self.launcher_sha256 = launcher_sha256
+
+    def _validate_private_state_dir(self) -> None:
+        st = self.state_dir.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != self.tcb_uid:
+            raise TcbBlocked("TCB state directory must be a directory owned by the TCB UID")
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            raise TcbBlocked("TCB state directory mode must be exactly 0700")
+
+    @staticmethod
+    def _hash_fd(fd: int) -> str:
+        digest = hashlib.sha256()
+        offset = 0
+        while True:
+            block = os.pread(fd, 1024 * 1024, offset)
+            if not block:
+                break
+            digest.update(block)
+            offset += len(block)
+        return digest.hexdigest()
+
+    def _open_verified_launcher(self, path: Path, expected_sha256: str) -> int:
+        fd = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
+                raise TcbBlocked("native clone3 launcher must be a root-owned regular file")
+            if stat.S_IMODE(st.st_mode) & 0o022:
+                raise TcbBlocked("native clone3 launcher must not be group/other writable")
+            if self._hash_fd(fd) != expected_sha256:
+                raise TcbBlocked("native clone3 launcher SHA-256 pin mismatch")
+            return fd
+        except Exception:
+            os.close(fd)
+            raise
+
+    def _run(self, argv: Sequence[str], *, check: bool = True, timeout: float = 10.0):
+        result = self._runner(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            timeout=timeout,
+            check=False,
+        )
+        if check and result.returncode != 0:
+            raise TcbBlocked(
+                f"systemd command failed ({result.returncode}): "
+                f"{' '.join(argv)}: {result.stderr.strip()}"
+            )
+        return result
+
+    def _show(self, unit: str, property_name: str, *, check: bool = True) -> str:
+        result = self._run(
+            [self.systemctl, "show", "--property", property_name, "--value", unit],
+            check=check,
+        )
+        return result.stdout.strip()
+
+    @staticmethod
+    def _read_self_cgroup_path() -> str:
+        rows = [
+            line.split(":", 2)[2]
+            for line in Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines()
+            if line.startswith("0::")
+        ]
+        if len(rows) != 1 or not rows[0].startswith("/"):
+            raise TcbBlocked("TCB cannot establish its own unified cgroup membership")
+        return rows[0]
+
+    @property
+    def tcb_authority_present(self) -> bool:
+        if os.getuid() != self.tcb_uid or os.getgid() != self.tcb_gid:
+            return False
+        if any(
+            self._self_cgroup_path == handle.identity.control_group
+            or self._self_cgroup_path.startswith(handle.identity.control_group.rstrip("/") + "/")
+            for handle in self._runs.values()
+        ):
+            return False
+        try:
+            return Path(self.systemctl).is_file()
+        except OSError:
+            return False
+
+    def _unit_name(self, run_id: str) -> str:
+        if type(run_id) is not str or _RUN_ID_RE.fullmatch(run_id) is None:
+            raise ValueError("run_id must be run- followed by 24 lowercase hex characters")
+        return f"frontier-run@{run_id}.service"
+
+    def policy_binding(self) -> dict[str, Any]:
+        """Return the exact TCB-controlled policy fields the backend must bind."""
+        return {
+            "systemd_unit_policy": {
+                "Type": "exec",
+                "Restart": "no",
+                "User": "frontier-backend",
+                "Slice": "system.slice",
+                "Group": "frontier-backend",
+                "Delegate": "yes",
+                "DelegateSubgroup": "init",
+                "KillMode": "control-group",
+                "TimeoutStopUSec": "5s",
+                "TasksMax": str(self.limits.tasks_max),
+                "MemoryMax": str(self.limits.memory_max_bytes),
+                "RuntimeMaxUSec": "2min",
+                "OOMPolicy": "kill",
+            },
+            "tcb_execution": {
+                "worker_uid": self.worker_uid,
+                "worker_gid": self.worker_gid,
+                "backend_uid": self.backend_uid,
+                "backend_gid": self.backend_gid,
+                "launcher_path": str(self.launcher_path),
+                "launcher_sha256": self.launcher_sha256,
+            },
+        }
+
+    def _canonical_policy_digest(self, policy_manifest: Mapping[str, Any]) -> tuple[str, dict[str, str]]:
+        if not isinstance(policy_manifest, Mapping):
+            raise ValueError("policy_manifest must be a mapping")
+        binding = self.policy_binding()
+        for key, expected in binding.items():
+            if policy_manifest.get(key) != expected:
+                raise TcbBlocked(f"backend policy manifest does not match TCB-controlled {key}")
+        payload_binding = policy_manifest.get("payload_binding")
+        if not isinstance(payload_binding, Mapping) or payload_binding.get("schema") != "frontier-payload-binding-v1":
+            raise TcbBlocked("policy manifest omitted the sealed payload binding")
+        for name in ("source_sha256", "input_sha256", "payload_sha256"):
+            if type(payload_binding.get(name)) is not str or not _SHA256_RE.fullmatch(payload_binding[name]):
+                raise TcbBlocked(f"payload binding {name} is malformed")
+        for name in ("source_size", "input_size", "payload_size"):
+            if type(payload_binding.get(name)) is not int or payload_binding[name] < 0:
+                raise TcbBlocked(f"payload binding {name} is malformed")
+        owner = policy_manifest.get("backend_owner")
+        if not isinstance(owner, Mapping) or set(owner) != {
+            "pid", "uid", "gid", "process_start_time", "boot_id"
+        }:
+            raise TcbBlocked("policy manifest omitted the backend owner binding")
+        return build_policy_digest(policy_manifest), dict(binding["systemd_unit_policy"])
+
+
+    def _persist_enrollment(
+        self, identity: RunEnvelopeIdentity, signature: object,
+        policy_manifest: Mapping[str, Any],
+    ) -> Path:
+        target = self.state_dir / f"{identity.run_id}.enrollment.json"
+        payload = json.dumps(
+            {
+                "schema": "frontier-tcb-enrollment-v1",
+                "identity": asdict(identity),
+                "signature": asdict(signature),
+                "public_key_fingerprint": self.expected_public_key_fingerprint,
+                "policy_manifest": dict(policy_manifest),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        fd = os.open(
+            target,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+            0o400,
+        )
+        try:
+            os.fchown(fd, self.tcb_uid, self.tcb_gid)
+            if os.write(fd, payload) != len(payload):
+                raise OSError("short write persisting TCB enrollment")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        dir_fd = os.open(self.state_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        return target
+
+    def _verify_enrollment_record(self, handle: TcbRunHandle) -> bool:
+        try:
+            fd = os.open(
+                handle.enrollment_record_path,
+                os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
+        except OSError:
+            return False
+        try:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_uid != self.tcb_uid
+                or stat.S_IMODE(st.st_mode) != 0o400
+                or st.st_nlink != 1
+                or st.st_size > 65536
+            ):
+                return False
+            raw = os.pread(fd, st.st_size, 0)
+            if len(raw) != st.st_size:
+                return False
+        finally:
+            os.close(fd)
+        try:
+            record = json.loads(raw.decode("utf-8", "strict"))
+            if record.get("schema") != "frontier-tcb-enrollment-v1":
+                return False
+            if record.get("identity") != asdict(handle.identity):
+                return False
+            if record.get("public_key_fingerprint") != self.expected_public_key_fingerprint:
+                return False
+            policy_manifest = record.get("policy_manifest")
+            if not isinstance(policy_manifest, Mapping):
+                return False
+            if build_policy_digest(policy_manifest) != handle.identity.policy_digest:
+                return False
+            signature_data = record.get("signature", {})
+            signature = Ed25519Attestation(
+                algorithm=signature_data["algorithm"],
+                key_id=signature_data["key_id"],
+                signature_b64=signature_data["signature_b64"],
+            )
+            return verify_enrollment_signature(
+                handle.identity,
+                signature,
+                public_key=self.private_key.public_key(),
+                expected_key_id=self.key_id,
+            )
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            return False
+
+    def recover_orphaned_runs(self) -> tuple[str, ...]:
+        """Compatibility wrapper for identity-checked startup recovery."""
+        return tuple(
+            item["unit_name"] for item in self.recover_startup_orphans()
+        )
+
+    def begin_run(
+        self, *, run_id: str, policy_manifest: Mapping[str, Any],
+        payload_fd: int, peer_pid: int, peer_uid: int, peer_gid: int,
+    ) -> TcbRunHandle:
+        if not self.tcb_authority_present:
+            raise TcbBlocked("external TCB authority is absent")
+        if run_id in self._runs:
+            raise TcbBlocked("run_id is already enrolled in this TCB process")
+        unit = self._unit_name(run_id)
+        policy_digest, unit_policy = self._canonical_policy_digest(policy_manifest)
+        owner = policy_manifest["backend_owner"]
+        if (
+            type(peer_pid) is not int or peer_pid <= 0
+            or peer_uid != self.backend_uid or peer_gid != self.backend_gid
+            or owner.get("pid") != peer_pid
+            or owner.get("uid") != peer_uid
+            or owner.get("gid") != peer_gid
+            or owner.get("boot_id") != self._current_boot_id()
+            or owner.get("process_start_time") != self._proc_start_time(peer_pid)
+        ):
+            raise TcbBlocked("backend owner binding does not match authenticated SO_PEERCRED/process identity")
+        try:
+            payload = inspect_sealed_payload_fd(payload_fd, policy_manifest["payload_binding"])
+        except (OSError, ValueError, TypeError) as exc:
+            raise TcbBlocked(f"sealed payload verification failed: {exc}") from exc
+        # Use a root-installed template unit, not StartTransientUnit.
+        # systemd's StartTransientUnit polkit check does not reliably include
+        # unit/verb details, so it cannot be narrowly authorized by our rule.
+        # systemctl start on a preinstalled template carries the exact instance
+        # name and "start" verb to polkit, allowing a strict run-ID allowlist.
+        argv = [self.systemctl, "start", unit]
+        self._run(argv, check=True, timeout=15.0)
+        deadline = time.monotonic() + 10.0
+        invocation_id = ""
+        control_group = ""
+        while time.monotonic() < deadline:
+            invocation_id = self._show(unit, "InvocationID", check=False)
+            control_group = self._show(unit, "ControlGroup", check=False)
+            active_state = self._show(unit, "ActiveState", check=False)
+            if _INVOCATION_ID_RE.fullmatch(invocation_id) and control_group.startswith("/") and active_state == "active":
+                break
+            time.sleep(0.05)
+        else:
+            self._run([self.systemctl, "stop", unit], check=False)
+            raise TcbBlocked("systemd unit did not reach active state with a valid InvocationID")
+
+        control_path = PurePosixPath(control_group)
+        if control_path.name != unit or control_path.parent.as_posix() != "/system.slice":
+            self._run([self.systemctl, "stop", unit], check=False)
+            raise TcbBlocked(f"unexpected systemd ControlGroup path: {control_group!r}")
+        root_path = self.cgroup_root / control_group.lstrip("/")
+        parent_path = root_path.parent
+        root_pin = None
+        parent_pin = None
+        leaf_fd = -1
+        try:
+            root_pin = CgroupDirectoryPin.open(root_path)
+            parent_pin = CgroupDirectoryPin.open(parent_path)
+            leaf_path = root_path / "init"
+            leaf_fd = os.open(
+                leaf_path,
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_CLOEXEC", 0),
+            )
+            leaf_st = os.fstat(leaf_fd)
+            procs_st = os.stat("cgroup.procs", dir_fd=leaf_fd, follow_symlinks=False)
+            if (
+                leaf_st.st_uid != self.backend_uid
+                or leaf_st.st_gid != self.backend_gid
+                or procs_st.st_uid != self.backend_uid
+                or procs_st.st_gid != self.backend_gid
+                or not (stat.S_IMODE(procs_st.st_mode) & stat.S_IWUSR)
+                or (stat.S_IMODE(procs_st.st_mode) & (stat.S_IWGRP | stat.S_IWOTH))
+            ):
+                raise TcbBlocked(
+                    "systemd cgroup leaf must be writable only by the trusted backend UID"
+                )
+            from sandbox.clone3_enrollment import validate_clone3_target
+            validate_clone3_target(leaf_fd)
+            root_type = (root_path / "cgroup.type").read_text(encoding="ascii").strip()
+            if root_type != "domain":
+                raise TcbBlocked(f"systemd unit root is not a domain cgroup: {root_type!r}")
+            observed_properties = {
+                name: self._show(unit, name, check=False)
+                for name in unit_policy
+            }
+            resource_policy_verified = all(
+                observed_properties[name] == expected
+                for name, expected in unit_policy.items()
+            )
+            # Keep the run enrolled but record an unverified resource policy.
+            # The evaluator will return INCOMPLETE; never infer enforcement.
+            root_st = os.fstat(root_pin.fd)
+            parent_st = os.fstat(parent_pin.fd)
+            identity0 = RunEnvelopeIdentity(
+                run_id=run_id,
+                unit_name=unit,
+                invocation_id=invocation_id,
+                control_group=control_group,
+                cgroup_dev=root_st.st_dev,
+                cgroup_ino=root_st.st_ino,
+                delegated_parent=control_path.parent.as_posix(),
+                parent_dev=parent_st.st_dev,
+                parent_ino=parent_st.st_ino,
+                cgroup_type=root_type,
+                policy_digest=policy_digest,
+                payload_digest=payload["payload_digest"],
+                backend_pid=peer_pid,
+                backend_uid=peer_uid,
+                backend_gid=peer_gid,
+                backend_start_time=str(owner["process_start_time"]),
+                backend_boot_id=str(owner["boot_id"]),
+                enrollment_record_digest="0" * 64,
+            )
+            identity = replace(
+                identity0,
+                enrollment_record_digest=build_enrollment_record_digest(identity0),
+            )
+            signature = create_enrollment_signature(
+                identity,
+                private_key=self.private_key,
+                key_id=self.key_id,
+            )
+            record_path = self._persist_enrollment(identity, signature, policy_manifest)
+            handle = TcbRunHandle(
+                identity=identity,
+                enrollment_signature=signature,
+                root_pin=root_pin,
+                parent_pin=parent_pin,
+                leaf_fd=leaf_fd,
+                leaf_path=leaf_path,
+                root_path=root_path,
+                unit_policy=unit_policy,
+                enrollment_record_path=record_path,
+                resource_policy_verified=resource_policy_verified,
+                leaf_policy_verified=False,
+                policy_manifest=dict(policy_manifest),
+                closure_premise_verified=self._verify_worker_dac_containment(
+                    parent_path, root_path, leaf_path
+                ),
+            )
+            if not handle.closure_premise_verified:
+                raise TcbBlocked(
+                    "worker DAC containment closure premise could not be verified"
+                )
+            self._runs[run_id] = handle
+            return handle
+        except Exception:
+            if leaf_fd >= 0:
+                os.close(leaf_fd)
+            if root_pin is not None:
+                root_pin.close()
+            if parent_pin is not None:
+                parent_pin.close()
+            self._run([self.systemctl, "stop", unit], check=False)
+            raise
+
+    def recover_startup_orphans(self, *, timeout_seconds: float = 10.0) -> list[dict[str, str]]:
+        """Adopt runs with a live signed backend owner; stop only proven orphans."""
+        if type(timeout_seconds) not in (int, float) or timeout_seconds <= 0:
+            raise ValueError("startup recovery timeout must be positive")
+        system_slice = self.cgroup_root / "system.slice"
+        slice_st = system_slice.lstat()
+        if not stat.S_ISDIR(slice_st.st_mode):
+            raise TcbBlocked("system.slice cgroup path is not a real directory")
+
+        recovered: list[dict[str, str]] = []
+        candidates = sorted(
+            path for path in system_slice.iterdir()
+            if re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\.service", path.name, re.ASCII)
+        )
+        for root_path in candidates:
+            root_lstat = root_path.lstat()
+            if not stat.S_ISDIR(root_lstat.st_mode):
+                raise TcbBlocked(f"refusing non-directory startup orphan: {root_path.name}")
+            match = re.fullmatch(r"frontier-run@(run-[0-9a-f]{24})\.service", root_path.name, re.ASCII)
+            if match is None:
+                raise TcbBlocked("startup candidate unit name is not a canonical run instance")
+            run_id = match.group(1)
+            unit_name = root_path.name
+            expected_control_group = f"/system.slice/{unit_name}"
+            invocation_id = self._show(unit_name, "InvocationID", check=False)
+            control_group = self._show(unit_name, "ControlGroup", check=False)
+            if (
+                not _INVOCATION_ID_RE.fullmatch(invocation_id)
+                or control_group != expected_control_group
+            ):
+                raise TcbBlocked(
+                    f"startup unit identity is ambiguous for {unit_name}: "
+                    f"InvocationID={invocation_id!r} ControlGroup={control_group!r}"
+                )
+
+            record_path = self.state_dir / f"{run_id}.enrollment.json"
+            try:
+                fd = os.open(
+                    record_path,
+                    os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                )
+            except FileNotFoundError as exc:
+                raise TcbBlocked(
+                    f"startup unit {unit_name} has no enrollment record; quarantined without stop"
+                ) from exc
+            try:
+                st = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or st.st_uid != self.tcb_uid
+                    or stat.S_IMODE(st.st_mode) != 0o400
+                    or st.st_nlink != 1
+                    or st.st_size > 1024 * 1024
+                ):
+                    raise TcbBlocked("startup enrollment record metadata is invalid")
+                raw = os.pread(fd, st.st_size, 0)
+                if len(raw) != st.st_size:
+                    raise TcbBlocked("startup enrollment record read was short")
+            finally:
+                os.close(fd)
+
+            try:
+                record = json.loads(raw.decode("utf-8", "strict"))
+                identity = RunEnvelopeIdentity(**record["identity"])
+                signature_data = record["signature"]
+                signature = Ed25519Attestation(
+                    algorithm=signature_data["algorithm"],
+                    key_id=signature_data["key_id"],
+                    signature_b64=signature_data["signature_b64"],
+                )
+                policy_manifest = record["policy_manifest"]
+            except (ValueError, TypeError, KeyError, UnicodeError) as exc:
+                raise TcbBlocked("startup enrollment record is malformed; quarantined") from exc
+            identity.validate()
+            if (
+                record.get("schema") != "frontier-tcb-enrollment-v1"
+                or record.get("public_key_fingerprint") != self.expected_public_key_fingerprint
+                or identity.run_id != run_id
+                or identity.unit_name != unit_name
+                or identity.invocation_id != invocation_id
+                or identity.control_group != control_group
+                or identity.delegated_parent != "/system.slice"
+                or not isinstance(policy_manifest, Mapping)
+                or build_policy_digest(policy_manifest) != identity.policy_digest
+                or policy_manifest.get("payload_binding", {}).get("payload_sha256") != identity.payload_digest
+                or policy_manifest.get("backend_owner", {}).get("pid") != identity.backend_pid
+                or policy_manifest.get("backend_owner", {}).get("uid") != identity.backend_uid
+                or policy_manifest.get("backend_owner", {}).get("gid") != identity.backend_gid
+                or policy_manifest.get("backend_owner", {}).get("process_start_time") != identity.backend_start_time
+                or policy_manifest.get("backend_owner", {}).get("boot_id") != identity.backend_boot_id
+                or not verify_enrollment_signature(
+                    identity,
+                    signature,
+                    public_key=self.private_key.public_key(),
+                    expected_key_id=self.key_id,
+                )
+            ):
+                raise TcbBlocked("startup enrollment signature/policy/owner binding mismatch; quarantined")
+
+            root_pin = CgroupDirectoryPin.open(root_path)
+            parent_pin = CgroupDirectoryPin.open(system_slice)
+            leaf_fd = -1
+            adopted = False
+            handle = None
+            try:
+                if (root_pin.device, root_pin.inode) != (identity.cgroup_dev, identity.cgroup_ino):
+                    raise TcbBlocked("startup unit cgroup inode differs from signed enrollment")
+                if (parent_pin.device, parent_pin.inode) != (identity.parent_dev, identity.parent_ino):
+                    raise TcbBlocked("startup delegated-parent inode differs from signed enrollment")
+                leaf_path = root_path / "init"
+                leaf_fd = os.open(
+                    leaf_path,
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+                )
+                unit_policy = policy_manifest.get("systemd_unit_policy")
+                if not isinstance(unit_policy, Mapping):
+                    raise TcbBlocked("persisted policy omitted systemd unit properties")
+                unit_policy = {str(k): str(v) for k, v in unit_policy.items()}
+                systemd_policy_ok = all(
+                    self._show(unit_name, name, check=False) == expected
+                    for name, expected in unit_policy.items()
+                )
+                handle = TcbRunHandle(
+                    identity=identity,
+                    enrollment_signature=signature,
+                    root_pin=root_pin,
+                    parent_pin=parent_pin,
+                    leaf_fd=leaf_fd,
+                    leaf_path=leaf_path,
+                    root_path=root_path,
+                    unit_policy=unit_policy,
+                    enrollment_record_path=record_path,
+                    resource_policy_verified=systemd_policy_ok,
+                    leaf_policy_verified=False,
+                    policy_manifest=dict(policy_manifest),
+                )
+                self._runs[run_id] = handle
+                prelaunch = self.verify_prelaunch_policy(handle)
+                if systemd_policy_ok is not True or prelaunch.get("verified") is not True:
+                    raise TcbBlocked("adopted run no longer satisfies TCB resource policy")
+                if self._backend_owner_is_live(identity):
+                    adopted = True
+                    recovered.append({
+                        "run_id": run_id,
+                        "unit_name": unit_name,
+                        "status": "ADOPTED_LIVE_OWNER",
+                    })
+                    continue
+
+                self.stop_exact_invocation(identity, timeout_seconds)
+                deadline = time.monotonic() + timeout_seconds
+                removed = False
+                while time.monotonic() < deadline:
+                    try:
+                        current = os.stat(
+                            root_path.name,
+                            dir_fd=parent_pin.fd,
+                            follow_symlinks=False,
+                        )
+                        if (current.st_dev, current.st_ino) != (
+                            root_pin.device, root_pin.inode
+                        ):
+                            raise TcbBlocked("startup orphan path was replaced during stop")
+                    except FileNotFoundError:
+                        removed = True
+                        break
+                    time.sleep(0.02)
+                if not removed:
+                    raise TcbBlocked(f"startup orphan cgroup remains after StopUnit: {unit_name}")
+                recovered.append({
+                    "run_id": run_id,
+                    "unit_name": unit_name,
+                    "status": "TERMINATED_ORPHANED_ENROLLED",
+                })
+            finally:
+                if not adopted:
+                    self._runs.pop(run_id, None)
+                    if handle is not None:
+                        if handle.leaf_fd >= 0:
+                            os.close(handle.leaf_fd)
+                            handle.leaf_fd = -1
+                        handle.root_pin.close()
+                        handle.parent_pin.close()
+                    else:
+                        if leaf_fd >= 0:
+                            os.close(leaf_fd)
+                        root_pin.close()
+                        parent_pin.close()
+        return recovered
+
+    def verify_prelaunch_policy(self, handle: TcbRunHandle) -> Mapping[str, Any]:
+        """Revalidate signed systemd policy and unit-root cgroup limits.
+
+        The delegated init subgroup is only a clone3 placement target. Resource
+        controls are owned by the systemd unit root and are never written by
+        the backend. This check is repeated before admission, after daemon
+        recovery, and immediately before stopping the run.
+        """
+        if self._runs.get(handle.identity.run_id) is not handle:
+            raise TcbBlocked("run handle is not owned by this TCB process")
+        if not handle.root_pin.matches_current_path():
+            raise TcbBlocked("unit cgroup root changed before policy verification")
+
+        leaf_stat = os.fstat(handle.leaf_fd)
+        leaf_path_stat = os.stat(handle.leaf_path, follow_symlinks=False)
+        if (leaf_stat.st_dev, leaf_stat.st_ino) != (leaf_path_stat.st_dev, leaf_path_stat.st_ino):
+            raise TcbBlocked("delegated cgroup leaf FD no longer matches its path")
+
+        expected_unit_policy = handle.unit_policy
+        if not isinstance(expected_unit_policy, Mapping) or not expected_unit_policy:
+            raise TcbBlocked("enrolled run omitted the signed systemd unit policy")
+        observed_unit_policy = {
+            name: self._show(handle.identity.unit_name, name, check=False)
+            for name in expected_unit_policy
+        }
+        unit_policy_verified = all(
+            observed_unit_policy[name] == expected
+            for name, expected in expected_unit_policy.items()
+        )
+
+        controls = handle.policy_manifest.get("cgroup_controllers")
+        if not isinstance(controls, Mapping):
+            raise TcbBlocked("policy manifest omitted cgroup controller contract")
+        cpu = controls.get("cpu.max")
+        if not isinstance(cpu, Mapping):
+            raise TcbBlocked("policy manifest cpu.max contract is malformed")
+        integer_values = (
+            controls.get("memory.max"),
+            controls.get("pids.max"),
+            cpu.get("quota_us"),
+            cpu.get("period_us"),
+        )
+        if any(type(value) is not int or value <= 0 for value in integer_values):
+            raise TcbBlocked("policy manifest contains malformed or non-positive cgroup limits")
+        if controls.get("memory.oom.group") is not True:
+            raise TcbBlocked("policy manifest requires memory.oom.group")
+
+        requested = {
+            "memory.max": integer_values[0],
+            "pids.max": integer_values[1],
+            "cpu_quota_us": integer_values[2],
+            "cpu_period_us": integer_values[3],
+        }
+        observed: dict[str, str] = {}
+        for name in ("memory.max", "pids.max", "cpu.max", "memory.oom.group"):
+            fd = os.open(
+                name,
+                os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=handle.root_pin.fd,
+            )
+            try:
+                observed[name] = os.read(fd, 4096).decode("ascii", "strict").strip()
+            finally:
+                os.close(fd)
+
+        try:
+            memory_value = int(observed["memory.max"], 10)
+            pids_value = int(observed["pids.max"], 10)
+            quota_value, period_value = (int(v, 10) for v in observed["cpu.max"].split())
+            controls_verified = (
+                0 < memory_value <= self.limits.memory_max_bytes
+                and 0 < pids_value <= self.limits.tasks_max
+                and quota_value > 0
+                and period_value > 0
+                and quota_value * 100 <= period_value * self.limits.cpu_quota_percent
+                and observed["memory.oom.group"] == "1"
+                and memory_value <= requested["memory.max"]
+                and pids_value <= requested["pids.max"]
+                and quota_value * requested["cpu_period_us"]
+                <= requested["cpu_quota_us"] * period_value
+            )
+        except (ValueError, TypeError):
+            controls_verified = False
+
+        # Verification is cumulative: a later good read cannot retroactively
+        # certify a run after an earlier policy drift was observed.
+        handle.leaf_policy_verified = controls_verified
+        handle.resource_policy_verified = (
+            handle.resource_policy_verified and unit_policy_verified and controls_verified
+        )
+        return {
+            "verified": handle.resource_policy_verified,
+            "systemd_unit_policy_verified": unit_policy_verified,
+            "cgroup_controls_verified": controls_verified,
+            "within_tcb_ceiling": controls_verified,
+            "no_more_permissive_than_requested": controls_verified,
+            "authority": "systemd-unit-cgroup-root",
+            "expected_unit_policy": dict(expected_unit_policy),
+            "observed_unit_policy": observed_unit_policy,
+            "expected": {
+                "memory.max_at_most": requested["memory.max"],
+                "pids.max_at_most": requested["pids.max"],
+                "cpu.max_at_most": (requested["cpu_quota_us"], requested["cpu_period_us"]),
+                "memory.oom.group": "1",
+            },
+            "observed": observed,
+        }
+
+    def stop_exact_invocation(self, identity: RunEnvelopeIdentity, timeout_seconds: float) -> None:
+        handle = self._runs.get(identity.run_id)
+        if handle is None or handle.identity != identity:
+            raise TcbBlocked("run identity is not owned by this TCB process")
+        live_invocation = self._show(identity.unit_name, "InvocationID", check=False)
+        live_control_group = self._show(identity.unit_name, "ControlGroup", check=False)
+        if live_invocation != identity.invocation_id or live_control_group != identity.control_group:
+            raise TcbBlocked("systemd unit name was reused or InvocationID/ControlGroup changed")
+        if not handle.root_pin.matches_current_path():
+            raise TcbBlocked("pinned unit cgroup root no longer matches its enrolled path")
+        # Re-check signed unit properties and live cgroup controls immediately
+        # before stopping. Drift is attested as incomplete, but the exact
+        # enrolled unit is still stopped to contain the worker.
+        try:
+            pre_stop_policy = self.verify_prelaunch_policy(handle)
+            if pre_stop_policy.get("verified") is not True:
+                handle.resource_policy_verified = False
+        except Exception:
+            handle.resource_policy_verified = False
+            handle.leaf_policy_verified = False
+        # Snapshot OOM attribution while the pinned cgroup root is still
+        # addressable. OOMPolicy=kill may have killed the worker before this
+        # finalizer; never credit that death to the TCB stop operation.
+        oom_before = self._read_oom_kill_count(handle)
+        restart_before = self._show(identity.unit_name, "Restart", check=False)
+        if restart_before != "no":
+            handle.resource_policy_verified = False
+        # The TCB does not receive cgroupfs write authority. systemd's
+        # KillMode=control-group is the delegated whole-subtree termination
+        # primitive; the pinned root removal below is the kernel-backed proof.
+        self._run([self.systemctl, "stop", identity.unit_name], check=True, timeout=timeout_seconds + 5.0)
+        post_invocation = self._show(identity.unit_name, "InvocationID", check=False)
+        post_control_group = self._show(identity.unit_name, "ControlGroup", check=False)
+        if post_invocation != identity.invocation_id:
+            raise TcbBlocked("unit InvocationID is unavailable or changed during StopUnit")
+        if post_control_group != identity.control_group:
+            raise TcbBlocked("unit ControlGroup is unavailable or changed during StopUnit")
+        handle.post_invocation_id = post_invocation
+        handle.restart_policy = self._show(identity.unit_name, "Restart", check=False)
+        restarts_raw = self._show(identity.unit_name, "NRestarts", check=False)
+        handle.n_restarts = (
+            int(restarts_raw, 10) if restarts_raw.isdecimal() else None
+        )
+        handle.unit_result = self._show(identity.unit_name, "Result", check=False)
+        oom_after = self._read_oom_kill_count(handle)
+        known_oom_counts = [value for value in (oom_before, oom_after) if value is not None]
+        handle.oom_kill_count = max(known_oom_counts) if known_oom_counts else None
+        handle.finalizer_kill_attributed = (
+            handle.oom_kill_count == 0
+            and handle.unit_result == "signal"
+        )
+        if handle.restart_policy != "no" or handle.n_restarts != 0:
+            handle.resource_policy_verified = False
+
+    def observe_after_stop(self, identity: RunEnvelopeIdentity) -> RunEnvelopeObservation:
+        handle = self._runs.get(identity.run_id)
+        if handle is None or handle.identity != identity:
+            raise TcbBlocked("run identity is not owned by this TCB process")
+        root_st = os.fstat(handle.root_pin.fd)
+        parent_st = os.fstat(handle.parent_pin.fd)
+        identity_ok = (
+            root_st.st_dev == identity.cgroup_dev
+            and root_st.st_ino == identity.cgroup_ino
+            and parent_st.st_dev == identity.parent_dev
+            and parent_st.st_ino == identity.parent_ino
+        )
+        removed = False
+        try:
+            os.stat(handle.root_path.name, dir_fd=handle.parent_pin.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            removed = True
+        except OSError:
+            removed = False
+        unit_active = self._show(identity.unit_name, "ActiveState", check=False)
+        unit_sub = self._show(identity.unit_name, "SubState", check=False)
+        invocation_current = self._show(identity.unit_name, "InvocationID", check=False)
+        control_group_current = self._show(identity.unit_name, "ControlGroup", check=False)
+        restart_policy = self._show(identity.unit_name, "Restart", check=False)
+        restarts_raw = self._show(identity.unit_name, "NRestarts", check=False)
+        n_restarts = int(restarts_raw, 10) if restarts_raw.isdecimal() else None
+        unit_result = self._show(identity.unit_name, "Result", check=False)
+        # Unit GC is not evidence of identity continuity. Missing InvocationID,
+        # ControlGroup, Result or restart counters makes this observation incomplete.
+        inactive = unit_active == "inactive"
+        dead = unit_sub == "dead"
+        resource_policy_verified = handle.resource_policy_verified
+        enrollment_verified = self._verify_enrollment_record(handle)
+        confinement_policy_preserved = all((
+            resource_policy_verified is True,
+            handle.leaf_policy_verified is True,
+            enrollment_verified is True,
+            identity_ok is True,
+            removed is True,
+            inactive is True,
+            dead is True,
+            invocation_current == identity.invocation_id,
+            control_group_current == identity.control_group,
+            restart_policy == "no",
+            n_restarts == 0,
+            bool(unit_result),
+            type(handle.oom_kill_count) is int and handle.oom_kill_count >= 0,
+        ))
+        return RunEnvelopeObservation(
+            unit_name=identity.unit_name,
+            invocation_id=identity.invocation_id,
+            control_group=identity.control_group,
+            cgroup_dev=identity.cgroup_dev,
+            cgroup_ino=identity.cgroup_ino,
+            cgroup_type=identity.cgroup_type,
+            delegated_parent=identity.delegated_parent,
+            parent_dev=identity.parent_dev,
+            parent_ino=identity.parent_ino,
+            policy_digest=identity.policy_digest,
+            enrollment_record_digest=identity.enrollment_record_digest,
+            cgroup_dirfd_pinned=True,
+            enrollment_record_verified=enrollment_verified,
+            tcb_authority_present=self.tcb_authority_present,
+            active_state="inactive" if inactive else unit_active,
+            sub_state="dead" if dead else unit_sub,
+            populated=None if removed else True,
+            process_enumeration_complete=removed,
+            process_set_empty=removed,
+            resource_policy_verified=resource_policy_verified,
+            confinement_policy_preserved=confinement_policy_preserved,
+            observer_authoritative=self.tcb_authority_present,
+            dac_containment_verified=(
+                handle.closure_premise_verified
+                and self._verify_worker_dac_containment(handle.parent_pin.path)
+            ),
+            invocation_id_current=invocation_current,
+            restart_policy=restart_policy,
+            n_restarts=n_restarts,
+            unit_result=unit_result,
+            oom_kill_count=handle.oom_kill_count,
+            finalizer_kill_attributed=handle.finalizer_kill_attributed,
+            subtree_kill_requested=True,
+            cgroup_root_removed=removed,
+            cgroup_root_identity_verified=identity_ok,
+            subtree_removal_evidence_verified=removed and identity_ok,
+        )
+
+    def attest_after_stop(
+        self, identity: RunEnvelopeIdentity, observation: RunEnvelopeObservation
+    ) -> RunEnvelopeAttestationBundle:
+        handle = self._runs.get(identity.run_id)
+        if handle is None or handle.identity != identity:
+            raise TcbBlocked("cannot attest an identity not enrolled by this TCB")
+        enrollment = handle.enrollment_signature
+        observation_signature = create_observation_signature(
+            identity,
+            observation,
+            private_key=self.private_key,
+            key_id=self.key_id,
+        )
+        return RunEnvelopeAttestationBundle(
+            enrollment_signature=enrollment,
+            observation_signature=observation_signature,
+            public_key=self.public_key_raw,
+            key_id=self.key_id,
+        )
+
+    def finalize(self, handle: TcbRunHandle, *, expected_public_key_fingerprint: str):
+        from sandbox.run_envelope import finalize_run_envelope
+        return finalize_run_envelope(
+            self,
+            handle.identity,
+            expected_public_key_fingerprint=expected_public_key_fingerprint,
+        )
+
+    def close_run(self, handle: TcbRunHandle) -> None:
+        if handle.leaf_fd >= 0:
+            os.close(handle.leaf_fd)
+            handle.leaf_fd = -1
+        handle.root_pin.close()
+        handle.parent_pin.close()
+        self._runs.pop(handle.identity.run_id, None)
+
+    def close(self) -> None:
+        """Close daemon-local descriptors without terminating enrolled runs.
+
+        A TCB daemon restart must not be interpreted as worker cancellation.
+        Durable signed enrollment records and systemd-owned units survive this
+        process; the next daemon instance authenticates each owner and adopts
+        live runs or stops only owners proven dead.
+        """
+        for handle in list(self._runs.values()):
+            self.close_run(handle)
+        for name in ("launcher_fd", "private_key_fd"):
+            fd = getattr(self, name, -1)
+            if type(fd) is int and fd >= 0:
+                os.close(fd)
+                setattr(self, name, -1)
