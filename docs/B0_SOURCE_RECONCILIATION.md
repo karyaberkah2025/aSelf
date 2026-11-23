@@ -124,7 +124,7 @@ Reported `dongOw` branches:
 Important reported SHAs:
 - `aSELF-/main`: `766edf769e2184e4764667fe20d0a9751478b8d7`
 - candidate strict-lifecycle baseline: `8e05037b04dc96827fdf19ad36a89e59760a4ef4`
-- `dongOw/main`: `ba8049e413ebdc92b73ba0e1fcf8f8d0441848dec` (one recap records a nearby differing SHA; verify exact object from GitHub before use)
+- `dongOw/main`: conflicting SHA values appear in historical recap records; exact object ID is intentionally unresolved pending live GitHub lookup.
 - RT90 branch tip: `46d70f2ecd70ca17333926235b58449089773fdc`
 
 These are source-recovery pointers only. They are not objects in the new `aSelf` repository.
