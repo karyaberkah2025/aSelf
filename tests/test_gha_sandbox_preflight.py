@@ -58,6 +58,7 @@ def _configure(monkeypatch, tmp_path, backend):
         lambda *args, **kwargs: backend,
     )
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
     monkeypatch.setenv("GITHUB_SHA", "a" * 40)
     monkeypatch.setenv("GITHUB_RUN_ID", "123456789")
     monkeypatch.setenv("GITHUB_OUTPUT", str(output_file))
@@ -230,3 +231,16 @@ def test_missing_preflight_json_is_blocked_and_exits_nonzero(monkeypatch, tmp_pa
     _assert_failure_artifact(path, output_file)
     report = json.loads(path.read_text(encoding="utf-8"))
     assert report["failure"]["type"] == "FileNotFoundError"
+
+
+def test_main_refuses_non_github_context_before_creating_evidence(monkeypatch, tmp_path):
+    monkeypatch.setattr(preflight_module, "REPO_ROOT", tmp_path)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_WORKSPACE", raising=False)
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+
+    result = preflight_module.main()
+
+    assert result == 2
+    assert not (tmp_path / "evidence").exists()
