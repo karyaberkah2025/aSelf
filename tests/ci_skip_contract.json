@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "purpose": "Declare environment-gated lifecycle tests as visible skips, never as passes.",
+  "expected_skip_groups": [
+    {
+      "module": "test_lifecycle_exit_signal",
+      "count": 3,
+      "reason_contains": "FRONTIER_CGROUP_PARENT is not set"
+    },
+    {
+      "module": "test_lifecycle_fd_pinning",
+      "count": 2,
+      "reason_contains": "FRONTIER_CGROUP_PARENT is not set"
+    },
+    {
+      "module": "test_lifecycle_full",
+      "count": 1,
+      "reason_contains": "full strict prerequisites unavailable"
+    },
+    {
+      "module": "test_lifecycle_primitive",
+      "count": 1,
+      "reason_contains": "FRONTIER_CGROUP_PARENT is not set"
+    },
+    {
+      "module": "test_lifecycle_resource_enforcement",
+      "count": 3,
+      "reason_contains": "FRONTIER_CGROUP_PARENT is not set"
+    }
+  ],
+  "total_expected_skips": 10
+}
