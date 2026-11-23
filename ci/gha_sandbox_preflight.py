@@ -17,6 +17,27 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+
+def _github_actions_context_error() -> str | None:
+    """Refuse host probes and evidence writes outside the checked-out GHA job."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return "GITHUB_ACTIONS is not exactly 'true'"
+    workspace = os.environ.get("GITHUB_WORKSPACE", "")
+    if not workspace:
+        return "GITHUB_WORKSPACE is missing"
+    try:
+        if Path(workspace).resolve() != REPO_ROOT.resolve():
+            return "GITHUB_WORKSPACE does not resolve to the repository root"
+    except OSError as exc:
+        return f"GITHUB_WORKSPACE cannot be resolved: {type(exc).__name__}"
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if not run_id.isascii() or not run_id.isdecimal():
+        return "GITHUB_RUN_ID is missing or malformed"
+    commit = os.environ.get("GITHUB_SHA", "")
+    if len(commit) != 40 or any(ch not in "0123456789abcdef" for ch in commit):
+        return "GITHUB_SHA is missing or is not a lowercase 40-hex commit"
+    return None
+
 # Independent admission oracle for serialized preflight evidence.
 # Keep this list separate from SandboxExecutionBackend's production registry.
 _EXPECTED_PREFLIGHT_CHECK_IDS = (
@@ -323,6 +344,14 @@ def _failure_report(exc: Exception) -> dict[str, Any]:
 
 
 def main() -> int:
+    context_error = _github_actions_context_error()
+    if context_error is not None:
+        print(
+            "BLOCKED: sandbox preflight requires a verified GitHub Actions "
+            f"job context: {context_error}",
+            file=sys.stderr,
+        )
+        return 2
     evidence_dir = REPO_ROOT / "evidence"
     out = evidence_dir / "github_actions_preflight.json"
     try:
