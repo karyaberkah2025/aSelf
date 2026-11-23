@@ -8,6 +8,7 @@ from ci.gha_delegated_lifecycle import (
     _assert_unprivileged_runner_identity,
     enable_required_controllers,
     resolve_systemd_delegate_parent,
+    main,
 )
 
 
@@ -113,3 +114,14 @@ def test_runner_identity_rejects_privileged_or_mismatched_identity(
 
     with pytest.raises(PermissionError, match=expected):
         _assert_unprivileged_runner_identity()
+
+
+def test_main_refuses_non_github_context_before_creating_evidence(monkeypatch, tmp_path):
+    monkeypatch.setattr("ci.gha_delegated_lifecycle.REPO_ROOT", tmp_path)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.delenv("GITHUB_WORKSPACE", raising=False)
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    monkeypatch.delenv("GITHUB_SHA", raising=False)
+
+    assert main() == 2
+    assert not (tmp_path / "evidence").exists()
