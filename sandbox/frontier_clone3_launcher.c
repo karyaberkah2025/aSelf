@@ -1,0 +1,232 @@
+/*
+ * FRONTIER native clone3 launcher.
+ *
+ * The post-clone child path is C-only and uses syscalls/libc interfaces before
+ * execveat; it never returns to CPython. The parent sends the enrolled pidfd
+ * to the TCB over an already-connected Unix SOCK_SEQPACKET socket.
+ *
+ * Build with: cc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -o frontier-clone3-launcher frontier_clone3_launcher.c
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <linux/sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <signal.h>
+
+extern char **environ;
+#include <limits.h>
+
+#ifndef CLONE_INTO_CGROUP
+#define CLONE_INTO_CGROUP 0x200000000ULL
+#endif
+#ifndef AT_EMPTY_PATH
+#define AT_EMPTY_PATH 0x1000
+#endif
+#ifndef SYS_clone3
+#define SYS_clone3 435
+#endif
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
+#endif
+
+struct clone_args_v0 {
+    uint64_t flags;
+    uint64_t pidfd;
+    uint64_t child_tid;
+    uint64_t parent_tid;
+    uint64_t exit_signal;
+    uint64_t stack;
+    uint64_t stack_size;
+    uint64_t tls;
+    uint64_t set_tid;
+    uint64_t set_tid_size;
+    uint64_t cgroup;
+};
+
+_Static_assert(sizeof(struct clone_args_v0) == 88, "clone_args ABI must be 88 bytes");
+
+static int parse_fd(const char *s) {
+    char *end = NULL;
+    long value = strtol(s, &end, 10);
+    if (!s[0] || !end || *end || value < 0 || value > INT_MAX) return -1;
+    return (int)value;
+}
+
+static int parse_uid(const char *s, uid_t *out) {
+    char *end = NULL;
+    unsigned long value = strtoul(s, &end, 10);
+    if (!s[0] || !end || *end || value > UINT_MAX) return -1;
+    *out = (uid_t)value;
+    return 0;
+}
+
+static int parse_gid(const char *s, gid_t *out) {
+    char *end = NULL;
+    unsigned long value = strtoul(s, &end, 10);
+    if (!s[0] || !end || *end || value > UINT_MAX) return -1;
+    *out = (gid_t)value;
+    return 0;
+}
+
+static void child_fail(int error_fd, int error_code) {
+    if (error_fd >= 0) {
+        ssize_t written = write(error_fd, &error_code, sizeof(error_code));
+        if (written != (ssize_t)sizeof(error_code)) _exit(127);
+    }
+    _exit(126);
+}
+
+static void close_unlisted(const int *keep, size_t keep_count) {
+    /* close_range is used in intervals so the allowlist remains open. */
+    int sorted[130];
+    if (keep_count > 130) _exit(126);
+    for (size_t i = 0; i < keep_count; i++) sorted[i] = keep[i];
+    for (size_t i = 0; i < keep_count; i++) {
+        for (size_t j = i + 1; j < keep_count; j++) {
+            if (sorted[j] < sorted[i]) {
+                int tmp = sorted[i]; sorted[i] = sorted[j]; sorted[j] = tmp;
+            }
+        }
+    }
+    unsigned int start = 3;
+    for (size_t i = 0; i < keep_count; i++) {
+        if (sorted[i] < 3) continue;
+        if ((unsigned int)sorted[i] > start) {
+            if (syscall(SYS_close_range, start, (unsigned int)sorted[i] - 1, 0) < 0 && errno != EBADF)
+                _exit(126);
+        }
+        if ((unsigned int)sorted[i] >= start) start = (unsigned int)sorted[i] + 1;
+    }
+    if (syscall(SYS_close_range, start, UINT_MAX, 0) < 0 && errno != EBADF)
+        _exit(126);
+}
+
+static int send_pidfd(int sock, pid_t pid, int pidfd) {
+    struct {
+        int32_t pid;
+        int32_t status;
+    } payload = { .pid = (int32_t)pid, .status = 0 };
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control;
+    struct iovec iov = { .iov_base = &payload, .iov_len = sizeof(payload) };
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.bytes;
+    msg.msg_controllen = sizeof(control.bytes);
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &pidfd, sizeof(int));
+    return sendmsg(sock, &msg, MSG_NOSIGNAL) == (ssize_t)sizeof(payload) ? 0 : -1;
+}
+
+int main(int argc, char **argv) {
+    int cgroup_fd = -1, exec_fd = -1, notify_fd = -1, error_fd = -1;
+    uid_t target_uid = (uid_t)-1;
+    gid_t target_gid = (gid_t)-1;
+    int keep[128];
+    size_t keep_count = 0;
+    int i = 1;
+
+    while (i < argc && strcmp(argv[i], "--") != 0) {
+        if (i + 1 >= argc) return 64;
+        if (strcmp(argv[i], "--cgroup-fd") == 0) cgroup_fd = parse_fd(argv[i + 1]);
+        else if (strcmp(argv[i], "--exec-fd") == 0) exec_fd = parse_fd(argv[i + 1]);
+        else if (strcmp(argv[i], "--notify-fd") == 0) notify_fd = parse_fd(argv[i + 1]);
+        else if (strcmp(argv[i], "--error-fd") == 0) error_fd = parse_fd(argv[i + 1]);
+        else if (strcmp(argv[i], "--uid") == 0) { if (parse_uid(argv[i + 1], &target_uid)) return 64; }
+        else if (strcmp(argv[i], "--gid") == 0) { if (parse_gid(argv[i + 1], &target_gid)) return 64; }
+        else if (strcmp(argv[i], "--keep-fd") == 0) {
+            int fd = parse_fd(argv[i + 1]);
+            if (fd < 0 || keep_count >= 128) return 64;
+            keep[keep_count++] = fd;
+        } else return 64;
+        i += 2;
+    }
+    if (i >= argc || strcmp(argv[i], "--") != 0 || i + 1 >= argc ||
+        cgroup_fd < 0 || exec_fd < 0 || notify_fd < 0 ||
+        target_uid == (uid_t)-1 || target_gid == (gid_t)-1) return 64;
+    char **child_argv = &argv[i + 1];
+
+    int pidfd = -1;
+    struct clone_args_v0 args;
+    memset(&args, 0, sizeof(args));
+    args.flags = CLONE_PIDFD | CLONE_INTO_CGROUP;
+    args.pidfd = (uint64_t)(uintptr_t)&pidfd;
+    args.exit_signal = SIGCHLD;
+    args.cgroup = (uint64_t)cgroup_fd;
+
+    long child = syscall(SYS_clone3, &args, sizeof(args));
+    if (child < 0) {
+        int e = errno;
+        ssize_t written = write(error_fd, &e, sizeof(e));
+        if (written != (ssize_t)sizeof(e)) return 74;
+        return 70;
+    }
+    if (child == 0) {
+        /* No Python, allocation, logging, or nonessential runtime after clone3. */
+        uid_t real_uid, effective_uid, saved_uid;
+        gid_t real_gid, effective_gid, saved_gid;
+        if (getresuid(&real_uid, &effective_uid, &saved_uid) < 0) child_fail(error_fd, errno);
+        if (getresgid(&real_gid, &effective_gid, &saved_gid) < 0) child_fail(error_fd, errno);
+        if (target_gid != real_gid || target_gid != effective_gid || target_gid != saved_gid) {
+            if (setgroups(0, NULL) < 0) child_fail(error_fd, errno);
+            if (setresgid(target_gid, target_gid, target_gid) < 0) child_fail(error_fd, errno);
+        }
+        if (target_uid != real_uid || target_uid != effective_uid || target_uid != saved_uid) {
+            if (setresuid(target_uid, target_uid, target_uid) < 0) child_fail(error_fd, errno);
+        }
+        /* The trusted helper installs NNP/seccomp before the untrusted payload.
+         * Do not set NNP here: doing so could prevent the trusted Bubblewrap
+         * bootstrap from establishing its user namespace on supported hosts. */
+        if (exec_fd != 3) {
+            if (dup3(exec_fd, 3, 0) < 0) child_fail(error_fd, errno);
+        }
+        int allow[130];
+        size_t n = 0;
+        allow[n++] = 3;
+        allow[n++] = error_fd;
+        for (size_t k = 0; k < keep_count; k++) {
+            if (keep[k] == 3) continue;
+            allow[n++] = keep[k];
+        }
+        close_unlisted(allow, n);
+        (void)syscall(SYS_execveat, 3, "", child_argv, environ, AT_EMPTY_PATH);
+        child_fail(error_fd, errno);
+    }
+
+    if (pidfd < 0) {
+        (void)kill((pid_t)child, SIGKILL);
+        (void)waitpid((pid_t)child, NULL, 0);
+        return 71;
+    }
+    if (send_pidfd(notify_fd, (pid_t)child, pidfd) < 0) {
+        (void)syscall(SYS_pidfd_send_signal, pidfd, SIGKILL, NULL, 0);
+        (void)waitpid((pid_t)child, NULL, 0);
+        close(pidfd);
+        return 72;
+    }
+    close(pidfd);
+    int status = 0;
+    while (waitpid((pid_t)child, &status, 0) < 0) {
+        if (errno == EINTR) continue;
+        return 73;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+}
