@@ -1,0 +1,888 @@
+"""Regression tests for supervisor-compiled worker seccomp and RT-33 startup."""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import stat
+import shutil
+import site
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+import pytest
+
+from sandbox.execution_backend import SandboxExecutionBackend, SandboxLimits
+from sandbox.seccomp_policy import (
+    SeccompUnavailable,
+    REQUIRED_BASE_DENY_SYSCALLS,
+    REQUIRED_WORKER_DENY_SYSCALLS,
+    apply_and_verify_memfd_seals,
+    build_worker_filter_fd,
+    verify_sealed_bpf_fd,
+)
+
+
+def test_apply_resource_limits_reads_back_every_effective_value(monkeypatch):
+    from sandbox import cgroup_exec
+
+    observed = {}
+
+    def fake_setlimit(resource_id, pair):
+        observed[resource_id] = pair
+
+    def fake_getlimit(resource_id):
+        return observed[resource_id]
+
+    monkeypatch.setattr(cgroup_exec.resource, "setrlimit", fake_setlimit)
+    monkeypatch.setattr(cgroup_exec.resource, "getrlimit", fake_getlimit)
+    cgroup_exec.apply_resource_limits(10, 256 * 1024 * 1024, 8 * 1024 * 1024)
+    assert observed[cgroup_exec.resource.RLIMIT_CPU] == (10, 11)
+    assert observed[cgroup_exec.resource.RLIMIT_AS] == (256 * 1024 * 1024, 256 * 1024 * 1024)
+    assert observed[cgroup_exec.resource.RLIMIT_FSIZE] == (8 * 1024 * 1024, 8 * 1024 * 1024)
+    assert observed[cgroup_exec.resource.RLIMIT_CORE] == (0, 0)
+    assert observed[cgroup_exec.resource.RLIMIT_NOFILE] == (64, 64)
+
+
+def test_apply_resource_limits_blocks_when_effective_readback_differs(monkeypatch):
+    from sandbox import cgroup_exec
+
+    monkeypatch.setattr(cgroup_exec.resource, "setrlimit", lambda *_args: None)
+    monkeypatch.setattr(
+        cgroup_exec.resource,
+        "getrlimit",
+        lambda resource_id: (1, 2) if resource_id == cgroup_exec.resource.RLIMIT_NOFILE else (
+            10, 11
+        ) if resource_id == cgroup_exec.resource.RLIMIT_CPU else (
+            256 * 1024 * 1024, 256 * 1024 * 1024
+        ) if resource_id == cgroup_exec.resource.RLIMIT_AS else (
+            8 * 1024 * 1024, 8 * 1024 * 1024
+        ) if resource_id == cgroup_exec.resource.RLIMIT_FSIZE else (0, 0),
+    )
+    with pytest.raises(RuntimeError, match="RLIMIT_NOFILE read-back mismatch"):
+        cgroup_exec.apply_resource_limits(10, 256 * 1024 * 1024, 8 * 1024 * 1024)
+
+
+def test_worker_filter_is_supervisor_compiled_and_sealed():
+    fd, digest, installed = build_worker_filter_fd()
+    try:
+        raw = os.pread(fd, 32768, 0)
+        assert raw
+        assert len(raw) % 8 == 0
+        assert hashlib.sha256(raw).hexdigest() == digest
+        seals = fcntl.fcntl(fd, getattr(fcntl, "F_GET_SEALS", 1034))
+        required = (
+            getattr(fcntl, "F_SEAL_SEAL", 0x0001)
+            | getattr(fcntl, "F_SEAL_SHRINK", 0x0002)
+            | getattr(fcntl, "F_SEAL_GROW", 0x0004)
+            | getattr(fcntl, "F_SEAL_WRITE", 0x0008)
+        )
+        assert seals & required == required
+        assert REQUIRED_BASE_DENY_SYSCALLS <= set(installed)
+        assert REQUIRED_WORKER_DENY_SYSCALLS <= set(installed)
+        assert {"io_uring_setup", "io_uring_enter", "io_uring_register"} <= set(installed)
+    finally:
+        os.close(fd)
+
+
+def test_f_seal_write_alone_does_not_prevent_truncation():
+    flags = getattr(os, "MFD_CLOEXEC", 0) | getattr(os, "MFD_ALLOW_SEALING", 2)
+    fd = os.memfd_create("frontier-weak-seal-control", flags)
+    try:
+        os.write(fd, b"policy")
+        fcntl.fcntl(fd, getattr(fcntl, "F_ADD_SEALS", 1033), fcntl.F_SEAL_WRITE)
+        os.ftruncate(fd, 0)
+        assert os.fstat(fd).st_size == 0
+    finally:
+        os.close(fd)
+
+
+def test_complete_memfd_seals_block_truncation_and_are_read_back():
+    flags = getattr(os, "MFD_CLOEXEC", 0) | getattr(os, "MFD_ALLOW_SEALING", 2)
+    fd = os.memfd_create("frontier-complete-seal-control", flags)
+    try:
+        os.write(fd, b"policy")
+        actual = apply_and_verify_memfd_seals(fd)
+        required = (
+            fcntl.F_SEAL_WRITE
+            | fcntl.F_SEAL_SHRINK
+            | fcntl.F_SEAL_GROW
+            | fcntl.F_SEAL_SEAL
+        )
+        assert actual & required == required
+        with pytest.raises(OSError):
+            os.ftruncate(fd, 0)
+        assert fcntl.fcntl(fd, fcntl.F_GET_SEALS) & required == required
+    finally:
+        os.close(fd)
+
+
+def test_memfd_without_allow_sealing_fails_closed():
+    fd = os.memfd_create("frontier-no-sealing-control", getattr(os, "MFD_CLOEXEC", 0))
+    try:
+        os.write(fd, b"policy")
+        with pytest.raises(SeccompUnavailable, match="cannot apply/read required memfd seals"):
+            apply_and_verify_memfd_seals(fd)
+    finally:
+        os.close(fd)
+
+
+def test_verified_bpf_resets_read_offset_and_checks_expected_digest_and_size():
+    fd, digest, _installed = build_worker_filter_fd()
+    try:
+        size = os.fstat(fd).st_size
+        os.lseek(fd, 0, os.SEEK_END)
+        assert os.lseek(fd, 0, os.SEEK_CUR) == size
+        actual_digest, actual_size = verify_sealed_bpf_fd(
+            fd, expected_sha256=digest, expected_size=size
+        )
+        assert actual_digest == digest
+        assert actual_size == size
+        assert os.lseek(fd, 0, os.SEEK_CUR) == 0
+        with pytest.raises(SeccompUnavailable, match="size mismatch"):
+            verify_sealed_bpf_fd(fd, expected_sha256=digest, expected_size=size + 8)
+        with pytest.raises(SeccompUnavailable, match="SHA-256"):
+            verify_sealed_bpf_fd(fd, expected_sha256="0" * 64, expected_size=size)
+    finally:
+        os.close(fd)
+
+
+def test_trusted_helper_rewinds_bpf_fd_from_eof_after_full_verification():
+    from sandbox.cgroup_exec import _verify_worker_seccomp_fd
+
+    fd, digest, _installed = build_worker_filter_fd()
+    try:
+        size = os.fstat(fd).st_size
+        assert os.lseek(fd, 0, os.SEEK_END) == size
+        _verify_worker_seccomp_fd(fd, digest, size)
+        assert os.lseek(fd, 0, os.SEEK_CUR) == 0
+        with pytest.raises(RuntimeError, match="digest/length verification failed"):
+            _verify_worker_seccomp_fd(fd, "0" * 64, size)
+    finally:
+        os.close(fd)
+
+
+def test_worker_workspace_does_not_contain_seccomp_policy_source(tmp_path):
+    class Store:
+        def get(self, kind, artifact_id):
+            assert kind == "worker-source"
+            return {"source": "result = FRONTIER_INPUT"}
+        def get_bytes(self, kind, artifact_id):
+            assert kind == "worker-input"
+            return b"{}"
+
+    backend = SandboxExecutionBackend(
+        artifact_store=Store(),
+        workspace_root=tmp_path,
+    )
+    workspace = backend._prepare_workspace("src-id", "input-id", "run-test")
+    try:
+        assert not (workspace / "_frontier_bootstrap.py").exists()
+        assert not (workspace / "seccomp_policy.py").exists()
+        assert (workspace / "worker.py").is_file()
+        assert (workspace / "input.json").is_file()
+    finally:
+        backend._remove_readonly_workspace(workspace)
+
+
+def test_bwrap_mounts_worker_filter_from_reserved_fd_read_only(tmp_path):
+    backend = SandboxExecutionBackend.__new__(SandboxExecutionBackend)
+    backend.bwrap = "/usr/bin/bwrap"
+    backend.limits = SandboxLimits()
+    command = backend._bwrap_command(
+        tmp_path,
+        seccomp_fd=10,
+        status_fd=11,
+        mount_worker_seccomp_bpf=True,
+        worker_seccomp_fd=17,
+        worker_seccomp_sha256="a" * 64,
+        worker_seccomp_size=128,
+        worker_bootstrap_fd=19,
+        worker_bootstrap_sha256="b" * 64,
+        worker_bootstrap_size=4096,
+    )
+    data_indices = [i for i, token in enumerate(command) if token == "--ro-bind-data"]
+    assert len(data_indices) == 2
+    assert command[data_indices[0] - 2:data_indices[0]] == ["--perms", "0444"]
+    assert command[data_indices[0] + 1:data_indices[0] + 3] == [
+        "17", "/run/frontier/worker-seccomp.bpf"
+    ]
+    assert command[data_indices[1] - 2:data_indices[1]] == ["--perms", "0444"]
+    assert command[data_indices[1] + 1:data_indices[1] + 3] == [
+        "19", "/run/frontier/worker_bootstrap.py"
+    ]
+    assert "/run/frontier/worker_bootstrap.py" in command
+    separator_index = command.index("--")
+    python_index = command.index("/usr/bin/python3", separator_index)
+    assert command[python_index + 1:python_index + 5] == [
+        "-I",
+        "-S",
+        "-B",
+        "/run/frontier/worker_bootstrap.py",
+    ]
+    assert "--preserve-fds" not in command
+    assert command[-4:] == [
+        "/workspace/worker.py",
+        "/workspace/input.json",
+        "a" * 64,
+        "128",
+    ]
+
+
+
+def _bwrap_test_prefix(bwrap: str) -> list[str]:
+    """Enter the loaded setup profile before invoking Bubblewrap in CI."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return [bwrap]
+    aa_exec = shutil.which("aa-exec")
+    if not aa_exec:
+        pytest.fail("aa-exec is required for profiled Bubblewrap CI tests")
+    try:
+        profile_result = subprocess.run(
+            ["sudo", "-n", "cat", "/sys/kernel/security/apparmor/profiles"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+    except OSError as exc:
+        pytest.fail(f"cannot invoke read-only host AppArmor observer: {exc}")
+    if profile_result.returncode != 0:
+        pytest.fail(
+            "read-only host AppArmor observer failed: "
+            + profile_result.stderr + profile_result.stdout
+        )
+    profile_text = profile_result.stdout
+    modes = {}
+    for line in profile_text.splitlines():
+        fields = line.rsplit(" ", 1)
+        if len(fields) == 2 and fields[1].startswith("(") and fields[1].endswith(")"):
+            modes[fields[0]] = fields[1][1:-1]
+    if modes.get("frontier-ci-bwrap") != "enforce":
+        pytest.fail("frontier-ci-bwrap setup profile is not loaded in enforce mode")
+    return [aa_exec, "-p", "frontier-ci-bwrap", "--", bwrap]
+
+
+def test_bwrap_readonly_memfd_bind_is_readable_but_not_writable():
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        pytest.skip("Bubblewrap is not installed")
+    bwrap_prefix = _bwrap_test_prefix(bwrap)
+    namespace_probe = subprocess.run(
+        [
+            *bwrap_prefix,
+            "--unshare-user",
+            "--ro-bind", "/usr", "/usr",
+            "--ro-bind", "/lib", "/lib",
+            "--ro-bind", "/lib64", "/lib64",
+            "--",
+            "/usr/bin/id", "-u",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if namespace_probe.returncode != 0 and any(
+        marker in (namespace_probe.stderr + namespace_probe.stdout).lower()
+        for marker in ("operation not permitted", "permission denied", "creating new namespace")
+    ):
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail(
+                "profiled Bubblewrap namespace probe was blocked: "
+                + namespace_probe.stderr + namespace_probe.stdout
+            )
+        pytest.skip("runner policy blocks unprivileged Bubblewrap user namespaces")
+    assert namespace_probe.returncode == 0, namespace_probe.stderr + namespace_probe.stdout
+    flags = getattr(os, "MFD_CLOEXEC", 0) | getattr(os, "MFD_ALLOW_SEALING", 2)
+    fd = os.memfd_create("frontier-readonly-bind-probe", flags)
+    payload = b"FRONTIER_SEALED_BPF_BIND_PROBE"
+    try:
+        os.write(fd, payload)
+        os.lseek(fd, 0, os.SEEK_SET)
+        seals = (
+            getattr(fcntl, "F_SEAL_SEAL", 0x0001)
+            | getattr(fcntl, "F_SEAL_SHRINK", 0x0002)
+            | getattr(fcntl, "F_SEAL_GROW", 0x0004)
+            | getattr(fcntl, "F_SEAL_WRITE", 0x0008)
+        )
+        fcntl.fcntl(fd, getattr(fcntl, "F_ADD_SEALS", 1033), seals)
+        worker_code = """
+import errno, pathlib, sys
+path = pathlib.Path("/run/frontier/worker-seccomp.bpf")
+assert path.read_bytes() == b"FRONTIER_SEALED_BPF_BIND_PROBE"
+try:
+    path.write_bytes(b"mutate")
+except OSError as exc:
+    assert exc.errno in (errno.EROFS, errno.EPERM)
+else:
+    raise SystemExit("read-only bind unexpectedly writable")
+print("BWRAP_READONLY_MEMFD_BIND_PASS")
+"""
+        launcher = """
+import json, os, sys
+fd = int(sys.argv[1])
+bwrap_prefix = json.loads(sys.argv[2])
+args = [
+    *bwrap_prefix,
+    "--unshare-user",
+    "--uid", "65534",
+    "--gid", "65534",
+    "--unshare-pid",
+    "--ro-bind", "/usr", "/usr",
+    "--ro-bind", "/lib", "/lib",
+    "--ro-bind", "/lib64", "/lib64",
+    "--dir", "/etc",
+    "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
+    "--proc", "/proc",
+    "--dir", "/run",
+    "--dir", "/run/frontier",
+    "--perms", "0444",
+    "--ro-bind-data", str(fd), "/run/frontier/worker-seccomp.bpf",
+    "--",
+    "/usr/bin/python3", "-I", "-S", "-B", "-c", sys.argv[3],
+]
+os.execvp(args[0], args)
+"""
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", launcher, str(fd), json.dumps(bwrap_prefix), worker_code],
+            pass_fds=(fd,),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stderr + result.stdout
+        assert "BWRAP_READONLY_MEMFD_BIND_PASS" in result.stdout
+    finally:
+        os.close(fd)
+
+
+def test_root_owned_bootstrap_is_digest_pinned_and_not_workspace_material(tmp_path):
+    bootstrap = Path("/usr/libexec/frontier/worker_bootstrap.py")
+    if not bootstrap.exists():
+        pytest.skip("CI trusted worker bootstrap installation is not present")
+    fd, digest, size = SandboxExecutionBackend._open_verified_root_owned_file(
+        bootstrap,
+        label="test worker bootstrap",
+    )
+    try:
+        st = os.fstat(fd)
+        assert st.st_uid == 0
+        assert st.st_mode & 0o022 == 0
+        assert len(digest) == 64
+        assert size == st.st_size
+        assert os.lseek(fd, 0, os.SEEK_CUR) == 0
+    finally:
+        os.close(fd)
+
+
+def test_bwrap_bootstrap_installs_filter_before_first_payload_instruction(tmp_path):
+    bwrap = shutil.which("bwrap")
+    bootstrap_path = Path("/usr/libexec/frontier/worker_bootstrap.py")
+    if not bwrap or not bootstrap_path.exists():
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail("Bubblewrap or root-owned worker bootstrap is unavailable in CI")
+        pytest.skip("Bubblewrap or root-owned worker bootstrap is unavailable")
+    bwrap_prefix = _bwrap_test_prefix(bwrap)
+    namespace_probe = subprocess.run(
+        [
+            *bwrap_prefix,
+            "--unshare-user",
+            "--ro-bind", "/usr", "/usr",
+            "--ro-bind", "/lib", "/lib",
+            "--ro-bind", "/lib64", "/lib64",
+            "--",
+            "/usr/bin/id", "-u",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if namespace_probe.returncode != 0 and any(
+        marker in (namespace_probe.stderr + namespace_probe.stdout).lower()
+        for marker in ("operation not permitted", "permission denied", "creating new namespace")
+    ):
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail(
+                "profiled Bubblewrap namespace probe was blocked: "
+                + namespace_probe.stderr + namespace_probe.stdout
+            )
+        pytest.skip("runner policy blocks unprivileged Bubblewrap user namespaces")
+    assert namespace_probe.returncode == 0, namespace_probe.stderr + namespace_probe.stdout
+
+    class Store:
+        def get(self, kind, artifact_id):
+            assert kind == "worker-source"
+            return {
+                "source": (
+                    "import os\n"
+                    "from pathlib import Path\n"
+                    "mountinfo = Path('/proc/self/mountinfo').read_text(encoding='ascii')\n"
+                    "if any(' - cgroup2 ' in line for line in mountinfo.splitlines()):\n"
+                    "    raise SystemExit('host cgroup2 control filesystem is mounted in worker')\n"
+                    "for target in ('/sys/fs/cgroup/cgroup.procs', '/sys/fs/cgroup/cgroup.kill', '/proc/1/root/sys/fs/cgroup/cgroup.procs'):\n"
+                    "    try:\n"
+                    "        fd = os.open(target, os.O_WRONLY)\n"
+                    "    except OSError:\n"
+                    "        pass\n"
+                    "    else:\n"
+                    "        os.close(fd)\n"
+                    "        raise SystemExit('worker opened host cgroup control: ' + target)\n"
+                    "print('CGROUP_CONTROL_PLANE_UNREACHABLE')\n"
+                    "try:\n"
+                    "    os.fork()\n"
+                    "except PermissionError:\n"
+                    "    print('FIRST_PAYLOAD_FORK_BLOCKED')\n"
+                    "else:\n"
+                    "    raise SystemExit('first payload instruction escaped seccomp')\n"
+                )
+            }
+
+        def get_bytes(self, kind, artifact_id):
+            assert kind == "worker-input"
+            return b"{}"
+
+    backend = SandboxExecutionBackend(
+        artifact_store=Store(),
+        workspace_root=tmp_path,
+    )
+    workspace = backend._prepare_workspace("source", "input", "rt40-first-instruction")
+    worker_fd, worker_digest, _rules = build_worker_filter_fd()
+    worker_size = os.fstat(worker_fd).st_size
+    bootstrap_fd, bootstrap_digest, bootstrap_size = (
+        backend._open_verified_root_owned_file(
+            bootstrap_path,
+            label="RT-40 trusted bootstrap",
+        )
+    )
+    try:
+        verify_sealed_bpf_fd(
+            worker_fd,
+            expected_sha256=worker_digest,
+            expected_size=worker_size,
+        )
+        args = [
+            *bwrap_prefix,
+            "--die-with-parent",
+            "--unshare-user",
+            "--uid", "65534",
+            "--gid", "65534",
+            "--unshare-pid",
+            "--ro-bind", "/usr", "/usr",
+            "--ro-bind", "/lib", "/lib",
+            "--ro-bind", "/lib64", "/lib64",
+            "--dir", "/etc",
+            "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
+            "--proc", "/proc",
+            "--dev", "/dev",
+            "--dir", "/workspace",
+            "--ro-bind", str(workspace), "/workspace",
+            "--dir", "/run",
+            "--dir", "/run/frontier",
+            "--perms", "0444",
+            "--ro-bind-data", str(worker_fd), "/run/frontier/worker-seccomp.bpf",
+            "--perms", "0444",
+            "--ro-bind-data", str(bootstrap_fd), "/run/frontier/worker_bootstrap.py",
+            "--chdir", "/workspace",
+            "--",
+            "/usr/bin/python3",
+            "-I", "-S", "-B",
+            "/run/frontier/worker_bootstrap.py",
+            "/workspace/worker.py",
+            "/workspace/input.json",
+            worker_digest,
+            str(worker_size),
+        ]
+        result = subprocess.run(
+            args,
+            pass_fds=(worker_fd, bootstrap_fd),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stderr + result.stdout
+        assert "CGROUP_CONTROL_PLANE_UNREACHABLE" in result.stdout
+        assert "FIRST_PAYLOAD_FORK_BLOCKED" in result.stdout
+    finally:
+        os.close(worker_fd)
+        os.close(bootstrap_fd)
+        backend._remove_readonly_workspace(workspace)
+
+
+def test_worker_bootstrap_installs_bpf_and_denies_fork_and_exec(tmp_path):
+    fd, digest, _installed = build_worker_filter_fd()
+    try:
+        repo_root = Path(__file__).resolve().parents[1]
+        size = os.fstat(fd).st_size
+        code = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from sandbox.worker_bootstrap import _install_worker_filter_from_fd
+_install_worker_filter_from_fd(
+    int(sys.argv[2]),
+    expected_sha256=sys.argv[3],
+    expected_size=int(sys.argv[4]),
+)
+try:
+    os.fork()
+except PermissionError:
+    print("FORK_DENIED")
+else:
+    raise SystemExit("fork unexpectedly succeeded")
+try:
+    os.execve("/usr/bin/true", ["/usr/bin/true"], {})
+except PermissionError:
+    print("EXEC_DENIED")
+else:
+    raise SystemExit("execve unexpectedly succeeded")
+"""
+        result = subprocess.run(
+            [
+                sys.executable, "-I", "-S", "-B", "-c", code,
+                str(repo_root), str(fd), digest, str(size),
+            ],
+            pass_fds=(fd,),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        assert "FORK_DENIED" in result.stdout
+        assert "EXEC_DENIED" in result.stdout
+    finally:
+        os.close(fd)
+
+def test_reserve_worker_filter_fd_does_not_overwrite_occupied_fd_three():
+    saved_fd3 = None
+    saved_fd3_inheritable = False
+    try:
+        saved_fd3 = os.dup(3)
+        saved_fd3_inheritable = os.get_inheritable(3)
+    except OSError:
+        saved_fd3 = None
+
+    blocker_source = os.open("/dev/null", os.O_RDONLY)
+    if blocker_source != 3:
+        os.dup2(blocker_source, 3, inheritable=False)
+        os.close(blocker_source)
+    blocker_fd = 3
+    blocker_identity = os.fstat(blocker_fd)
+
+    worker_fd = os.memfd_create(
+        "frontier-worker-fd-test",
+        getattr(os, "MFD_CLOEXEC", 0) | getattr(os, "MFD_ALLOW_SEALING", 2),
+    )
+    bwrap_fd = os.memfd_create(
+        "frontier-bwrap-fd-test",
+        getattr(os, "MFD_CLOEXEC", 0) | getattr(os, "MFD_ALLOW_SEALING", 2),
+    )
+    reserved_fd = None
+    try:
+        os.write(worker_fd, b"worker")
+        os.write(bwrap_fd, b"bwrap")
+        worker_identity = os.fstat(worker_fd)
+        bwrap_identity = os.fstat(bwrap_fd)
+        reserved_fd, retained_bwrap_fd = SandboxExecutionBackend._reserve_worker_seccomp_fd(
+            worker_fd, bwrap_fd
+        )
+        assert reserved_fd >= 4
+        assert reserved_fd != blocker_fd
+        assert reserved_fd != retained_bwrap_fd
+        assert retained_bwrap_fd == bwrap_fd
+        assert os.get_inheritable(reserved_fd) is False
+        assert (os.fstat(blocker_fd).st_dev, os.fstat(blocker_fd).st_ino) == (
+            blocker_identity.st_dev, blocker_identity.st_ino
+        )
+        assert (os.fstat(reserved_fd).st_dev, os.fstat(reserved_fd).st_ino) == (
+            worker_identity.st_dev, worker_identity.st_ino
+        )
+        assert (os.fstat(retained_bwrap_fd).st_dev, os.fstat(retained_bwrap_fd).st_ino) == (
+            bwrap_identity.st_dev, bwrap_identity.st_ino
+        )
+        with pytest.raises(OSError):
+            os.fstat(worker_fd)
+    finally:
+        for fd in (reserved_fd, worker_fd, bwrap_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        try:
+            os.close(blocker_fd)
+        except OSError:
+            pass
+        if saved_fd3 is not None:
+            os.dup2(saved_fd3, 3, inheritable=saved_fd3_inheritable)
+            os.close(saved_fd3)
+
+
+def test_cgroup_helper_accepts_dynamic_pinned_bpf_and_bootstrap_fds(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from sandbox import cgroup_exec
+
+    cgroup = tmp_path / "run-envelope"
+    cgroup.mkdir()
+    (cgroup / "cgroup.procs").write_text("", encoding="ascii")
+    bpf_raw = b"12345678"
+    bootstrap_raw = b"trusted bootstrap"
+    bpf_digest = hashlib.sha256(bpf_raw).hexdigest()
+    bootstrap_digest = hashlib.sha256(bootstrap_raw).hexdigest()
+    fake_stat = lambda size: SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o444,
+        st_uid=0,
+        st_size=size,
+        st_dev=11,
+        st_ino=22 + size,
+        st_mtime_ns=33,
+        st_ctime_ns=44,
+    )
+    calls = []
+    monkeypatch.setattr(cgroup_exec, "apply_resource_limits", lambda *args: None)
+    monkeypatch.setattr(
+        cgroup_exec.os,
+        "fstat",
+        lambda fd: fake_stat(len(bpf_raw) if fd == 7 else len(bootstrap_raw)),
+    )
+    monkeypatch.setattr(
+        cgroup_exec.os,
+        "pread",
+        lambda fd, size, offset: bpf_raw if fd == 7 else bootstrap_raw,
+    )
+    monkeypatch.setattr(cgroup_exec.os, "lseek", lambda *args: 0)
+    monkeypatch.setattr(cgroup_exec.os, "set_inheritable", lambda *args: None)
+    required_seals = (
+        getattr(fcntl, "F_SEAL_WRITE", 0x0008)
+        | getattr(fcntl, "F_SEAL_SHRINK", 0x0002)
+        | getattr(fcntl, "F_SEAL_GROW", 0x0004)
+        | getattr(fcntl, "F_SEAL_SEAL", 0x0001)
+    )
+    monkeypatch.setattr(cgroup_exec.fcntl, "fcntl", lambda *args: required_seals)
+    monkeypatch.setattr(
+        cgroup_exec,
+        "_verified_fd_exec",
+        lambda *args: calls.append(args),
+    )
+    monkeypatch.setattr(
+        cgroup_exec.sys,
+        "argv",
+        [
+            "cgroup_exec.py",
+            str(cgroup),
+            "--",
+            "2",
+            "536870912",
+            "1048576",
+            "--exec-fd",
+            "9",
+            "a" * 64,
+            "1",
+            "2",
+            "--worker-seccomp-fd",
+            "7",
+            bpf_digest,
+            str(len(bpf_raw)),
+            "--worker-bootstrap-fd",
+            "11",
+            bootstrap_digest,
+            str(len(bootstrap_raw)),
+            "/usr/bin/bwrap",
+        ],
+    )
+    assert cgroup_exec.main() == 125
+    assert len(calls) == 1
+    assert calls[0][0] == 9
+    assert calls[0][1] == ["/usr/bin/bwrap"]
+
+    calls.clear()
+    monkeypatch.setattr(
+        cgroup_exec.sys,
+        "argv",
+        [
+            "cgroup_exec.py",
+            str(cgroup),
+            "--",
+            "2",
+            "536870912",
+            "1048576",
+            "--exec-fd",
+            "9",
+            "a" * 64,
+            "1",
+            "2",
+            "--worker-seccomp-fd",
+            "7",
+            bpf_digest,
+            str(len(bpf_raw)),
+            "--worker-bootstrap-fd",
+            "7",
+            bootstrap_digest,
+            str(len(bootstrap_raw)),
+            "/usr/bin/bwrap",
+        ],
+    )
+    assert cgroup_exec.main() == 125
+    assert calls == []
+
+
+def test_isolated_startup_flags_prevent_pth_execution_and_bytecode(tmp_path):
+    site_packages = Path(site.getsitepackages()[0])
+    pth = site_packages / f"frontier_rt33_{uuid.uuid4().hex}.pth"
+    marker = tmp_path / "pth-executed"
+    pth.write_text(
+        "import pathlib; pathlib.Path(" + repr(str(marker)) + ").write_text('executed')\n",
+        encoding="utf-8",
+    )
+    try:
+        subprocess.run([sys.executable, "-I", "-c", "pass"], check=True, timeout=10)
+        assert marker.exists(), "control failed: -I should still process site .pth files"
+        marker.unlink()
+        subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", "pass"],
+            check=True,
+            timeout=10,
+        )
+        assert not marker.exists(), "-I -S -B must not execute .pth startup hooks"
+    finally:
+        pth.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+
+def test_worker_lockdown_denies_io_uring_and_kernel_escape_syscalls_at_runtime():
+    repo_root = Path(__file__).resolve().parents[1]
+    code = r"""
+import ctypes
+import errno
+import sys
+sys.path.insert(0, sys.argv[1])
+from sandbox.seccomp_policy import install_worker_lockdown
+installed = set(install_worker_lockdown())
+required = {
+    "io_uring_setup", "io_uring_enter", "io_uring_register",
+    "unshare", "setns",
+    "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount",
+    "mount_setattr", "fspick",
+    "bpf", "open_by_handle_at", "kexec_load", "kexec_file_load",
+}
+if not required.issubset(installed):
+    raise SystemExit(f"mandatory runtime rules absent: {sorted(required - installed)}")
+seccomp = ctypes.CDLL("libseccomp.so.2")
+seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+seccomp.seccomp_syscall_resolve_name.restype = ctypes.c_int
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.argtypes = [ctypes.c_long] * 7
+libc.syscall.restype = ctypes.c_long
+for name in sorted(required):
+    number = seccomp.seccomp_syscall_resolve_name(name.encode("ascii"))
+    if number < 0:
+        raise SystemExit(f"libseccomp cannot resolve required syscall {name}")
+    ctypes.set_errno(0)
+    result = libc.syscall(number, 0, 0, 0, 0, 0, 0)
+    observed_errno = ctypes.get_errno()
+    if result != -1 or observed_errno != errno.EPERM:
+        raise SystemExit(
+            f"{name} was not blocked with EPERM: result={result} errno={observed_errno}"
+        )
+print("WORKER_KERNEL_ESCAPE_SYSCALLS=DENIED")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", code, str(repo_root)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "WORKER_KERNEL_ESCAPE_SYSCALLS=DENIED" in result.stdout
+
+
+def test_worker_bootstrap_closes_all_non_stdio_descriptors(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    code = r"""
+import errno
+import os
+import sys
+sys.path.insert(0, sys.argv[1])
+from sandbox.worker_bootstrap import _close_inherited_fds
+fd = os.open("/dev/null", os.O_RDONLY)
+assert fd > 2
+os.fstat(fd)
+closed = _close_inherited_fds()
+try:
+    os.fstat(fd)
+except OSError as exc:
+    assert exc.errno == errno.EBADF, exc
+else:
+    raise SystemExit("non-stdio descriptor survived worker handoff")
+for standard_fd in (0, 1, 2):
+    os.fstat(standard_fd)
+print("WORKER_FD_CLEANUP=PASS")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", code, str(repo_root)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "WORKER_FD_CLEANUP=PASS" in result.stdout
+
+def test_worker_lockdown_denies_inherited_io_uring_ring_fd():
+    repo_root = Path(__file__).resolve().parents[1]
+    code = r"""
+import ctypes
+import errno
+import os
+import sys
+sys.path.insert(0, sys.argv[1])
+from sandbox.seccomp_policy import install_worker_lockdown
+libseccomp = ctypes.CDLL("libseccomp.so.2")
+libseccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+libseccomp.seccomp_syscall_resolve_name.restype = ctypes.c_int
+setup_nr = libseccomp.seccomp_syscall_resolve_name(b"io_uring_setup")
+enter_nr = libseccomp.seccomp_syscall_resolve_name(b"io_uring_enter")
+if setup_nr < 0 or enter_nr < 0:
+    raise SystemExit(77)
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+params = ctypes.create_string_buffer(120)
+ctypes.set_errno(0)
+ring_fd = libc.syscall(setup_nr, 1, ctypes.byref(params))
+if ring_fd < 0:
+    err = ctypes.get_errno()
+    if err in (errno.EPERM, errno.ENOSYS, errno.EOPNOTSUPP, errno.EACCES):
+        print(f"IO_URING_SETUP_UNAVAILABLE=errno:{err}")
+        raise SystemExit(77)
+    raise OSError(err, "io_uring_setup failed unexpectedly before worker filter")
+try:
+    os.fstat(ring_fd)
+    installed = set(install_worker_lockdown())
+    if "io_uring_enter" not in installed:
+        raise SystemExit("io_uring_enter missing from installed worker filter")
+    ctypes.set_errno(0)
+    result = libc.syscall(enter_nr, ring_fd, 0, 0, 0, 0, 0)
+    observed_errno = ctypes.get_errno()
+    if result != -1 or observed_errno != errno.EPERM:
+        raise SystemExit(
+            "inherited io_uring ring remained usable: "
+            f"result={result} errno={observed_errno}"
+        )
+    print("IO_URING_INHERITED_FD_DENIED=PASS")
+finally:
+    os.close(ring_fd)
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", code, str(repo_root)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    if result.returncode == 77:
+        pytest.skip(result.stdout.strip() or "host kernel/outer policy blocks io_uring_setup")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "IO_URING_INHERITED_FD_DENIED=PASS" in result.stdout
