@@ -1,0 +1,199 @@
+"""Unprivileged backend client for the separate FRONTIER systemd TCB daemon."""
+from __future__ import annotations
+
+import array
+import json
+import socket
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+from sandbox.run_envelope import RunEnvelopeIdentity
+
+
+class TcbClientError(RuntimeError):
+    pass
+
+
+@dataclass
+class RemoteTcbRun:
+    identity: RunEnvelopeIdentity
+    enrollment_signature: Mapping[str, Any]
+    leaf_fd: int
+    leaf_path: Path
+    public_key_fingerprint: str
+    worker_uid: int
+    worker_gid: int
+
+    def close(self) -> None:
+        if self.leaf_fd >= 0:
+            import os
+            os.close(self.leaf_fd)
+            self.leaf_fd = -1
+
+
+class SystemdTcbClient:
+    def __init__(
+        self,
+        socket_path: str | Path,
+        *,
+        expected_tcb_uid: int,
+        expected_public_key_fingerprint: str,
+    ):
+        if len(expected_public_key_fingerprint) != 64:
+            raise ValueError("expected TCB public-key fingerprint must be SHA-256 hex")
+        self.socket_path = str(socket_path)
+        self.expected_tcb_uid = expected_tcb_uid
+        self.expected_public_key_fingerprint = expected_public_key_fingerprint
+
+    def _connect(self) -> socket.socket:
+        sock_type = socket.SOCK_SEQPACKET | getattr(socket, "SOCK_CLOEXEC", 0)
+        conn = socket.socket(socket.AF_UNIX, sock_type)
+        try:
+            # PEP 446 already defaults new descriptors to non-inheritable; set
+            # and read back CLOEXEC explicitly because this socket is a control
+            # plane credential and must never cross an exec boundary.
+            conn.set_inheritable(False)
+            if conn.get_inheritable():
+                raise TcbClientError("TCB control socket unexpectedly became inheritable")
+            conn.connect(self.socket_path)
+            raw = conn.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+            )
+            _pid, uid, _gid = struct.unpack("3i", raw)
+            if uid != self.expected_tcb_uid:
+                raise TcbClientError(
+                    f"TCB peer UID mismatch: expected {self.expected_tcb_uid}, observed {uid}"
+                )
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+    def _request(
+        self, payload: Mapping[str, Any], *, expect_fd: bool = False,
+        send_fd: int | None = None,
+    ):
+        conn = self._connect()
+        try:
+            raw_request = json.dumps(
+                payload, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+            if send_fd is None:
+                conn.sendall(raw_request)
+            else:
+                rights = array.array("i", [send_fd])
+                sent = conn.sendmsg(
+                    [raw_request],
+                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)],
+                )
+                if sent != len(raw_request):
+                    raise TcbClientError("short send of TCB request and sealed payload FD")
+            if not expect_fd:
+                raw = conn.recv(1024 * 1024)
+                result = json.loads(raw.decode("utf-8", "strict"))
+                if not result.get("ok"):
+                    raise TcbClientError(result.get("detail") or result.get("error", "TCB request failed"))
+                return result
+            raw, ancillary, flags, _address = conn.recvmsg(
+                1024 * 1024,
+                socket.CMSG_SPACE(array.array("i", [0]).itemsize),
+            )
+            result = json.loads(raw.decode("utf-8", "strict"))
+            if not result.get("ok") or flags & socket.MSG_CTRUNC:
+                raise TcbClientError(result.get("detail") or result.get("error", "TCB enrollment failed"))
+            received_fd = -1
+            for level, kind, data in ancillary:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    fds = array.array("i")
+                    fds.frombytes(data[:fds.itemsize])
+                    if fds:
+                        if received_fd >= 0:
+                            import os
+                            os.close(fds[0])
+                            raise TcbClientError("TCB returned more than one cgroup FD")
+                        received_fd = fds[0]
+            if received_fd < 0:
+                raise TcbClientError("TCB enrollment response omitted the cgroup leaf FD")
+            return result, received_fd
+        finally:
+            conn.close()
+
+    def ping(self) -> Mapping[str, Any]:
+        result = self._request({"op": "ping"})
+        if result.get("public_key_fingerprint") != self.expected_public_key_fingerprint:
+            raise TcbClientError("TCB public-key fingerprint differs from out-of-band pin")
+        if result.get("tcb_authority_present") is not True:
+            raise TcbClientError("TCB authority self-check failed")
+        if result.get("startup_recovery_complete") is not True:
+            raise TcbClientError("TCB startup orphan recovery is not complete")
+        active = result.get("active_run_ids")
+        if not isinstance(active, list) or any(
+            not isinstance(item, str) or len(item) != 28 or not item.startswith("run-") or any(ch not in "0123456789abcdef" for ch in item[4:])
+            for item in active
+        ):
+            raise TcbClientError("TCB active-run inventory is malformed")
+        return result
+
+    def policy_binding(self) -> Mapping[str, Any]:
+        return self.ping()["policy_binding"]
+
+    def enroll(
+        self, *, run_id: str, policy_manifest: Mapping[str, Any],
+        payload_fd: int,
+    ) -> RemoteTcbRun:
+        if type(payload_fd) is not int or payload_fd < 0:
+            raise ValueError("enroll requires a valid sealed payload FD")
+        result, leaf_fd = self._request(
+            {"op": "enroll", "run_id": run_id, "policy_manifest": dict(policy_manifest)},
+            expect_fd=True,
+            send_fd=payload_fd,
+        )
+        if result.get("public_key_fingerprint") != self.expected_public_key_fingerprint:
+            import os
+            os.close(leaf_fd)
+            try:
+                self.abort(
+                    RemoteTcbRun(
+                        identity=RunEnvelopeIdentity(**result["identity"]),
+                        enrollment_signature=result["enrollment_signature"],
+                        leaf_fd=-1,
+                        leaf_path=Path(result["leaf_path"]),
+                        public_key_fingerprint=result.get("public_key_fingerprint", ""),
+                        worker_uid=int(result["worker_uid"]),
+                        worker_gid=int(result["worker_gid"]),
+                    )
+                )
+            except Exception:
+                pass
+            raise TcbClientError("enrollment returned a public key outside the pinned trust set")
+        return RemoteTcbRun(
+            identity=RunEnvelopeIdentity(**result["identity"]),
+            enrollment_signature=result["enrollment_signature"],
+            leaf_fd=leaf_fd,
+            leaf_path=Path(result["leaf_path"]),
+            public_key_fingerprint=result["public_key_fingerprint"],
+            worker_uid=int(result["worker_uid"]),
+            worker_gid=int(result["worker_gid"]),
+        )
+
+    def verify_prelaunch(self, run: RemoteTcbRun) -> Mapping[str, Any]:
+        return self._request({
+            "op": "verify_prelaunch",
+            "run_id": run.identity.run_id,
+        })["result"]
+
+    def finalize(self, run: RemoteTcbRun, *, timeout_seconds: float = 5.0) -> Mapping[str, Any]:
+        return self._request({
+            "op": "finalize",
+            "run_id": run.identity.run_id,
+            "timeout_seconds": timeout_seconds,
+        })
+
+    def abort(self, run: RemoteTcbRun, *, timeout_seconds: float = 5.0) -> Mapping[str, Any]:
+        return self._request({
+            "op": "abort",
+            "run_id": run.identity.run_id,
+            "timeout_seconds": timeout_seconds,
+        })
