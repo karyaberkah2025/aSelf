@@ -13,6 +13,27 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 REQUIRED_CONTROLLERS = frozenset({"cpu", "memory", "pids"})
 
+
+def _github_actions_context_error() -> str | None:
+    """Refuse host-mutating lifecycle probes outside the checked-out GHA job."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return "GITHUB_ACTIONS is not exactly 'true'"
+    workspace = os.environ.get("GITHUB_WORKSPACE", "")
+    if not workspace:
+        return "GITHUB_WORKSPACE is missing"
+    try:
+        if Path(workspace).resolve() != REPO_ROOT.resolve():
+            return "GITHUB_WORKSPACE does not resolve to the repository root"
+    except OSError as exc:
+        return f"GITHUB_WORKSPACE cannot be resolved: {type(exc).__name__}"
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if not run_id.isascii() or not run_id.isdecimal():
+        return "GITHUB_RUN_ID is missing or malformed"
+    commit = os.environ.get("GITHUB_SHA", "")
+    if len(commit) != 40 or any(ch not in "0123456789abcdef" for ch in commit):
+        return "GITHUB_SHA is missing or is not a lowercase 40-hex commit"
+    return None
+
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -270,6 +291,14 @@ def _capture_outer_unit_policy(evidence_dir: Path) -> dict[str, Any]:
 
 
 def main() -> int:
+    context_error = _github_actions_context_error()
+    if context_error is not None:
+        print(
+            "BLOCKED: delegated lifecycle probe requires a verified GitHub Actions "
+            f"job context: {context_error}",
+            file=sys.stderr,
+        )
+        return 2
     evidence_dir = REPO_ROOT / "evidence"
     evidence_dir.mkdir(parents=True, exist_ok=True)
     try:
