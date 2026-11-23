@@ -1,0 +1,466 @@
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from sandbox.systemd_tcb_controller import (
+    SystemdTcbController,
+    SystemdTcbLimits,
+)
+from sandbox.execution_backend import SandboxLimits
+
+
+def test_tcb_limits_reject_nonpositive_and_non_integer_values():
+    with pytest.raises(ValueError):
+        SystemdTcbLimits(tasks_max=0).validate()
+    with pytest.raises(ValueError):
+        SystemdTcbLimits(memory_max_bytes=True).validate()
+
+
+def test_worker_must_not_share_tcb_uid_or_gid():
+    with pytest.raises(ValueError, match="distinct UID and GID"):
+        SystemdTcbController(
+            tcb_uid=os.getuid(),
+            tcb_gid=os.getgid(),
+            worker_uid=os.getuid(),
+            worker_gid=os.getgid() + 1,
+            backend_uid=os.getuid() + 2,
+            backend_gid=os.getgid() + 2,
+            private_key_path="/not/opened",
+            key_id="tcb-test",
+            expected_public_key_fingerprint="a" * 64,
+            state_dir="/not/opened",
+            launcher_path="/not/opened",
+            launcher_sha256="b" * 64,
+        )
+
+
+def test_run_unit_name_is_strictly_scoped():
+    controller = object.__new__(SystemdTcbController)
+    assert controller._unit_name("run-" + "a" * 24) == (
+        "frontier-run@run-" + "a" * 24 + ".service"
+    )
+    with pytest.raises(ValueError):
+        controller._unit_name("attacker.service")
+
+
+def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
+    controller = object.__new__(SystemdTcbController)
+    controller.limits = SystemdTcbLimits()
+    controller.worker_uid = 65534
+    controller.worker_gid = 65534
+    controller.backend_uid = 1001
+    controller.backend_gid = 1001
+    controller.launcher_sha256 = "c" * 64
+    controller.launcher_path = "/usr/libexec/frontier/frontier-clone3-launcher"
+    manifest = {
+        "schema_version": 1,
+        "bwrap_binary_sha256": "a" * 64,
+        "bwrap_argv": [],
+        "helper_argv": [],
+        "worker_interpreter_argv": [],
+        "mount_layout": [],
+        "namespace_flags": [],
+        "uid": 65534,
+        "gid": 65534,
+        "seccomp_bwrap_sha256": "b" * 64,
+        "seccomp_worker_sha256": "c" * 64,
+        "seccomp_filter_mode": "strict",
+        "seccomp_layers": [],
+        "no_new_privs": True,
+        "cgroup_controllers": {},
+        "rlimits": {},
+        "rlimits_inherited": {},
+        "runtime_limits": {},
+        "enforcement_status": {},
+        "apparmor_profile": "UNVERIFIED",
+        "cgroup_bpf_policy_sha256": "UNVERIFIED",
+        "helper_sha256": "d" * 64,
+        "worker_bootstrap_sha256": "e" * 64,
+        "interpreter_sha256": "f" * 64,
+        "payload_binding": {
+            "schema": "frontier-payload-binding-v1",
+            "source_sha256": "1" * 64,
+            "source_size": 7,
+            "input_sha256": "2" * 64,
+            "input_size": 2,
+            "payload_sha256": "3" * 64,
+            "payload_size": 64,
+        },
+        "backend_owner": {
+            "pid": 12345,
+            "uid": 1001,
+            "gid": 1001,
+            "process_start_time": "123",
+            "boot_id": "11111111-2222-3333-4444-555555555555",
+        },
+        **controller.policy_binding(),
+    }
+    first, policy = controller._canonical_policy_digest(manifest)
+    changed = dict(manifest)
+    changed["uid"] = 65533
+    second, _ = controller._canonical_policy_digest(changed)
+    assert first != second
+    assert policy["Type"] == "exec"
+    assert policy["Restart"] == "no"
+    assert policy["Delegate"] == "yes"
+    assert policy["DelegateSubgroup"] == "init"
+    assert policy["KillMode"] == "control-group"
+    assert manifest["systemd_unit_policy"]["User"] == "frontier-backend"
+
+
+def test_run_template_pins_one_shot_control_group_lifecycle():
+    from pathlib import Path
+
+    unit = (Path(__file__).resolve().parents[1] / "systemd/frontier-run@.service").read_text(
+        encoding="utf-8"
+    )
+    assert "Type=exec" in unit
+    assert "Restart=no" in unit
+    assert "KillMode=control-group" in unit
+    assert "OOMPolicy=kill" in unit
+    assert "ExecStart=/usr/bin/sleep infinity" in unit
+    assert "MainPID must never be treated as worker identity" in unit
+
+
+def test_host_cgroup_tree_proves_worker_cannot_write_outside_envelope():
+    from pathlib import Path
+
+    cgroup_root = Path("/sys/fs/cgroup")
+    if not (cgroup_root / "system.slice").is_dir():
+        pytest.skip("host does not expose the expected system.slice cgroup tree")
+    controller = object.__new__(SystemdTcbController)
+    controller.cgroup_root = cgroup_root
+    controller.worker_uid = 65534
+    controller.worker_gid = 65534
+    controller.backend_uid = 1001
+    controller.backend_gid = 1001
+    assert controller._verify_worker_dac_containment(
+        cgroup_root / "system.slice"
+    ) is True
+
+
+def test_worker_dac_closure_premise_rejects_writable_sibling_cgroup(tmp_path):
+    from pathlib import Path
+
+    cgroup_root = tmp_path / "cgroup"
+    parent = cgroup_root / "system.slice"
+    root = parent / ("frontier-run@run-" + "a" * 24 + ".service")
+    leaf = root / "init"
+    sibling = parent / "other.service"
+    for directory in (cgroup_root, parent, root, leaf, sibling):
+        directory.mkdir(parents=True, exist_ok=True, mode=0o755)
+        (directory / "cgroup.procs").write_text("", encoding="ascii")
+        (directory / "cgroup.procs").chmod(0o644)
+
+    controller = object.__new__(SystemdTcbController)
+    controller.cgroup_root = cgroup_root
+    controller.worker_uid = 65534
+    controller.worker_gid = 65534
+    controller.backend_uid = 1001
+    controller.backend_gid = 1001
+
+    assert controller._verify_worker_dac_containment(parent, root, leaf) is True
+    (sibling / "cgroup.procs").chmod(0o666)
+    assert controller._verify_worker_dac_containment(parent, root, leaf) is False
+
+
+def test_worker_dac_closure_premise_rejects_writable_ancestor_directory(tmp_path):
+    cgroup_root = tmp_path / "cgroup"
+    parent = cgroup_root / "system.slice"
+    root = parent / ("frontier-run@run-" + "b" * 24 + ".service")
+    leaf = root / "init"
+    for directory in (cgroup_root, parent, root, leaf):
+        directory.mkdir(parents=True, exist_ok=True, mode=0o755)
+        (directory / "cgroup.procs").write_text("", encoding="ascii")
+        (directory / "cgroup.procs").chmod(0o644)
+
+    controller = object.__new__(SystemdTcbController)
+    controller.cgroup_root = cgroup_root
+    controller.worker_uid = 65534
+    controller.worker_gid = 65534
+    controller.backend_uid = 1001
+    controller.backend_gid = 1001
+
+    assert controller._verify_worker_dac_containment(parent, root, leaf) is True
+    parent.chmod(0o777)
+    assert controller._verify_worker_dac_containment(parent, root, leaf) is False
+
+
+def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
+    from types import SimpleNamespace
+
+    run_id = "run-" + "a" * 24
+    root = tmp_path / "frontier-run@unit.service"
+    leaf = root / "init"
+    root.mkdir()
+    leaf.mkdir()
+    root_values = {
+        "memory.max": str(SandboxLimits().memory_max_bytes),
+        "pids.max": str(SandboxLimits().pids_max),
+        "cpu.max": f"{SandboxLimits().cpu_quota_us} {SandboxLimits().cpu_period_us}",
+        "memory.oom.group": "1",
+    }
+    for name, value in root_values.items():
+        (root / name).write_text(value + "\n", encoding="ascii")
+    (leaf / "cgroup.type").write_text("domain\n", encoding="ascii")
+    (leaf / "cgroup.subtree_control").write_text("", encoding="ascii")
+
+    root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    pin = SimpleNamespace(fd=root_fd, matches_current_path=lambda: True)
+    handle = SimpleNamespace(
+        identity=SimpleNamespace(run_id=run_id),
+        root_pin=pin,
+        leaf_fd=leaf_fd,
+        leaf_path=leaf,
+        policy_manifest={"cgroup_controllers": {
+            "memory.max": SandboxLimits().memory_max_bytes,
+            "pids.max": SandboxLimits().pids_max,
+            "cpu.max": {"quota_us": SandboxLimits().cpu_quota_us,
+                        "period_us": SandboxLimits().cpu_period_us},
+            "memory.oom.group": True,
+        }},
+        leaf_policy_verified=False,
+        resource_policy_verified=True,
+    )
+    controller = object.__new__(SystemdTcbController)
+    controller.limits = SystemdTcbLimits(
+        tasks_max=SandboxLimits().pids_max,
+        memory_max_bytes=SandboxLimits().memory_max_bytes,
+    )
+    controller._runs = {run_id: handle}
+    handle.identity.unit_name = "frontier-run@unit.service"
+    handle.unit_policy = {
+        "Type": "exec",
+        "Restart": "no",
+        "User": "frontier-backend",
+        "Slice": "system.slice",
+        "Group": "frontier-backend",
+        "Delegate": "yes",
+        "DelegateSubgroup": "init",
+        "KillMode": "control-group",
+        "TimeoutStopUSec": "5s",
+        "TasksMax": str(SandboxLimits().pids_max),
+        "MemoryMax": str(SandboxLimits().memory_max_bytes),
+        "RuntimeMaxUSec": "2min",
+        "OOMPolicy": "kill",
+    }
+    controller._show = lambda unit, name, check=False: handle.unit_policy[name]
+    try:
+        result = controller.verify_prelaunch_policy(handle)
+        assert result["verified"] is True
+        assert result["authority"] == "systemd-unit-cgroup-root"
+        assert result["observed"] == root_values
+        assert not (leaf / "memory.max").exists()
+        assert handle.resource_policy_verified is True
+    finally:
+        os.close(leaf_fd)
+        os.close(root_fd)
+
+
+def test_tcb_rejects_unit_root_limits_more_permissive_than_manifest(tmp_path):
+    from types import SimpleNamespace
+
+    run_id = "run-" + "b" * 24
+    root = tmp_path / "root"
+    leaf = root / "init"
+    root.mkdir()
+    leaf.mkdir()
+    root_values = {
+        "memory.max": str(2 * SandboxLimits().memory_max_bytes),
+        "pids.max": str(SandboxLimits().pids_max),
+        "cpu.max": f"{SandboxLimits().cpu_quota_us} {SandboxLimits().cpu_period_us}",
+        "memory.oom.group": "1",
+    }
+    for name, value in root_values.items():
+        (root / name).write_text(value + "\n", encoding="ascii")
+    (leaf / "cgroup.type").write_text("domain\n", encoding="ascii")
+    (leaf / "cgroup.subtree_control").write_text("", encoding="ascii")
+
+    root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    pin = SimpleNamespace(fd=root_fd, matches_current_path=lambda: True)
+    handle = SimpleNamespace(
+        identity=SimpleNamespace(run_id=run_id),
+        root_pin=pin,
+        leaf_fd=leaf_fd,
+        leaf_path=leaf,
+        policy_manifest={"cgroup_controllers": {
+            "memory.max": SandboxLimits().memory_max_bytes,
+            "pids.max": SandboxLimits().pids_max,
+            "cpu.max": {"quota_us": SandboxLimits().cpu_quota_us,
+                        "period_us": SandboxLimits().cpu_period_us},
+            "memory.oom.group": True,
+        }},
+        leaf_policy_verified=False,
+        resource_policy_verified=True,
+    )
+    controller = object.__new__(SystemdTcbController)
+    controller.limits = SystemdTcbLimits()
+    controller._runs = {run_id: handle}
+    handle.identity.unit_name = "frontier-run@unit.service"
+    handle.unit_policy = {
+        "User": "frontier-backend",
+        "Slice": "system.slice",
+        "Group": "frontier-backend",
+        "Delegate": "yes",
+        "DelegateSubgroup": "init",
+        "KillMode": "control-group",
+        "TimeoutStopUSec": "5s",
+        "TasksMax": str(SandboxLimits().pids_max),
+        "MemoryMax": str(SandboxLimits().memory_max_bytes),
+        "RuntimeMaxUSec": "2min",
+        "OOMPolicy": "kill",
+    }
+    controller._show = lambda unit, name, check=False: handle.unit_policy[name]
+    try:
+        result = controller.verify_prelaunch_policy(handle)
+        assert result["verified"] is False
+        assert result["no_more_permissive_than_requested"] is False
+        assert handle.resource_policy_verified is False
+    finally:
+        os.close(leaf_fd)
+        os.close(root_fd)
+
+
+
+def test_tcb_rejects_systemd_unit_policy_drift_even_when_cgroup_files_match(tmp_path):
+    from types import SimpleNamespace
+
+    run_id = "run-" + "c" * 24
+    root = tmp_path / "root"
+    leaf = root / "init"
+    root.mkdir()
+    leaf.mkdir()
+    root_values = {
+        "memory.max": str(SandboxLimits().memory_max_bytes),
+        "pids.max": str(SandboxLimits().pids_max),
+        "cpu.max": f"{SandboxLimits().cpu_quota_us} {SandboxLimits().cpu_period_us}",
+        "memory.oom.group": "1",
+    }
+    for name, value in root_values.items():
+        (root / name).write_text(value + "\\n", encoding="ascii")
+    (leaf / "cgroup.type").write_text("domain\\n", encoding="ascii")
+    (leaf / "cgroup.subtree_control").write_text("", encoding="ascii")
+    root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    unit_policy = {"TasksMax": str(SandboxLimits().pids_max), "MemoryMax": str(SandboxLimits().memory_max_bytes)}
+    pin = SimpleNamespace(fd=root_fd, matches_current_path=lambda: True)
+    handle = SimpleNamespace(
+        identity=SimpleNamespace(
+            run_id=run_id, unit_name="frontier-run@unit.service"
+        ),
+        root_pin=pin,
+        leaf_fd=leaf_fd,
+        leaf_path=leaf,
+        policy_manifest={"cgroup_controllers": {
+            "memory.max": SandboxLimits().memory_max_bytes,
+            "pids.max": SandboxLimits().pids_max,
+            "cpu.max": {"quota_us": SandboxLimits().cpu_quota_us,
+                        "period_us": SandboxLimits().cpu_period_us},
+            "memory.oom.group": True,
+        }},
+        unit_policy=unit_policy,
+        leaf_policy_verified=False,
+        resource_policy_verified=True,
+    )
+    controller = object.__new__(SystemdTcbController)
+    controller.limits = SystemdTcbLimits()
+    controller._runs = {run_id: handle}
+    controller._show = lambda unit, name, check=False: (
+        "999" if name == "TasksMax" else unit_policy[name]
+    )
+    try:
+        result = controller.verify_prelaunch_policy(handle)
+        assert result["verified"] is False
+        assert result["systemd_unit_policy_verified"] is False
+        assert handle.resource_policy_verified is False
+    finally:
+        os.close(leaf_fd)
+        os.close(root_fd)
+
+
+def test_observe_after_stop_only_claims_preserved_confinement_with_complete_proof(tmp_path):
+    from types import SimpleNamespace
+
+    root = tmp_path / "run"
+    root.mkdir()
+    parent_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    root_stat = os.fstat(root_fd)
+    parent_stat = os.fstat(parent_fd)
+    identity = SimpleNamespace(
+        run_id="run-" + "d" * 24,
+        unit_name="frontier-run@unit.service",
+        invocation_id="a" * 32,
+        control_group="/system.slice/frontier-run@unit.service",
+        cgroup_dev=root_stat.st_dev,
+        cgroup_ino=root_stat.st_ino,
+        delegated_parent="/system.slice",
+        parent_dev=parent_stat.st_dev,
+        parent_ino=parent_stat.st_ino,
+        policy_digest="b" * 64,
+        enrollment_record_digest="c" * 64,
+        cgroup_type="domain",
+    )
+    handle = SimpleNamespace(
+        identity=identity,
+        root_pin=SimpleNamespace(fd=root_fd),
+        parent_pin=SimpleNamespace(fd=parent_fd, path=tmp_path),
+        root_path=root,
+        resource_policy_verified=True,
+        leaf_policy_verified=True,
+        closure_premise_verified=True,
+        restart_policy="no",
+        n_restarts=0,
+        unit_result="signal",
+        oom_kill_count=0,
+        finalizer_kill_attributed=True,
+    )
+    controller = SimpleNamespace(
+        tcb_authority_present=True,
+        _runs={identity.run_id: handle},
+        _verify_enrollment_record=lambda _handle: True,
+        _verify_worker_dac_containment=lambda *_args: True,
+        _show=lambda _unit, prop, check=False: {
+            "ActiveState": "inactive",
+            "SubState": "dead",
+            "InvocationID": identity.invocation_id,
+            "ControlGroup": identity.control_group,
+            "Restart": "no",
+            "NRestarts": "0",
+            "Result": "signal",
+        }.get(prop, ""),
+    )
+    try:
+        root.rmdir()
+        observation = SystemdTcbController.observe_after_stop(controller, identity)
+        assert observation.cgroup_root_removed is True
+        assert observation.cgroup_root_identity_verified is True
+        assert observation.resource_policy_verified is True
+        assert observation.enrollment_record_verified is True
+        assert observation.confinement_policy_preserved is True
+        assert observation.dac_containment_verified is True
+
+        handle.closure_premise_verified = False
+        observation = SystemdTcbController.observe_after_stop(controller, identity)
+        assert observation.dac_containment_verified is False
+        handle.closure_premise_verified = True
+
+        handle.resource_policy_verified = False
+        observation = SystemdTcbController.observe_after_stop(controller, identity)
+        assert observation.confinement_policy_preserved is False
+    finally:
+        os.close(root_fd)
+        os.close(parent_fd)
+
+
+
+def test_tcb_and_backend_default_resource_limits_are_aligned():
+    backend_limits = SandboxLimits()
+    tcb_limits = SystemdTcbLimits()
+    assert tcb_limits.tasks_max == backend_limits.pids_max
+    assert tcb_limits.memory_max_bytes == backend_limits.memory_max_bytes
+    assert tcb_limits.cpu_quota_percent == 100
