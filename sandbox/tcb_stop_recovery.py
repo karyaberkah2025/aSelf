@@ -119,7 +119,14 @@ class StopRecoveryCoordinator:
 
     def _journal_state(self, pre_properties: Mapping[str, object]):
         head, entries = self.journal.verify()
-        if not entries:
+        if not entries or entries[0].event != "RUN_START_INTENT":
+            raise StopRecoveryBlocked("anchored RUN_START_INTENT is missing")
+        expected_start = self.provenance.get("run_start_intent")
+        if not isinstance(expected_start, Mapping) or dict(entries[0].body) != dict(expected_start):
+            raise StopRecoveryBlocked("WAL RUN_START_INTENT does not match the durable start-intent record")
+
+        stop_entries = entries[1:]
+        if not stop_entries:
             n_restarts = self._restart_count(pre_properties.get("NRestarts"))
             if n_restarts is None:
                 raise StopRecoveryBlocked("pre-stop NRestarts snapshot is unavailable")
@@ -128,9 +135,9 @@ class StopRecoveryCoordinator:
             head, entries = self.journal.verify()
             return head, entries, n_restarts
 
-        first = entries[0]
+        first = stop_entries[0]
         if first.event != "STOP_INTENT":
-            raise StopRecoveryBlocked("WAL does not begin with STOP_INTENT")
+            raise StopRecoveryBlocked("WAL does not transition from RUN_START_INTENT to STOP_INTENT")
         recorded = dict(first.body)
         n_restarts = self._restart_count(recorded.get("n_restarts"))
         if n_restarts is None:
@@ -139,7 +146,7 @@ class StopRecoveryCoordinator:
             raise StopRecoveryBlocked("WAL STOP_INTENT does not bind the current enrolled identity")
         current_n_restarts = self._restart_count(pre_properties.get("NRestarts"))
         if current_n_restarts != n_restarts and not any(
-            item.event == "STOP_JOB_DONE" for item in entries
+            item.event == "STOP_JOB_DONE" for item in stop_entries
         ):
             raise StopRecoveryBlocked("NRestarts changed after STOP_INTENT; refusing retry")
         return head, entries, n_restarts
@@ -188,7 +195,10 @@ class StopRecoveryCoordinator:
     def execute(self) -> StopRecoveryResult:
         pin = None
         head, entries = self.journal.verify()
-        had_prior_wal = bool(entries)
+        had_prior_wal = any(entry.event in {
+            "STOP_INTENT", "STOP_RETRY_INTENT", "STOP_JOB_FAILED",
+            "STOP_JOB_DONE", "CLEANUP_VERIFIED", "UNIT_GC_VERIFIED",
+        } for entry in entries)
         has_done = any(entry.event == "STOP_JOB_DONE" for entry in entries)
         try:
             pin = self.unit_pin_factory(
@@ -232,6 +242,7 @@ class StopRecoveryCoordinator:
                         "StopUnit completion was not positively observed"
                     ) from exc
                 head = self.journal.append("STOP_JOB_DONE", job)
+                head, entries = self.journal.verify()
             else:
                 job_entries = [entry for entry in entries if entry.event == "STOP_JOB_DONE"]
                 if not job_entries or job_entries[-1].body.get("result") != "done":
@@ -312,6 +323,7 @@ class StopRecoveryCoordinator:
                                 "job_path": job["job_path"],
                             },
                         )
+                        head, entries = self.journal.verify()
                     if entries[-1].event != "UNIT_GC_VERIFIED":
                         head = self.journal.append(
                             "UNIT_GC_VERIFIED",
