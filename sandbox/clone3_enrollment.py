@@ -18,7 +18,7 @@ import signal
 import stat
 from dataclasses import dataclass
 from typing import Mapping, Sequence
-
+\nfrom sandbox.fd_hygiene import close_fds, cmsg_cloexec_flag, extract_scm_rights_fds\n
 
 _CLONE_PIDFD = 0x00001000
 _CLONE_INTO_CGROUP = 0x200000000
@@ -257,31 +257,37 @@ def launch_with_native_clone3(
         os.close(error_w)
         error_w = -1
         payload, ancillary, flags, _address = parent_sock.recvmsg(
-            8, socket.CMSG_SPACE(array.array("i", [0]).itemsize)
+            8,
+            socket.CMSG_SPACE(4 * array.array("i").itemsize),
+            cmsg_cloexec_flag(),
         )
-        received_pidfd = -1
-        for level, kind, data in ancillary:
-            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-                descriptors = array.array("i")
-                descriptors.frombytes(data[: descriptors.itemsize])
-                if descriptors:
-                    if received_pidfd >= 0:
-                        os.close(descriptors[0])
-                        raise Clone3Unavailable("native launcher returned multiple pidfds")
-                    received_pidfd = descriptors[0]
-        if flags & socket.MSG_CTRUNC or len(payload) != 8 or received_pidfd < 0:
-            process.wait()
-            error_bytes = os.read(error_r, 4)
-            error_number = struct.unpack("i", error_bytes)[0] if len(error_bytes) == 4 else None
-            raise Clone3Unavailable(
-                f"native clone3 launcher failed before enrollment; errno={error_number}"
-            )
-        pid, _status = struct.unpack("ii", payload)
-        if pid <= 0:
-            os.close(received_pidfd)
-            process.wait()
-            raise Clone3Unavailable("native launcher returned an invalid child PID")
-        return NativeEnrolledProcess(process, pid, received_pidfd)
+        received_fds = extract_scm_rights_fds(ancillary)
+        try:
+            if (
+                flags & getattr(socket, "MSG_CTRUNC", 0)
+                or flags & getattr(socket, "MSG_TRUNC", 0)
+                or len(payload) != 8
+                or len(received_fds) != 1
+            ):
+                process.wait()
+                error_bytes = os.read(error_r, 4)
+                error_number = struct.unpack("i", error_bytes)[0] if len(error_bytes) == 4 else None
+                raise Clone3Unavailable(
+                    f"native clone3 launcher failed before enrollment; errno={error_number}"
+                )
+            pid, _status = struct.unpack("ii", payload)
+            if pid <= 0:
+                process.wait()
+                raise Clone3Unavailable("native launcher returned an invalid child PID")
+            received_pidfd = received_fds.pop()
+            if os.get_inheritable(received_pidfd):
+                os.set_inheritable(received_pidfd, False)
+            if os.get_inheritable(received_pidfd):
+                close_fds((received_pidfd,))
+                raise Clone3Unavailable("native launcher pidfd remained inheritable")
+            return NativeEnrolledProcess(process, pid, received_pidfd)
+        finally:
+            close_fds(received_fds)
     except Exception:
         if process is not None and process.poll() is None:
             process.kill()
