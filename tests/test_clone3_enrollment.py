@@ -123,3 +123,29 @@ def test_native_launcher_fails_closed_when_kernel_rejects_non_cgroup_fd(tmp_path
     finally:
         os.close(cgroup_fd)
         os.close(executable_fd)
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"cgroup_fd": 4, "executable_fd": 4, "keep_fds": ()}, "must be distinct"),
+        ({"cgroup_fd": 4, "executable_fd": 5, "keep_fds": (4,)}, "must not include cgroup"),
+        ({"cgroup_fd": 4, "executable_fd": 5, "keep_fds": (5,)}, "must not include cgroup"),
+        ({"cgroup_fd": 4, "executable_fd": 5, "keep_fds": (3,)}, "FD 3 is reserved"),
+        ({"cgroup_fd": 4, "executable_fd": 5, "keep_fds": (8, 8)}, "duplicate descriptors"),
+        ({"cgroup_fd": True, "executable_fd": 5, "keep_fds": ()}, "exact FDs"),
+        ({"cgroup_fd": 4, "executable_fd": 5, "launcher_fd": 4, "keep_fds": ()}, "must be distinct"),
+    ],
+)
+def test_clone3_fd_contract_rejects_privileged_or_ambiguous_fd_aliases(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        module.validate_launch_fd_contract(**kwargs)
+
+
+def test_clone3_fd_contract_accepts_explicit_worker_allowlist():
+    assert module.validate_launch_fd_contract(
+        cgroup_fd=10,
+        executable_fd=11,
+        launcher_fd=12,
+        keep_fds=(13, 14, 15),
+    ) == (13, 14, 15)

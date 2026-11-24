@@ -25,6 +25,8 @@ def _controller(tmp_path: Path, *, invocation: str, control_group: str):
     controller.cgroup_root = tmp_path
     controller.state_dir = state
     controller.tcb_uid = os.getuid()
+    controller.tcb_gid = os.getgid()
+    state.chmod(0o700)
     controller.systemctl = "/bin/systemctl"
     controller._runs = {}
     controller._show = lambda name, prop, check=False: {
@@ -321,3 +323,126 @@ def test_tcb_daemon_close_preserves_active_systemd_run_for_next_adoption():
         os.fstat(launcher_fd)
     with pytest.raises(OSError):
         os.fstat(private_key_fd)
+
+
+def test_startup_recovery_blocks_lease_without_start_intent_when_unit_is_absent(tmp_path):
+    from sandbox.systemd_tcb_controller import TcbBlocked
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    state.chmod(0o700)
+    controller = object.__new__(SystemdTcbController)
+    controller.state_dir = state
+    controller.tcb_uid = os.getuid()
+    controller.tcb_gid = os.getgid()
+    run_id = "run-" + "d" * 24
+    controller._create_immutable_state_record(
+        f"{run_id}.lease.json",
+        {"schema": "frontier-tcb-unit-lease-v1", "run_id": run_id, "state": "RESERVED"},
+    )
+
+    with pytest.raises(TcbBlocked, match="unresolved durable TCB intent"):
+        controller._verify_terminal_receipts_for_vanished_units(set())
+
+
+def test_startup_recovery_blocks_start_intent_without_terminal_receipt_when_unit_is_absent(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    state.chmod(0o700)
+    controller = object.__new__(SystemdTcbController)
+    controller.state_dir = state
+    controller.tcb_uid = os.getuid()
+    controller.tcb_gid = os.getgid()
+    run_id = "run-" + "e" * 24
+    controller._create_immutable_state_record(
+        f"{run_id}.lease.json",
+        {"schema": "frontier-tcb-unit-lease-v1", "run_id": run_id, "state": "RESERVED"},
+    )
+    controller._create_immutable_state_record(
+        f"{run_id}.start-intent.json",
+        {"schema": "frontier-tcb-start-intent-v1", "run_id": run_id, "state": "START_INTENT_DURABLE"},
+    )
+
+    with pytest.raises(TcbBlocked, match="unresolved durable TCB intent"):
+        controller._verify_terminal_receipts_for_vanished_units(set())
+
+
+def test_terminal_recovery_validates_original_boot_id_after_host_reboot(tmp_path, monkeypatch):
+    """A verified terminal receipt must remain verifiable after a later boot."""
+    import sandbox.systemd_tcb_controller as controller_module
+    monkeypatch.setattr(controller_module, "build_policy_digest", lambda _manifest: "b" * 64)
+
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    state.chmod(0o700)
+    controller = object.__new__(SystemdTcbController)
+    controller.state_dir = state
+    controller.tcb_uid = os.getuid()
+    controller.tcb_gid = os.getgid()
+    controller._current_boot_id = lambda: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+    run_id = "run-" + "f" * 24
+    unit = controller._unit_name(run_id)
+    original_boot = "11111111-2222-3333-4444-555555555555"
+    owner = {
+        "pid": 1234,
+        "uid": 1001,
+        "gid": 1001,
+        "process_start_time": "12345",
+        "boot_id": original_boot,
+    }
+    policy = {
+        "backend_owner": owner,
+        "payload_binding": {"payload_sha256": "c" * 64},
+    }
+    policy_digest = "b" * 64
+    payload_digest = "c" * 64
+    systemd_owner = ":1.42"
+    common = {
+        "run_id": run_id,
+        "unit_name": unit,
+        "boot_id": original_boot,
+        "tcb_uid": controller.tcb_uid,
+        "tcb_gid": controller.tcb_gid,
+        "policy_digest": policy_digest,
+        "payload_digest": payload_digest,
+        "backend_pid": owner["pid"],
+        "backend_uid": owner["uid"],
+        "backend_gid": owner["gid"],
+        "backend_start_time": owner["process_start_time"],
+        "backend_boot_id": owner["boot_id"],
+        "systemd_owner": systemd_owner,
+    }
+    lease_digest = controller._create_immutable_state_record(
+        f"{run_id}.lease.json",
+        {
+            "schema": "frontier-tcb-unit-lease-v1",
+            **common,
+            "state": "RESERVED",
+        },
+    )
+    intent_digest = controller._create_immutable_state_record(
+        f"{run_id}.start-intent.json",
+        {
+            "schema": "frontier-tcb-start-intent-v1",
+            **common,
+            "unit_lease_sha256": lease_digest,
+            "state": "START_INTENT_DURABLE",
+        },
+    )
+    enrollment = {
+        "systemd_owner": systemd_owner,
+        "unit_lease_sha256": lease_digest,
+        "start_intent_sha256": intent_digest,
+    }
+
+    # The ordinary live-orphan path remains bound to the current host boot.
+    with pytest.raises(TcbBlocked, match="boot identity"):
+        controller._verify_start_intent_for_recovery(
+            run_id, unit, enrollment, policy
+        )
+
+    # The offline terminal-receipt path validates the durable original boot ID.
+    assert controller._verify_start_intent_for_recovery(
+        run_id, unit, enrollment, policy, expected_boot_id=original_boot
+    ) == (lease_digest, intent_digest)
