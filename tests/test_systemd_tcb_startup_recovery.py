@@ -53,9 +53,13 @@ def test_startup_recovery_quarantines_missing_enrollment_record_without_stopping
         control_group=f"/system.slice/{unit}",
     )
 
-    with pytest.raises(TcbBlocked, match="no enrollment record"):
-        controller.recover_startup_orphans(timeout_seconds=0.2)
+    result = controller.recover_startup_orphans(timeout_seconds=0.2)
 
+    assert result == [{
+        "run_id": run_id,
+        "unit_name": unit,
+        "status": "QUARANTINED_NO_ENROLLMENT",
+    }]
     assert calls == []
     assert root.is_dir()
 
@@ -69,9 +73,13 @@ def test_startup_recovery_blocks_control_group_mismatch_without_stopping(tmp_pat
         control_group="/system.slice/other.service",
     )
 
-    with pytest.raises(TcbBlocked, match="ambiguous"):
-        controller.recover_startup_orphans(timeout_seconds=0.2)
+    result = controller.recover_startup_orphans(timeout_seconds=0.2)
 
+    assert result == [{
+        "run_id": run_id,
+        "unit_name": unit,
+        "status": "QUARANTINED_NO_ENROLLMENT",
+    }]
     assert calls == []
     assert root.is_dir()
 
