@@ -1,8 +1,8 @@
 {
   "schema": "FRONTIER-PYTEST-NODEIDS-1",
-  "baseline_label": "security-sandbox-hardening-2026-11-25-p3",
-  "source_base_commit": "ac7a4d2202220f30c59e0fce0e1df6877610148a",
-  "count": 502,
+  "baseline_label": "security-sandbox-hardening-2026-11-25-p4",
+  "source_base_commit": "7327b265c5a1fa4e4e0c44e9b4e6b1974f930f9d",
+  "count": 503,
   "nodeids": [
     "tests/test_aeda_aggregate.py::AggregatorTests::test_arch_drift_rejected",
     "tests/test_aeda_aggregate.py::AggregatorTests::test_conditional_is_candidate_only",
@@ -332,6 +332,7 @@
     "tests/test_systemd_run_envelope_probe.py::test_procfs_membership_uses_systemd_control_group_not_mount_path",
     "tests/test_systemd_tcb_controller.py::test_begin_run_failure_after_start_performs_exact_stop_and_retains_tombstones",
     "tests/test_systemd_tcb_controller.py::test_begin_run_fsyncs_intent_before_correlated_start_and_persists_enrollment",
+    "tests/test_systemd_tcb_controller.py::test_closed_cgroup_proof_fd_is_unknown_not_dead",
     "tests/test_systemd_tcb_controller.py::test_durable_start_intent_and_single_use_lease_precede_systemd_side_effects",
     "tests/test_systemd_tcb_controller.py::test_host_cgroup_tree_proves_worker_cannot_write_outside_envelope",
     "tests/test_systemd_tcb_controller.py::test_invocation_read_status_distinguishes_empty_from_command_failure",
