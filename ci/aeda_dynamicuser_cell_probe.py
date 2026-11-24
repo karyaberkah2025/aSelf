@@ -406,7 +406,36 @@ result = {
 print("FRONTIER_INNER=" + json.dumps(result, sort_keys=True))
 """
 
-def _bwrap_command() -> list[str]:
+def _stack_onexec_python(inner_script: str) -> str:
+    """Start in the setup profile, stack the worker profile, then exec payload."""
+    return f'''import ctypes
+import errno
+import os
+import sys
+import time
+
+try:
+    library = ctypes.CDLL("libapparmor.so.1", use_errno=True)
+    stack_onexec = library.aa_stack_onexec
+    stack_onexec.argtypes = [ctypes.c_char_p]
+    stack_onexec.restype = ctypes.c_int
+except (OSError, AttributeError) as exc:
+    print("FRONTIER_STACK_ONEXEC_ERROR=" + type(exc).__name__, file=sys.stderr, flush=True)
+    raise SystemExit(112) from exc
+
+ctypes.set_errno(0)
+if stack_onexec(b"frontier-ci-bwrap-worker") < 0:
+    error_number = ctypes.get_errno() or errno.EIO
+    print(f"FRONTIER_STACK_ONEXEC_ERRNO={{error_number}}", file=sys.stderr, flush=True)
+    time.sleep(0.2)
+    raise SystemExit(111)
+
+os.execv({PYTHON!r}, [{PYTHON!r}, "-I", "-S", "-B", "-c", {inner_script!r}])
+raise SystemExit(113)
+'''
+
+
+def _bwrap_command(inner_script: str | None = None) -> list[str]:
     if not Path(BWRAP).is_file() or not os.access(BWRAP, os.X_OK):
         raise FileNotFoundError(f"pinned Bubblewrap executable is unavailable: {BWRAP}")
     command = [
@@ -471,7 +500,9 @@ def _bwrap_command() -> list[str]:
             "-I",
             "-S",
             "-c",
-            _inner_bwrap_python(),
+            _stack_onexec_python(
+                inner_script if inner_script is not None else _inner_bwrap_python()
+            ),
         ]
     )
     return command
