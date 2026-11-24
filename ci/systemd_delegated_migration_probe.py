@@ -9,21 +9,78 @@ tracked long-lived descendants exit after stopping the disposable unit.
 """
 from __future__ import annotations
 
+import argparse
 import errno
 import json
 import os
-import sys
+import re
 import signal
+import subprocess
+import sys
 import time
 from pathlib import Path
-
-import sys
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from sandbox.cgroup_migration import build_migration_plan, is_within_cgroup
 
+
+
+from ci.disposable_vm_guard import require_disposable_systemd_vm
+
+def validate_probe_paths(marker_path: Path, enrollment_gate: Path | None) -> None:
+    if marker_path.parent != Path("/tmp") or not re.fullmatch(
+        r"frontier-envelope-probe-[0-9a-f]{24}\.json", marker_path.name
+    ):
+        raise RuntimeError("marker path is outside the dedicated probe namespace")
+    if enrollment_gate is not None and (
+        enrollment_gate.parent != Path("/tmp")
+        or not re.fullmatch(r"frontier-envelope-probe-[0-9a-f]{24}\.gate", enrollment_gate.name)
+        or enrollment_gate.stem != marker_path.stem
+    ):
+        raise RuntimeError("enrollment gate path is outside the dedicated probe namespace")
+
+
+def validate_probe_cgroup_membership(unified_path: str) -> tuple[Path, Path, Path]:
+    """Resolve only the unique transient probe's /system.slice delegated tree."""
+    if type(unified_path) is not str or not unified_path.startswith("/"):
+        raise RuntimeError("probe has no canonical unified cgroup membership")
+    path = Path(unified_path)
+    parts = path.parts
+    if len(parts) not in (3, 4) or parts[1] != "system.slice":
+        raise RuntimeError("probe must execute inside its dedicated system.slice unit")
+    unit_name = parts[2]
+    if not re.fullmatch(r"frontier-run-[0-9a-f]{24}\.service", unit_name, re.ASCII):
+        raise RuntimeError("probe refuses non-dedicated or non-randomized systemd unit names")
+    if len(parts) == 4 and parts[3] != "init":
+        raise RuntimeError("probe may execute only in the delegated init subgroup")
+    self_cgroup = Path("/sys/fs/cgroup") / unified_path.lstrip("/")
+    unit_root = self_cgroup.parent if self_cgroup.name == "init" else self_cgroup
+    parent_cgroup = unit_root.parent
+    if parent_cgroup != Path("/sys/fs/cgroup/system.slice"):
+        raise RuntimeError("refusing to modify cgroups outside the dedicated unit root")
+    return self_cgroup, unit_root, parent_cgroup
+
+
+def write_json_exclusive(path: Path, payload: dict[str, object]) -> None:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    fd = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        view = memoryview(raw)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write to migration probe marker")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 def inspect_write_open(path: Path) -> dict[str, object]:
     try:
@@ -142,14 +199,17 @@ def proc_starttime(pid: int) -> int:
     return int(fields[19])
 
 
-def main() -> int:
-    if len(sys.argv) not in (2, 3):
-        raise SystemExit(
-            "usage: systemd_delegated_migration_probe.py MARKER_PATH [ENROLLMENT_GATE]"
-        )
-    marker_path = Path(sys.argv[1])
-    if len(sys.argv) == 3:
-        enrollment_gate = Path(sys.argv[2])
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--confirm-disposable-vm", action="store_true")
+    parser.add_argument("marker_path")
+    parser.add_argument("enrollment_gate", nargs="?")
+    args = parser.parse_args(argv)
+    require_disposable_systemd_vm(confirmed=args.confirm_disposable_vm)
+    marker_path = Path(args.marker_path)
+    enrollment_gate = Path(args.enrollment_gate) if args.enrollment_gate else None
+    validate_probe_paths(marker_path, enrollment_gate)
+    if enrollment_gate is not None:
         gate_deadline = time.monotonic() + 15.0
         while time.monotonic() < gate_deadline and not enrollment_gate.is_file():
             time.sleep(0.01)
@@ -165,10 +225,11 @@ def main() -> int:
     if len(unified) != 1:
         raise RuntimeError(f"expected one unified cgroup membership, got {unified!r}")
 
-    relative = unified[0].lstrip("/")
-    self_cgroup = Path("/sys/fs/cgroup") / relative
-    unit_root = self_cgroup.parent if self_cgroup.name == "init" else self_cgroup
-    parent_cgroup = unit_root.parent
+    self_cgroup, unit_root, parent_cgroup = validate_probe_cgroup_membership(unified[0])
+    # A unique transient unit must have no previous positive-control sibling.
+    stale_sibling = unit_root / "sibling-probe"
+    if stale_sibling.exists():
+        raise RuntimeError("stale sibling-probe cgroup exists; refusing implicit cleanup")
 
     self_control = inspect_write_open(self_cgroup / "cgroup.procs")
     unit_root_control = inspect_write_open(unit_root / "cgroup.procs")
@@ -379,10 +440,7 @@ def main() -> int:
         "migration_matrix": migration_matrix,
         "migration_positive_control": positive_control,
     }
-    marker_path.write_text(
-        json.dumps(result, sort_keys=True, separators=(",", ":")),
-        encoding="utf-8",
-    )
+    write_json_exclusive(marker_path, result)
     print("SYSTEMD_DELEGATION_PERMISSION_PROBE " + json.dumps(result, sort_keys=True), flush=True)
     time.sleep(60)
     return 0
@@ -392,22 +450,21 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:
-        if len(sys.argv) == 2:
-            try:
-                Path(sys.argv[1]).write_text(
-                    json.dumps(
-                        {
-                            "probe_error": f"{type(exc).__name__}: {exc}",
-                            "uid": os.getuid(),
-                            "gid": os.getgid(),
-                        },
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ),
-                    encoding="utf-8",
-                )
-            except OSError:
-                pass
+        # Error reporting is restricted to the prevalidated /tmp marker name.
+        # Do not create or overwrite arbitrary paths on a failed guard.
+        try:
+            args = [item for item in sys.argv[1:] if not item.startswith("--")]
+            if args:
+                marker = Path(args[0])
+                if marker.parent == Path("/tmp") and re.fullmatch(
+                    r"frontier-envelope-probe-[0-9a-f]{24}\.json", marker.name
+                ) and not marker.exists() and not marker.is_symlink():
+                    write_json_exclusive(
+                        marker,
+                        {"probe_error": f"{type(exc).__name__}: {exc}", "uid": os.getuid(), "gid": os.getgid()},
+                    )
+        except OSError:
+            pass
         print(
             f"SYSTEMD_DELEGATION_PROBE_FAILED {type(exc).__name__}: {exc}",
             file=sys.stderr,
