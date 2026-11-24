@@ -382,79 +382,170 @@ def test_tcb_rejects_systemd_unit_policy_drift_even_when_cgroup_files_match(tmp_
         os.close(root_fd)
 
 
-def test_observe_after_stop_only_claims_preserved_confinement_with_complete_proof(tmp_path):
+def test_observe_after_stop_requires_job_ref_and_independent_cgroup_proof(tmp_path):
     from types import SimpleNamespace
 
     root = tmp_path / "run"
     root.mkdir()
+    (root / "cgroup.events").write_text("populated 0\n", encoding="ascii")
+    (root / "cgroup.procs").write_text("", encoding="ascii")
+    (root / "pids.current").write_text("0\n", encoding="ascii")
     parent_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    proof_fds = {}
+    for name in ("cgroup.events", "cgroup.procs", "pids.current"):
+        fd = os.open(root / name, os.O_RDONLY)
+        st = os.fstat(fd)
+        proof_fds[name] = (fd, st.st_dev, st.st_ino)
     root_stat = os.fstat(root_fd)
     parent_stat = os.fstat(parent_fd)
     identity = SimpleNamespace(
         run_id="run-" + "d" * 24,
-        unit_name="frontier-run@unit.service",
+        unit_name="frontier-run@run-" + "d" * 24 + ".service",
         invocation_id="a" * 32,
-        control_group="/system.slice/frontier-run@unit.service",
-        cgroup_dev=root_stat.st_dev,
-        cgroup_ino=root_stat.st_ino,
+        control_group="/system.slice/frontier-run@run-" + "d" * 24 + ".service",
+        cgroup_dev=root_stat.st_dev, cgroup_ino=root_stat.st_ino,
         delegated_parent="/system.slice",
-        parent_dev=parent_stat.st_dev,
-        parent_ino=parent_stat.st_ino,
-        policy_digest="b" * 64,
-        enrollment_record_digest="c" * 64,
+        parent_dev=parent_stat.st_dev, parent_ino=parent_stat.st_ino,
+        policy_digest="b" * 64, enrollment_record_digest="c" * 64,
         cgroup_type="domain",
     )
+    class FakeUnitPin:
+        def __init__(self):
+            self.closed = False
+        def close(self):
+            self.closed = True
+    unit_pin = FakeUnitPin()
     handle = SimpleNamespace(
-        identity=identity,
-        root_pin=SimpleNamespace(fd=root_fd),
+        identity=identity, root_pin=SimpleNamespace(fd=root_fd),
         parent_pin=SimpleNamespace(fd=parent_fd, path=tmp_path),
-        root_path=root,
-        resource_policy_verified=True,
-        leaf_policy_verified=True,
-        closure_premise_verified=True,
-        restart_policy="no",
-        n_restarts=0,
-        unit_result="signal",
-        oom_kill_count=0,
-        finalizer_kill_attributed=True,
+        root_path=root, leaf_path=root / "init",
+        resource_policy_verified=True, leaf_policy_verified=True,
+        closure_premise_verified=True, restart_policy="no", n_restarts=0,
+        pre_stop_n_restarts=0, unit_result="success", oom_kill_count=0,
+        finalizer_kill_attributed=False, unit_lease_digest="d" * 64,
+        start_intent_digest="e" * 64, pre_stop_wal_digest="f" * 64,
+        pre_stop_wal_sealed=True, job_result="done", unit_pin=unit_pin,
+        stop_job_path="/org/freedesktop/systemd1/job/77",
+        stop_job_unit=identity.unit_name, stop_job_sender=":1.42",
+        stop_manager_owner=":1.42",
+        cgroup_proof_fds=proof_fds, post_properties={
+            "ActiveState": "inactive", "SubState": "dead",
+            "InvocationID": "", "ControlGroup": "",
+            "Restart": "no", "NRestarts": "0", "Result": "success",
+        },
     )
     controller = SimpleNamespace(
-        tcb_authority_present=True,
-        _runs={identity.run_id: handle},
+        tcb_authority_present=True, _runs={identity.run_id: handle},
+        _read_cgroup_fd_state=SystemdTcbController._read_cgroup_fd_state,
         _verify_enrollment_record=lambda _handle: True,
+        _verify_handle_intent=lambda _handle: True,
+        _verify_pre_stop_wal=lambda _handle: True,
         _verify_worker_dac_containment=lambda *_args: True,
-        _show=lambda _unit, prop, check=False: {
-            "ActiveState": "inactive",
-            "SubState": "dead",
-            "InvocationID": identity.invocation_id,
-            "ControlGroup": identity.control_group,
-            "Restart": "no",
-            "NRestarts": "0",
-            "Result": "signal",
-        }.get(prop, ""),
     )
     try:
-        root.rmdir()
         observation = SystemdTcbController.observe_after_stop(controller, identity)
-        assert observation.cgroup_root_removed is True
-        assert observation.cgroup_root_identity_verified is True
-        assert observation.resource_policy_verified is True
-        assert observation.enrollment_record_verified is True
-        assert observation.confinement_policy_preserved is True
-        assert observation.dac_containment_verified is True
+        assert observation.termination_mode == "DIRECT"
+        assert observation.invocation_id_read_status == "EMPTY"
+        assert observation.cgroup_fd_state == "empty"
+        assert observation.cgroup_procs_empty is True
+        assert observation.pids_current == 0
+        assert observation.cgroup_children_empty is True
+        assert observation.systemd_job_result == "done"
+        assert observation.pre_stop_wal_sealed is True
+        assert observation.unit_name_single_use is True
+        assert unit_pin.closed is True
 
-        handle.closure_premise_verified = False
-        observation = SystemdTcbController.observe_after_stop(controller, identity)
-        assert observation.dac_containment_verified is False
-        handle.closure_premise_verified = True
-
-        handle.resource_policy_verified = False
-        observation = SystemdTcbController.observe_after_stop(controller, identity)
-        assert observation.confinement_policy_preserved is False
+        # Missing recursive/child evidence is not upgraded to DIRECT.
+        handle.cgroup_proof_fds = {}
+        handle.unit_pin = FakeUnitPin()
+        blocked = SystemdTcbController.observe_after_stop(controller, identity)
+        assert blocked.termination_mode == ""
+        assert blocked.confinement_policy_preserved is False
     finally:
-        os.close(root_fd)
-        os.close(parent_fd)
+        for fd, _dev, _ino in proof_fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for fd in (root_fd, parent_fd):
+            os.close(fd)
+
+
+def test_durable_start_intent_and_single_use_lease_precede_systemd_side_effects(tmp_path):
+    import json
+    import os
+
+    state_dir = tmp_path / "tcb-state"
+    state_dir.mkdir(mode=0o700)
+    state_dir.chmod(0o700)
+    controller = object.__new__(SystemdTcbController)
+    controller.state_dir = state_dir
+    controller.tcb_uid = os.getuid()
+    controller.tcb_gid = os.getgid()
+    controller._current_boot_id = lambda: "11111111-2222-3333-4444-555555555555"
+    run_id = "run-" + "a" * 24
+    unit = controller._unit_name(run_id)
+    owner = {
+        "pid": 1234, "uid": 1001, "gid": 1001,
+        "process_start_time": "12345",
+        "boot_id": "11111111-2222-3333-4444-555555555555",
+    }
+    lease_digest, intent_digest = controller._reserve_unit_name(
+        run_id, unit, policy_digest="b" * 64, payload_digest="c" * 64,
+        owner=owner, systemd_owner=":1.7",
+    )
+    assert controller._verify_unit_lease(run_id, unit, lease_digest) is True
+    assert controller._verify_start_intent(
+        run_id, unit, lease_digest=lease_digest, policy_digest="b" * 64,
+        payload_digest="c" * 64, owner=owner, systemd_owner=":1.7",
+        expected_digest=intent_digest,
+    ) is True
+    for suffix in ("lease.json", "start-intent.json"):
+        envelope = json.loads((state_dir / f"{run_id}.{suffix}").read_text())
+        record = envelope["record"]
+        assert record["state"] in {"RESERVED", "START_INTENT_DURABLE"}
+        st = (state_dir / f"{run_id}.{suffix}").stat(follow_symlinks=False)
+        assert st.st_uid == os.getuid() and st.st_gid == os.getgid()
+    with pytest.raises(Exception, match="already has durable state"):
+        controller._reserve_unit_name(
+            run_id, unit, policy_digest="b" * 64, payload_digest="c" * 64,
+            owner=owner, systemd_owner=":1.7",
+        )
+
+
+def test_start_intent_tamper_is_fail_closed(tmp_path):
+    import os
+
+    state_dir = tmp_path / "tcb-state"
+    state_dir.mkdir(mode=0o700)
+    state_dir.chmod(0o700)
+    controller = object.__new__(SystemdTcbController)
+    controller.state_dir = state_dir
+    controller.tcb_uid = os.getuid()
+    controller.tcb_gid = os.getgid()
+    controller._current_boot_id = lambda: "11111111-2222-3333-4444-555555555555"
+    run_id = "run-" + "b" * 24
+    unit = controller._unit_name(run_id)
+    owner = {
+        "pid": 1234, "uid": 1001, "gid": 1001,
+        "process_start_time": "12345",
+        "boot_id": "11111111-2222-3333-4444-555555555555",
+    }
+    lease_digest, intent_digest = controller._reserve_unit_name(
+        run_id, unit, policy_digest="b" * 64, payload_digest="c" * 64,
+        owner=owner, systemd_owner=":1.7",
+    )
+    path = state_dir / f"{run_id}.start-intent.json"
+    raw = path.read_bytes().replace(b"START_INTENT_DURABLE", b"START_INTENT_TAMPERED")
+    path.chmod(0o600)
+    path.write_bytes(raw)
+    with pytest.raises(Exception, match="digest mismatch|tampered"):
+        controller._verify_start_intent(
+            run_id, unit, lease_digest=lease_digest, policy_digest="b" * 64,
+            payload_digest="c" * 64, owner=owner, systemd_owner=":1.7",
+            expected_digest=intent_digest,
+        )
 
 
 
@@ -466,78 +557,269 @@ def test_tcb_and_backend_default_resource_limits_are_aligned():
     assert tcb_limits.cpu_quota_percent == 100
 
 
-def test_start_intent_is_durable_single_use_and_binds_backend(tmp_path):
-    import hashlib
-    import json
-    import stat
+def test_invocation_read_status_distinguishes_empty_from_command_failure():
+    from types import SimpleNamespace
 
     controller = object.__new__(SystemdTcbController)
-    controller.state_dir = tmp_path
-    controller.tcb_uid = os.getuid()
-    controller.tcb_gid = os.getgid()
-    controller._current_boot_id = lambda: "11111111-2222-3333-4444-555555555555"
+    controller.systemctl = "/usr/bin/systemctl"
+    results = [
+        SimpleNamespace(returncode=0, stdout="\n", stderr=""),
+        SimpleNamespace(returncode=4, stdout="", stderr="Unit not found"),
+        SimpleNamespace(returncode=0, stdout="b" * 32 + "\n", stderr=""),
+    ]
+    controller._runner = lambda *args, **kwargs: results.pop(0)
 
-    run_id = "run-" + "a" * 24
-    policy_digest = "1" * 64
-    payload_digest = "2" * 64
-    path, nonce, digest = controller._persist_start_intent(
-        run_id=run_id,
-        unit_name=controller._unit_name(run_id),
-        policy_digest=policy_digest,
-        payload_digest=payload_digest,
-        peer_pid=123,
-        peer_uid=1001,
-        peer_gid=1001,
-        backend_start_time="456",
-        backend_boot_id="11111111-2222-3333-4444-555555555555",
+    assert controller._show_invocation_observation("frontier-run@run-" + "a" * 24 + ".service") == ("", "EMPTY")
+    assert controller._show_invocation_observation("frontier-run@run-" + "a" * 24 + ".service") == ("", "UNAVAILABLE")
+    assert controller._show_invocation_observation("frontier-run@run-" + "a" * 24 + ".service") == ("b" * 32, "PRESENT")
+
+
+def _make_fake_begin_run_environment(tmp_path, monkeypatch, *, fail_enrollment=False):
+    """Build a file-backed cgroup fixture and a deterministic systemd observer."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import sandbox.systemd_tcb_controller as tcb_module
+    from sandbox.tcb_ed25519 import Ed25519Attestation
+
+    uid = os.getuid()
+    gid = os.getgid()
+    run_id = "run-" + "9" * 24
+    unit = f"frontier-run@{run_id}.service"
+    boot_id = "11111111-2222-3333-4444-555555555555"
+    invocation_id = "a" * 32
+    control_group = f"/system.slice/{unit}"
+    manager_owner = ":1.77"
+    state_dir = tmp_path / "tcb-state"
+    state_dir.mkdir(mode=0o700)
+    state_dir.chmod(0o700)
+
+    cgroup_root = tmp_path / "cgroup"
+    system_slice = cgroup_root / "system.slice"
+    unit_root = system_slice / unit
+    leaf = unit_root / "init"
+    leaf.mkdir(parents=True, mode=0o755)
+
+    def write_cgroup(directory, *, populated="0", procs="", pids="0"):
+        (directory / "cgroup.events").write_text(f"populated {populated}\n", encoding="ascii")
+        (directory / "cgroup.procs").write_text(procs, encoding="ascii")
+        (directory / "pids.current").write_text(pids + "\n", encoding="ascii")
+
+    write_cgroup(unit_root)
+    (unit_root / "cgroup.type").write_text("domain\n", encoding="ascii")
+    (unit_root / "memory.events").write_text("oom_kill 0\n", encoding="ascii")
+    write_cgroup(leaf)
+    (leaf / "cgroup.type").write_text("domain\n", encoding="ascii")
+    (leaf / "cgroup.subtree_control").write_text("\n", encoding="ascii")
+    (leaf / "cgroup.procs").chmod(0o600)
+
+    controller = object.__new__(SystemdTcbController)
+    controller.tcb_uid = uid
+    controller.tcb_gid = gid
+    controller.worker_uid = uid + 10
+    controller.worker_gid = gid + 10
+    controller.backend_uid = uid
+    controller.backend_gid = gid
+    controller.launcher_path = "/usr/libexec/frontier/frontier-clone3-launcher"
+    controller.launcher_sha256 = "d" * 64
+    controller.key_id = "tcb-test"
+    controller.expected_public_key_fingerprint = "b" * 64
+    controller.private_key = SimpleNamespace(public_key=lambda: object())
+    controller.state_dir = state_dir
+    controller.cgroup_root = cgroup_root
+    controller.systemctl = "/usr/bin/systemctl"
+    controller.limits = SystemdTcbLimits()
+    controller._runs = {}
+    controller._current_boot_id = lambda: boot_id
+    controller._proc_start_time = lambda _pid: "12345"
+    controller._verify_worker_dac_containment = lambda *_args: True
+    controller._show = lambda _unit, name, check=False: controller.policy_binding()["systemd_unit_policy"][name]
+    controller._run = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("raw systemctl fallback must not be used")
     )
 
-    raw = path.read_bytes()
-    record = json.loads(raw)
-    st = path.stat(follow_symlinks=False)
-    assert stat.S_ISREG(st.st_mode)
-    assert st.st_uid == controller.tcb_uid
-    assert stat.S_IMODE(st.st_mode) == 0o400
-    assert record["schema"] == "frontier-tcb-start-intent-v1"
-    assert record["sequence"] == 1
-    assert record["run_id"] == run_id
-    assert record["unit_name"] == controller._unit_name(run_id)
-    assert record["controller_nonce"] == nonce
-    assert len(nonce) == 64
-    assert record["policy_digest"] == policy_digest
-    assert record["payload_digest"] == payload_digest
-    assert record["backend_owner"]["pid"] == 123
-    assert hashlib.sha256(raw).hexdigest() == digest
+    monkeypatch.setattr(
+        SystemdTcbController,
+        "tcb_authority_present",
+        property(lambda _self: True),
+    )
+    monkeypatch.setattr(
+        "sandbox.clone3_enrollment.validate_clone3_target",
+        lambda _fd: None,
+    )
+    monkeypatch.setattr(
+        tcb_module,
+        "inspect_sealed_payload_fd",
+        lambda _fd, _binding: {"payload_digest": "c" * 64},
+    )
+    monkeypatch.setattr(
+        tcb_module,
+        "create_enrollment_signature",
+        lambda *_args, **_kwargs: Ed25519Attestation(
+            algorithm="Ed25519", key_id="tcb-test", signature_b64="AA=="
+        ),
+    )
+    monkeypatch.setattr(tcb_module, "verify_enrollment_signature", lambda *_args, **_kwargs: True)
 
-    with pytest.raises(FileExistsError):
-        controller._persist_start_intent(
+    class FakeUnitPin:
+        events = []
+
+        @classmethod
+        def get_manager_owner(cls, *, timeout=5.0):
+            cls.events.append(("get_manager_owner", timeout))
+            return manager_owner
+
+        @classmethod
+        def start_unit_and_wait(cls, observed_unit, *, timeout, mode, expected_owner):
+            assert observed_unit == unit
+            assert expected_owner == manager_owner
+            assert (state_dir / f"{run_id}.lease.json").is_file()
+            assert (state_dir / f"{run_id}.start-intent.json").is_file()
+            cls.events.append(("start", mode))
+            return {
+                "sender": manager_owner,
+                "job_path": "/org/freedesktop/systemd1/job/77",
+                "unit_name": unit,
+                "result": "done",
+            }
+
+        def __init__(self, observed_unit, *, timeout, hold_ref, expected_owner):
+            assert observed_unit == unit
+            assert hold_ref is True
+            assert expected_owner == manager_owner
+            self.closed = False
+            self.stop_called = False
+            FakeUnitPin.events.append(("ref", expected_owner))
+
+        def read_properties(self, names, *, interfaces=None):
+            if "InvocationID" in names:
+                return {
+                    "InvocationID": invocation_id,
+                    "ControlGroup": control_group,
+                    "ActiveState": "active",
+                }
+            if "SubState" in names:
+                return {
+                    "ActiveState": "inactive",
+                    "SubState": "dead",
+                    "ControlGroup": control_group,
+                }
+            return {name: "" for name in names}
+
+        def stop_and_wait(self, *, timeout=None):
+            self.stop_called = True
+            FakeUnitPin.events.append(("stop", "done"))
+            return "done"
+
+        def close(self):
+            self.closed = True
+            FakeUnitPin.events.append(("close", None))
+
+    monkeypatch.setattr(SystemdTcbController, "_unit_pin_class", staticmethod(lambda: FakeUnitPin))
+    original_persist = controller._persist_enrollment
+    if fail_enrollment:
+        controller._persist_enrollment = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError("injected enrollment persistence failure")
+        )
+
+    manifest = {
+        "schema_version": 1,
+        "bwrap_binary_sha256": "a" * 64,
+        "bwrap_argv": [],
+        "helper_argv": [],
+        "worker_interpreter_argv": [],
+        "mount_layout": [],
+        "namespace_flags": [],
+        "uid": controller.worker_uid,
+        "gid": controller.worker_gid,
+        "seccomp_bwrap_sha256": "b" * 64,
+        "seccomp_worker_sha256": "c" * 64,
+        "seccomp_filter_mode": "strict",
+        "seccomp_layers": [],
+        "no_new_privs": True,
+        "rlimits": {},
+        "rlimits_inherited": {},
+        "runtime_limits": {},
+        "enforcement_status": {},
+        "apparmor_profile": "frontier-test (enforce)",
+        "cgroup_bpf_policy_sha256": "e" * 64,
+        "helper_sha256": "f" * 64,
+        "worker_bootstrap_sha256": "1" * 64,
+        "interpreter_sha256": "2" * 64,
+        "payload_binding": {
+            "schema": "frontier-payload-binding-v1",
+            "source_sha256": "1" * 64,
+            "source_size": 1,
+            "input_sha256": "2" * 64,
+            "input_size": 1,
+            "payload_sha256": "c" * 64,
+            "payload_size": 1,
+        },
+        "backend_owner": {
+            "pid": 1234,
+            "uid": uid,
+            "gid": gid,
+            "process_start_time": "12345",
+            "boot_id": boot_id,
+        },
+        **controller.policy_binding(),
+        "cgroup_controllers": {
+            "memory.max": 268435456,
+            "pids.max": 16,
+            "cpu.max": {"quota_us": 100000, "period_us": 100000},
+            "memory.oom.group": True,
+        },
+    }
+    return controller, FakeUnitPin, manifest, run_id, unit, unit_root, leaf, original_persist
+
+
+def test_begin_run_fsyncs_intent_before_correlated_start_and_persists_enrollment(tmp_path, monkeypatch):
+    controller, FakeUnitPin, manifest, run_id, unit, unit_root, leaf, _persist = (
+        _make_fake_begin_run_environment(tmp_path, monkeypatch)
+    )
+    handle = controller.begin_run(
+        run_id=run_id,
+        policy_manifest=manifest,
+        payload_fd=123,
+        peer_pid=1234,
+        peer_uid=controller.backend_uid,
+        peer_gid=controller.backend_gid,
+    )
+    try:
+        assert handle.identity.unit_name == unit
+        assert handle.unit_lease_digest
+        assert handle.start_intent_digest
+        assert handle.systemd_owner == ":1.77"
+        assert handle.start_job_path == "/org/freedesktop/systemd1/job/77"
+        assert handle.start_job_result == "done"
+        assert handle.unit_pin is not None
+        assert handle.closure_premise_verified is True
+        assert controller._verify_enrollment_record(handle) is True
+        assert [item[0] for item in FakeUnitPin.events] == [
+            "get_manager_owner", "start", "ref"
+        ]
+    finally:
+        controller.close_run(handle)
+
+
+def test_begin_run_failure_after_start_performs_exact_stop_and_retains_tombstones(
+    tmp_path, monkeypatch
+):
+    controller, FakeUnitPin, _manifest, run_id, unit, unit_root, leaf, _persist = (
+        _make_fake_begin_run_environment(tmp_path, monkeypatch, fail_enrollment=True)
+    )
+    with pytest.raises(OSError, match="injected enrollment persistence failure"):
+        controller.begin_run(
             run_id=run_id,
-            unit_name=controller._unit_name(run_id),
-            policy_digest=policy_digest,
-            payload_digest=payload_digest,
-            peer_pid=123,
-            peer_uid=1001,
-            peer_gid=1001,
-            backend_start_time="456",
-            backend_boot_id="11111111-2222-3333-4444-555555555555",
+            policy_manifest=_manifest,
+            payload_fd=123,
+            peer_pid=1234,
+            peer_uid=controller.backend_uid,
+            peer_gid=controller.backend_gid,
         )
-
-
-def test_start_intent_rejects_mismatched_unit_name(tmp_path):
-    controller = object.__new__(SystemdTcbController)
-    controller.state_dir = tmp_path
-    controller.tcb_uid = os.getuid()
-    controller.tcb_gid = os.getgid()
-    controller._current_boot_id = lambda: "11111111-2222-3333-4444-555555555555"
-    with pytest.raises(Exception, match="canonical run ID"):
-        controller._persist_start_intent(
-            run_id="run-" + "a" * 24,
-            unit_name="attacker.service",
-            policy_digest="1" * 64,
-            payload_digest="2" * 64,
-            peer_pid=123,
-            peer_uid=1001,
-            peer_gid=1001,
-            backend_start_time="456",
-            backend_boot_id="11111111-2222-3333-4444-555555555555",
-        )
+    assert (controller.state_dir / f"{run_id}.lease.json").is_file()
+    assert (controller.state_dir / f"{run_id}.start-intent.json").is_file()
+    assert not (controller.state_dir / f"{run_id}.enrollment.json").exists()
+    assert ("stop", "done") in FakeUnitPin.events
+    assert any(item[0] == "close" for item in FakeUnitPin.events)
+    assert not controller._runs
