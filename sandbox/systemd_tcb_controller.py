@@ -482,8 +482,13 @@ class SystemdTcbController:
 
     def _persist_enrollment(
         self, identity: RunEnvelopeIdentity, signature: object,
-        policy_manifest: Mapping[str, Any],
+        policy_manifest: Mapping[str, Any], *,
+        start_intent_sha256: str, controller_nonce: str,
     ) -> Path:
+        if type(start_intent_sha256) is not str or _SHA256_RE.fullmatch(start_intent_sha256) is None:
+            raise TcbBlocked("enrollment requires the durable start-intent digest")
+        if type(controller_nonce) is not str or re.fullmatch(r"[0-9a-f]{64}", controller_nonce, re.ASCII) is None:
+            raise TcbBlocked("enrollment requires the controller nonce")
         target = self.state_dir / f"{identity.run_id}.enrollment.json"
         payload = json.dumps(
             {
@@ -492,6 +497,8 @@ class SystemdTcbController:
                 "signature": asdict(signature),
                 "public_key_fingerprint": self.expected_public_key_fingerprint,
                 "policy_manifest": dict(policy_manifest),
+                "start_intent_sha256": start_intent_sha256,
+                "controller_nonce": controller_nonce,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -926,6 +933,7 @@ class SystemdTcbController:
             if (
                 not stat.S_ISREG(st.st_mode)
                 or st.st_uid != self.tcb_uid
+                or st.st_gid != self.tcb_gid
                 or stat.S_IMODE(st.st_mode) != 0o400
                 or st.st_nlink != 1
                 or st.st_size > 65536
@@ -944,6 +952,13 @@ class SystemdTcbController:
                 return False
             if record.get("public_key_fingerprint") != self.expected_public_key_fingerprint:
                 return False
+            if record.get("start_intent_sha256") != handle.start_intent_sha256:
+                return False
+            if record.get("controller_nonce") != handle.controller_nonce:
+                return False
+            self._verify_start_intent_for_identity(
+                handle.identity, handle.start_intent_sha256, handle.controller_nonce
+            )
             policy_manifest = record.get("policy_manifest")
             if not isinstance(policy_manifest, Mapping):
                 return False
