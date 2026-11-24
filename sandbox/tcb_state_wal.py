@@ -71,7 +71,8 @@ class StopRecoveryJournal:
     """Immutable per-run WAL whose visible head is pinned outside state_dir."""
 
     _ALLOWED_NEXT = {
-        None: {"STOP_INTENT"},
+        None: {"RUN_START_INTENT", "STOP_INTENT"},
+        "RUN_START_INTENT": {"STOP_INTENT"},
         "STOP_INTENT": {"STOP_RETRY_INTENT", "STOP_JOB_DONE", "STOP_JOB_FAILED"},
         "STOP_RETRY_INTENT": {"STOP_RETRY_INTENT", "STOP_JOB_DONE", "STOP_JOB_FAILED"},
         "STOP_JOB_FAILED": {"STOP_RETRY_INTENT"},
@@ -327,4 +328,10 @@ class StopRecoveryJournal:
 
     def is_terminal(self) -> bool:
         _head, entries = self.verify()
-        return bool(entries and entries[-1].event == "UNIT_GC_VERIFIED")
+        return bool(entries and entries[-1].event in {"CLEANUP_VERIFIED", "UNIT_GC_VERIFIED"})
+
+    def run_start_intent(self) -> JournalEntry:
+        _head, entries = self.verify()
+        if not entries or entries[0].event != "RUN_START_INTENT":
+            raise JournalIntegrityError("anchored RUN_START_INTENT is missing")
+        return entries[0]
