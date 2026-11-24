@@ -1689,49 +1689,179 @@ class SystemdTcbController:
         handle = self._runs.get(identity.run_id)
         if handle is None or handle.identity != identity:
             raise TcbBlocked("run identity is not owned by this TCB process")
+
+        # Re-verify all independent and durable sources; no live property alone
+        # is permitted to substitute for the Stop job and cleanup evidence.
+        _intent_record, run_start_body = self._verify_start_intent_for_identity(
+            identity, handle.start_intent_sha256, handle.controller_nonce
+        )
+        journal = self._stop_journal(identity.run_id)
+        head, entries = journal.verify()
+        if not entries or entries[0].event != "RUN_START_INTENT":
+            raise TcbBlocked("anchored RUN_START_INTENT is missing during final observation")
+        if dict(entries[0].body) != run_start_body:
+            raise TcbBlocked("WAL start-intent body differs from the durable start-intent")
+        stop_entries = entries[1:]
+        stop_intents = [entry for entry in stop_entries if entry.event == "STOP_INTENT"]
+        job_entries = [entry for entry in stop_entries if entry.event == "STOP_JOB_DONE"]
+        property_entries = [
+            entry for entry in stop_entries if entry.event == "POST_STOP_PROPERTIES"
+        ]
+        cleanup_entries = [
+            entry for entry in stop_entries if entry.event == "CLEANUP_VERIFIED"
+        ]
+        gc_entries = [entry for entry in stop_entries if entry.event == "UNIT_GC_VERIFIED"]
+        stop_wal_verified = bool(
+            stop_intents and job_entries and property_entries and cleanup_entries
+        )
+
         root_st = os.fstat(handle.root_pin.fd)
         parent_st = os.fstat(handle.parent_pin.fd)
-        identity_ok = (
-            root_st.st_dev == identity.cgroup_dev
-            and root_st.st_ino == identity.cgroup_ino
-            and parent_st.st_dev == identity.parent_dev
-            and parent_st.st_ino == identity.parent_ino
+        identity_ok = all((
+            root_st.st_dev == identity.cgroup_dev,
+            root_st.st_ino == identity.cgroup_ino,
+            parent_st.st_dev == identity.parent_dev,
+            parent_st.st_ino == identity.parent_ino,
+        ))
+        snapshot = self._read_cgroup_proof_snapshot(handle)
+        path_state = self._cgroup_path_state(handle)
+        direct_empty = all((
+            snapshot.get("state") == "empty",
+            snapshot.get("populated") == 0,
+            snapshot.get("procs_empty") is True,
+            snapshot.get("pids_current") == 0,
+            path_state in {"same", "absent"},
+        ))
+        gc_candidate = all((
+            snapshot.get("state") == "dead",
+            path_state == "absent",
+        ))
+
+        post_properties: Mapping[str, object] = {}
+        post_properties_verified = False
+        pre_stop_n_restarts = None
+        if stop_intents:
+            pre_stop_n_restarts = StopRecoveryCoordinator._restart_count(
+                stop_intents[0].body.get("n_restarts")
+            )
+        if property_entries and job_entries and pre_stop_n_restarts is not None:
+            property_body = dict(property_entries[-1].body)
+            properties = property_body.get("properties")
+            job_body = dict(job_entries[-1].body)
+            post_properties_verified = (
+                property_body.get("stable") is True
+                and property_body.get("job_path") == job_body.get("job_path")
+                and property_body.get("pre_stop_n_restarts") == pre_stop_n_restarts
+                and isinstance(properties, Mapping)
+                and StopRecoveryCoordinator._post_properties_are_stable(
+                    None, properties, pre_stop_n_restarts
+                )
+            )
+            if isinstance(properties, Mapping):
+                post_properties = dict(properties)
+
+        unit_gc_verified = False
+        if gc_entries and gc_candidate and identity_ok and stop_wal_verified:
+            try:
+                from sandbox.systemd_unit_pin import SystemdUnitPin
+                unit_gc_verified = SystemdUnitPin.is_loaded(identity.unit_name) is False
+            except Exception:
+                unit_gc_verified = False
+
+        direct_cleanup_entry = bool(
+            cleanup_entries
+            and cleanup_entries[-1].body.get("mode") == "DIRECT"
+            and direct_empty
+            and identity_ok
         )
-        removed = False
-        try:
-            os.stat(handle.root_path.name, dir_fd=handle.parent_pin.fd, follow_symlinks=False)
-        except FileNotFoundError:
-            removed = True
-        except OSError:
-            removed = False
-        unit_active = self._show(identity.unit_name, "ActiveState", check=False)
-        unit_sub = self._show(identity.unit_name, "SubState", check=False)
-        invocation_current = self._show(identity.unit_name, "InvocationID", check=False)
-        control_group_current = self._show(identity.unit_name, "ControlGroup", check=False)
-        restart_policy = self._show(identity.unit_name, "Restart", check=False)
-        restarts_raw = self._show(identity.unit_name, "NRestarts", check=False)
-        n_restarts = int(restarts_raw, 10) if restarts_raw.isdecimal() else None
-        unit_result = self._show(identity.unit_name, "Result", check=False)
-        # Unit GC is not evidence of identity continuity. Missing InvocationID,
-        # ControlGroup, Result or restart counters makes this observation incomplete.
-        inactive = unit_active == "inactive"
-        dead = unit_sub == "dead"
-        resource_policy_verified = handle.resource_policy_verified
+        gc_cleanup_entry = bool(
+            cleanup_entries
+            and cleanup_entries[-1].body.get("mode") in {
+                "VERIFIED_GC", "VERIFIED_GC_RECOVERY"
+            }
+            and gc_candidate
+            and identity_ok
+        )
+        termination_mode = (
+            "VERIFIED_GC" if unit_gc_verified and gc_cleanup_entry
+            else "DIRECT" if direct_cleanup_entry
+            else ""
+        )
+        cgroup_snapshot_verified = bool(
+            direct_empty and identity_ok
+            or unit_gc_verified and gc_candidate and identity_ok
+        )
+        stop_job_done = bool(
+            job_entries
+            and job_entries[-1].body.get("result") == "done"
+            and job_entries[-1].body.get("unit_name") == identity.unit_name
+            and isinstance(job_entries[-1].body.get("sender"), str)
+            and job_entries[-1].body.get("sender", "").startswith(":")
+            and isinstance(job_entries[-1].body.get("job_path"), str)
+            and re.fullmatch(
+                r"/org/freedesktop/systemd1/job/[1-9][0-9]*",
+                job_entries[-1].body.get("job_path", ""),
+                re.ASCII,
+            ) is not None
+        )
+        stop_wal_verified = bool(
+            stop_wal_verified
+            and stop_job_done
+            and post_properties_verified
+            and cleanup_entries
+            and termination_mode in {"DIRECT", "VERIFIED_GC"}
+            and head.sequence >= 4
+        )
+
         enrollment_verified = self._verify_enrollment_record(handle)
+        resource_policy_verified = bool(handle.resource_policy_verified)
+        restart_policy = str(post_properties.get("Restart") or "")
+        n_restarts = StopRecoveryCoordinator._restart_count(
+            post_properties.get("NRestarts")
+        )
+        unit_result = str(post_properties.get("Result") or "")
+        invocation_current = str(post_properties.get("InvocationID") or "")
+        control_group_current = str(post_properties.get("ControlGroup") or "")
+        oom_kill_count = snapshot.get("oom_kill_count")
+        if type(oom_kill_count) is not int or oom_kill_count < 0:
+            cleanup_oom = cleanup_entries[-1].body.get("oom_kill_count") if cleanup_entries else None
+            oom_kill_count = (
+                cleanup_oom if type(cleanup_oom) is int and cleanup_oom >= 0 else None
+            )
+
+        inactive = post_properties.get("ActiveState") == "inactive"
+        dead = post_properties.get("SubState") == "dead"
+        process_empty = bool(
+            direct_empty
+            or unit_gc_verified
+        )
+        removed = path_state == "absent"
+        # Direct recursive-empty evidence is accepted without requiring a
+        # subsequent systemd GC. Blank InvocationID/ControlGroup are accepted
+        # only when this independently anchored proof chain is complete.
+        post_identity_ok = bool(
+            invocation_current == identity.invocation_id
+            and control_group_current == identity.control_group
+        ) or bool(
+            stop_wal_verified
+            and invocation_current in ("", identity.invocation_id)
+            and control_group_current in ("", identity.control_group)
+            and termination_mode in {"DIRECT", "VERIFIED_GC"}
+        )
         confinement_policy_preserved = all((
             resource_policy_verified is True,
             handle.leaf_policy_verified is True,
             enrollment_verified is True,
             identity_ok is True,
-            removed is True,
+            post_identity_ok is True,
             inactive is True,
             dead is True,
-            invocation_current == identity.invocation_id,
-            control_group_current == identity.control_group,
             restart_policy == "no",
             n_restarts == 0,
             bool(unit_result),
-            type(handle.oom_kill_count) is int and handle.oom_kill_count >= 0,
+            type(oom_kill_count) is int and oom_kill_count >= 0,
+            stop_wal_verified is True,
+            cgroup_snapshot_verified is True,
         ))
         return RunEnvelopeObservation(
             unit_name=identity.unit_name,
@@ -1745,14 +1875,18 @@ class SystemdTcbController:
             parent_ino=identity.parent_ino,
             policy_digest=identity.policy_digest,
             enrollment_record_digest=identity.enrollment_record_digest,
-            cgroup_dirfd_pinned=True,
+            cgroup_dirfd_pinned=(
+                handle.root_pin is not None
+                and handle.parent_pin is not None
+                and bool(handle.cgroup_proof_fds)
+            ),
             enrollment_record_verified=enrollment_verified,
             tcb_authority_present=self.tcb_authority_present,
-            active_state="inactive" if inactive else unit_active,
-            sub_state="dead" if dead else unit_sub,
-            populated=None if removed else True,
-            process_enumeration_complete=removed,
-            process_set_empty=removed,
+            active_state="inactive" if inactive else str(post_properties.get("ActiveState") or ""),
+            sub_state="dead" if dead else str(post_properties.get("SubState") or ""),
+            populated=False if direct_empty else None,
+            process_enumeration_complete=process_empty,
+            process_set_empty=process_empty,
             resource_policy_verified=resource_policy_verified,
             confinement_policy_preserved=confinement_policy_preserved,
             observer_authoritative=self.tcb_authority_present,
@@ -1764,12 +1898,21 @@ class SystemdTcbController:
             restart_policy=restart_policy,
             n_restarts=n_restarts,
             unit_result=unit_result,
-            oom_kill_count=handle.oom_kill_count,
+            oom_kill_count=oom_kill_count if type(oom_kill_count) is int else None,
             finalizer_kill_attributed=handle.finalizer_kill_attributed,
-            subtree_kill_requested=True,
+            subtree_kill_requested=stop_job_done,
             cgroup_root_removed=removed,
             cgroup_root_identity_verified=identity_ok,
-            subtree_removal_evidence_verified=removed and identity_ok,
+            subtree_removal_evidence_verified=(
+                direct_empty or (unit_gc_verified and gc_candidate)
+            ),
+            control_group_current=control_group_current,
+            stop_wal_verified=stop_wal_verified,
+            stop_job_done=stop_job_done,
+            post_stop_properties_verified=post_properties_verified,
+            cgroup_snapshot_verified=cgroup_snapshot_verified,
+            unit_gc_verified=unit_gc_verified,
+            termination_mode=termination_mode,
         )
 
     def attest_after_stop(
