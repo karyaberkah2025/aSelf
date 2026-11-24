@@ -55,6 +55,97 @@ def _receive_request_packet(conn: socket.socket, *, timeout_seconds: float = 5.0
         raise ValueError("maximum request packet size must be a positive exact integer")
     conn.settimeout(float(timeout_seconds))
     try:
+        packet, ancillary, flags, _address = conn.recvmsg(
+            max_packet_bytes, socket.CMSG_SPACE(4 * struct.calcsize("i")), cmsg_cloexec_flag()
+        )
+    finally:
+        conn.settimeout(None)
+    received_fds = extract_scm_rights_fds(ancillary)
+    if flags & getattr(socket, "MSG_CTRUNC", 0) or flags & getattr(socket, "MSG_TRUNC", 0):
+        close_fds(received_fds)
+        raise ValueError("request packet or ancillary descriptor data was truncated")
+    return packet, received_fds
+
+def _send(conn: socket.socket, payload: dict, fd: int | None = None) -> None:
+    data = json.dumps(_json_safe(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if fd is None:
+        conn.sendall(data)
+        return
+    rights = array.array("i", [fd])
+    ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)]
+    conn.sendmsg([data], ancillary)
+
+
+class SystemdTcbDaemon:
+    @staticmethod
+    def _positive_config_uid(config: dict, key: str) -> int:
+        value = config.get(key)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"TCB {key} must be a positive exact integer")
+        return value
+
+    def __init__(self, config: dict):
+        self.config = config
+        self.backend_uid = self._positive_config_uid(config, "backend_uid")
+        self.backend_gid = self._positive_config_uid(config, "backend_gid")
+        worker_uid = self._positive_config_uid(config, "worker_uid")
+        worker_gid = self._positive_config_uid(config, "worker_gid")
+        tcb_uid = self._positive_config_uid(config, "tcb_uid")
+        tcb_gid = self._positive_config_uid(config, "tcb_gid")
+        if worker_uid == self.backend_uid or worker_gid == self.backend_gid:
+            raise ValueError("TCB worker and backend identities must be distinct")
+
+        raw_allowed = config.get("allowed_client_uids", [self.backend_uid])
+        if type(raw_allowed) is not list or not raw_allowed:
+            raise ValueError("allowed_client_uids must be a non-empty JSON array")
+        if any(type(uid) is not int or uid <= 0 for uid in raw_allowed):
+            raise ValueError("allowed_client_uids must contain positive exact integers")
+        self.allowed_client_uids = set(raw_allowed)
+        if len(self.allowed_client_uids) != len(raw_allowed):
+            raise ValueError("allowed_client_uids must not contain duplicate identities")
+        if self.backend_uid not in self.allowed_client_uids:
+            raise ValueError("allowed_client_uids must include the backend UID")
+        if worker_uid in self.allowed_client_uids:
+            raise ValueError("worker UID must never be authorized as a TCB client")
+
+        self.worker_uid = worker_uid
+        self.worker_gid = worker_gid
+        request_timeout = config.get("request_timeout_seconds", 5.0)
+        if type(request_timeout) not in (int, float) or not math.isfinite(request_timeout) or request_timeout <= 0 or request_timeout > 60:
+            raise ValueError("request_timeout_seconds must be a finite number in (0, 60]")
+        self.request_timeout_seconds = float(request_timeout)
+        self.socket_path = Path(config.get("socket_path", "/run/frontier-tcb/control.sock"))
+        self.controller = SystemdTcbController(
+            tcb_uid=tcb_uid,
+            tcb_gid=tcb_gid,
+            worker_uid=self.worker_uid,
+            worker_gid=self.worker_gid,
+            backend_uid=self.backend_uid,
+            backend_gid=self.backend_gid,
+            private_key_path=config["private_key_path"],
+            key_id=config["key_id"],
+            expected_public_key_fingerprint=config["expected_public_key_fingerprint"],
+            state_dir=config["state_dir"],
+            launcher_path=config["launcher_path"],
+            launcher_sha256=config["launcher_sha256"],
+            cgroup_root=config.get("cgroup_root", "/sys/fs/cgroup"),
+            systemd_run=config.get("systemd_run", "/usr/bin/systemd-run"),
+            systemctl=config.get("systemctl", "/usr/bin/systemctl"),
+        )
+        self.startup_recovery = self.controller.recover_startup_orphans()
+
+    def _peer_credentials(self, conn: socket.socket) -> tuple[int, int, int]:
+        raw = conn.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+        )
+        pid, uid, gid = struct.unpack("3i", raw)
+        return pid, uid, gid
+
+    def _handle(self, conn: socket.socket) -> None:
+        peer_pid, peer_uid, peer_gid = self._peer_credentials(conn)
+        if peer_uid not in self.allowed_client_uids or peer_gid != self.backend_gid:
+            _send(conn, {"ok": False, "error": "CLIENT_CREDENTIALS_NOT_AUTHORIZED"})
+            return
         packet, received_fds = _receive_request_packet(
             conn, timeout_seconds=self.request_timeout_seconds
         )
