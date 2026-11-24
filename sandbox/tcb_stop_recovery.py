@@ -277,37 +277,105 @@ class StopRecoveryCoordinator:
                         snapshot.get("parent_dev") == self.identity.parent_dev,
                         snapshot.get("parent_ino") == self.identity.parent_ino,
                     ))
-                    if (
-                        not identity_ok
-                        or snapshot.get("state") != "dead"
-                        or path_state != "absent"
-                    ):
+                    if not identity_ok:
                         raise StopRecoveryBlocked(
-                            "NoSuchUnit is not accompanied by matching cgroup removal evidence"
+                            "NoSuchUnit does not match pinned cgroup/parent inode identities"
                         )
+                    direct_empty = all((
+                        snapshot.get("state") == "empty",
+                        snapshot.get("populated") == 0,
+                        snapshot.get("procs_empty") is True,
+                        snapshot.get("pids_current") == 0,
+                        path_state in {"same", "absent"},
+                    ))
                     cleanup_entries = [
                         entry for entry in entries if entry.event == "CLEANUP_VERIFIED"
                     ]
-                    if not cleanup_entries:
-                        raise StopRecoveryBlocked("anchored cgroup cleanup evidence is missing")
-                    persisted_oom = cleanup_entries[-1].body.get("oom_kill_count")
-                    snapshot = dict(snapshot)
-                    snapshot["oom_kill_count"] = persisted_oom
-                    latest = entries[-1].event
-                    if latest != "UNIT_GC_VERIFIED":
-                        if latest != "CLEANUP_VERIFIED":
+
+                    if direct_empty:
+                        persisted_oom = snapshot.get("oom_kill_count")
+                        if type(persisted_oom) is not int or persisted_oom < 0:
+                            raise StopRecoveryBlocked(
+                                "direct cgroup-empty recovery omitted the OOM counter"
+                            )
+                        if not cleanup_entries or entries[-1].event not in {
+                            "CLEANUP_VERIFIED", "UNIT_GC_VERIFIED"
+                        }:
                             head = self.journal.append(
                                 "CLEANUP_VERIFIED",
                                 {
-                                    "mode": "VERIFIED_GC_RECOVERY",
-                                    "cgroup_state": "dead",
-                                    "path_state": "absent",
+                                    "mode": "DIRECT_GC_RECOVERY",
+                                    "cgroup_state": "empty",
+                                    "path_state": path_state,
+                                    "populated": 0,
+                                    "procs_empty": True,
+                                    "pids_current": 0,
                                     "root_dev": self.identity.cgroup_dev,
                                     "root_ino": self.identity.cgroup_ino,
+                                    "parent_dev": self.identity.parent_dev,
+                                    "parent_ino": self.identity.parent_ino,
                                     "job_path": job["job_path"],
+                                    "oom_kill_count": persisted_oom,
                                 },
                             )
                             head, entries = self.journal.verify()
+                        else:
+                            head = self.journal.verify()[0]
+                        if entries[-1].event != "UNIT_GC_VERIFIED":
+                            head = self.journal.append(
+                                "UNIT_GC_VERIFIED",
+                                {
+                                    "unit_name": self.identity.unit_name,
+                                    "nosuchunit": True,
+                                    "job_path": job["job_path"],
+                                },
+                            )
+                            head, _ = self.journal.verify()
+                        snapshot["oom_kill_count"] = persisted_oom
+                        return StopRecoveryResult(
+                            "DIRECT", "done", after, snapshot,
+                            head.sequence, head.digest, n_restarts, None,
+                        )
+
+                    # If cgroupfs reports that pinned descriptors have died,
+                    # direct empty counters are no longer readable. In that
+                    # case only a prior, anchored empty snapshot (or a
+                    # previously verified systemd GC cleanup) can bridge the
+                    # disappearance. A pathname miss alone is insufficient.
+                    path_absent = path_state == "absent"
+                    if not path_absent or not cleanup_entries:
+                        raise StopRecoveryBlocked(
+                            "NoSuchUnit is not accompanied by anchored cgroup cleanup evidence"
+                        )
+                    cleanup = dict(cleanup_entries[-1].body)
+                    direct_cleanup = (
+                        cleanup.get("cgroup_state") == "empty"
+                        and cleanup.get("populated") == 0
+                        and cleanup.get("procs_empty") is True
+                        and cleanup.get("pids_current") == 0
+                        and cleanup.get("root_dev") == self.identity.cgroup_dev
+                        and cleanup.get("root_ino") == self.identity.cgroup_ino
+                        and cleanup.get("parent_dev") == self.identity.parent_dev
+                        and cleanup.get("parent_ino") == self.identity.parent_ino
+                    )
+                    gc_cleanup = (
+                        cleanup.get("cgroup_state") == "dead"
+                        and cleanup.get("path_state") == "absent"
+                        and cleanup.get("root_dev") == self.identity.cgroup_dev
+                        and cleanup.get("root_ino") == self.identity.cgroup_ino
+                        and cleanup.get("parent_dev") == self.identity.parent_dev
+                        and cleanup.get("parent_ino") == self.identity.parent_ino
+                    )
+                    if not (direct_cleanup or gc_cleanup):
+                        raise StopRecoveryBlocked(
+                            "anchored cleanup does not prove direct emptiness or prior Unit GC"
+                        )
+                    persisted_oom = cleanup.get("oom_kill_count")
+                    if type(persisted_oom) is not int or persisted_oom < 0:
+                        raise StopRecoveryBlocked("anchored cleanup omitted its OOM counter")
+                    snapshot = dict(snapshot)
+                    snapshot["oom_kill_count"] = persisted_oom
+                    if entries[-1].event != "UNIT_GC_VERIFIED":
                         head = self.journal.append(
                             "UNIT_GC_VERIFIED",
                             {
@@ -317,8 +385,9 @@ class StopRecoveryCoordinator:
                             },
                         )
                         head, _ = self.journal.verify()
+                    mode = "DIRECT" if direct_cleanup else "VERIFIED_GC"
                     return StopRecoveryResult(
-                        "VERIFIED_GC", "done", after, snapshot,
+                        mode, "done", after, snapshot,
                         head.sequence, head.digest, n_restarts, None,
                     )
                 if loaded is not True:
