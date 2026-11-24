@@ -281,12 +281,8 @@ def launch_with_native_clone3(
             if pid <= 0:
                 process.wait()
                 raise Clone3Unavailable("native launcher returned an invalid child PID")
+            # extract_scm_rights_fds has already forced and verified CLOEXEC.
             received_pidfd = received_fds.pop()
-            if os.get_inheritable(received_pidfd):
-                os.set_inheritable(received_pidfd, False)
-            if os.get_inheritable(received_pidfd):
-                close_fds((received_pidfd,))
-                raise Clone3Unavailable("native launcher pidfd remained inheritable")
             return NativeEnrolledProcess(process, pid, received_pidfd)
         finally:
             close_fds(received_fds)
