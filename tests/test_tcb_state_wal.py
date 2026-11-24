@@ -46,14 +46,15 @@ def test_wal_records_stop_intent_retry_done_and_gc(tmp_path):
     j.append("STOP_INTENT", body)
     j.append("STOP_RETRY_INTENT", {"attempt": 2})
     j.append("STOP_JOB_DONE", {"job_path": "/org/freedesktop/systemd1/job/7", "result": "done"})
+    j.append("POST_STOP_PROPERTIES", {"stable": True, "properties": {"ActiveState": "inactive"}})
     j.append("CLEANUP_VERIFIED", {"cgroup_root_removed": True})
     j.append("UNIT_GC_VERIFIED", {"nosuchunit": True})
 
     head, entries = j.verify()
-    assert head.sequence == 5
+    assert head.sequence == 6
     assert [entry.event for entry in entries] == [
         "STOP_INTENT", "STOP_RETRY_INTENT", "STOP_JOB_DONE",
-        "CLEANUP_VERIFIED", "UNIT_GC_VERIFIED",
+        "POST_STOP_PROPERTIES", "CLEANUP_VERIFIED", "UNIT_GC_VERIFIED",
     ]
     assert j.is_stop_job_done() is True
     assert j.is_terminal() is True
@@ -148,5 +149,6 @@ def test_only_done_job_can_reach_cleanup_transition(tmp_path):
     j.append("STOP_JOB_FAILED", {"result": "timeout"})
     j.append("STOP_RETRY_INTENT", {"attempt": 2})
     j.append("STOP_JOB_DONE", {"result": "done"})
+    j.append("POST_STOP_PROPERTIES", {"stable": True})
     j.append("CLEANUP_VERIFIED", {"empty": True})
     assert j.verify()[1][-1].event == "CLEANUP_VERIFIED"
