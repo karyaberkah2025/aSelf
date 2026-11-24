@@ -5,26 +5,55 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
-from jeepney import HeaderFields, MessageType
 
-import sandbox.systemd_unit_pin as pinmod
+# Bind only after the production dependency is available. Keeping this in an
+# autouse fixture makes every D-Bus case visible in pytest collection.
+HeaderFields = None
+MessageType = None
+pinmod = None
+
+
+@pytest.fixture(autouse=True)
+def require_real_jeepney():
+    pytest.importorskip(
+        "jeepney",
+        reason="real Jeepney 0.9.0 from requirements-tcb-dbus.txt unavailable; D-Bus case NOT_RUN",
+    )
+    from jeepney import HeaderFields, MessageType
+    import sandbox.systemd_unit_pin as pinmod
+    globals().update({
+        "HeaderFields": HeaderFields,
+        "MessageType": MessageType,
+        "pinmod": pinmod,
+    })
+
+
+UNIT = "frontier-run@run-" + "a" * 24 + ".service"
+UNIT_PATH = "/org/freedesktop/systemd1/unit/frontier_2drun_40run_2d" + "a" * 24 + "_2eservice"
+JOB_PATH = "/org/freedesktop/systemd1/job/77"
 
 
 class FakeConnection:
     def __init__(self):
         self.calls = []
         self.closed = False
-        self.signal = SimpleNamespace(
-            header=SimpleNamespace(fields={HeaderFields.sender: ":1.0"}),
-            body=(7, "/org/freedesktop/systemd1/job/77", "frontier-run@run-" + "a" * 24 + ".service", "done"),
-        )
+        self.get_unit_error_name = None
+        self.owner_values = [":1.0"]
+        self.owner_index = 0
+        self.signal_queue = None
+        self.signal = None
         self.signals = []
+
+    def _owner(self):
+        index = min(self.owner_index, len(self.owner_values) - 1)
+        self.owner_index += 1
+        return self.owner_values[index]
 
     def send_and_get_reply(self, message, timeout=None):
         address, method, signature, body = message
-        self.calls.append((address, method, signature, body))
+        self.calls.append((address, method, signature, body, timeout))
         if method == "GetNameOwner":
-            payload = (":1.0",)
+            payload = (self._owner(),)
         elif method == "GetUnit":
             if self.get_unit_error_name:
                 return SimpleNamespace(
@@ -34,19 +63,33 @@ class FakeConnection:
                     ),
                     body=(),
                 )
-            payload = ("/org/freedesktop/systemd1/unit/frontier_2drun_40run_2d" + "a" * 24 + "_2eservice",)
+            payload = (UNIT_PATH,)
         elif method == "StopUnit":
-            payload = ("/org/freedesktop/systemd1/job/77",)
+            if self.signal is not None and self.signal_queue is not None:
+                self.signal_queue.append(self.signal)
+                self.signal = None
+            payload = (JOB_PATH,)
         else:
             payload = ()
-        return SimpleNamespace(header=SimpleNamespace(message_type=MessageType.method_return), body=payload)
+        return SimpleNamespace(
+            header=SimpleNamespace(message_type=MessageType.method_return),
+            body=payload,
+        )
 
     @contextmanager
-    def filter(self, _rule):
-        yield deque()
+    def filter(self, _rule, queue=None):
+        self.signal_queue = queue if queue is not None else deque()
+        try:
+            yield self.signal_queue
+        finally:
+            self.signal_queue = None
 
-    def recv_until_filtered(self, _queue, timeout=None):
-        return self.signals.pop(0) if self.signals else self.signal
+    def recv_until_filtered(self, queue, timeout=None):
+        if queue:
+            return queue.popleft()
+        if self.signals:
+            return self.signals.pop(0)
+        raise AssertionError("test attempted to block without a queued signal")
 
     def close(self):
         self.closed = True
@@ -55,60 +98,96 @@ class FakeConnection:
 def install_fakes(monkeypatch):
     connection = FakeConnection()
     monkeypatch.setattr(pinmod, "open_dbus_connection", lambda bus: connection)
-    monkeypatch.setattr(pinmod, "DBusAddress", lambda path, bus_name, interface: (path, bus_name, interface))
-    monkeypatch.setattr(pinmod, "new_method_call", lambda address, method, signature="", body=(): (address, method, signature, body))
-    monkeypatch.setattr(pinmod, "MatchRule", lambda **kwargs: SimpleNamespace(serialise=lambda: "type='signal',interface='org.freedesktop.systemd1.Manager',member='JobRemoved'"))
+    monkeypatch.setattr(
+        pinmod, "DBusAddress",
+        lambda path, bus_name, interface: (path, bus_name, interface),
+    )
+    monkeypatch.setattr(
+        pinmod, "new_method_call",
+        lambda address, method, signature="", body=(): (address, method, signature, body),
+    )
+
+    class FakeMatchRule:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.arg_conditions = []
+
+        def add_arg_condition(self, argno, value):
+            self.arg_conditions.append((argno, value))
+
+        def serialise(self):
+            return "test-match-rule"
+
+    monkeypatch.setattr(pinmod, "MatchRule", FakeMatchRule)
     return connection
+
+
+def signal(sender=":1.0", body=None):
+    return SimpleNamespace(
+        header=SimpleNamespace(fields={HeaderFields.sender: sender}),
+        body=body or (77, JOB_PATH, UNIT, "done"),
+    )
 
 
 def test_unit_ref_is_held_until_explicit_close(monkeypatch):
     connection = install_fakes(monkeypatch)
-    unit = "frontier-run@run-" + "a" * 24 + ".service"
-    pin = pinmod.SystemdUnitPin(unit)
-    assert [call[1] for call in connection.calls] == ["GetUnit", "Ref"]
-    assert pin.unit_path.startswith("/org/freedesktop/systemd1/unit/")
+    pin = pinmod.SystemdUnitPin(UNIT)
+    assert [call[1] for call in connection.calls] == ["GetNameOwner", "GetUnit", "Ref"]
+    assert pin.unit_path == UNIT_PATH
     pin.close()
     assert connection.calls[-1][1] == "Unref"
     assert connection.closed
 
 
-def test_stop_waits_for_matching_job_removed_done(monkeypatch):
+def test_stop_waits_for_sender_pinned_matching_job_removed_done(monkeypatch):
     connection = install_fakes(monkeypatch)
-    unit = "frontier-run@run-" + "a" * 24 + ".service"
-    connection.signal.body = (7, "/org/freedesktop/systemd1/job/77", unit, "done")
-    pin = pinmod.SystemdUnitPin(unit)
+    connection.signal = signal()
+    pin = pinmod.SystemdUnitPin(UNIT)
     assert pin.stop_and_wait(timeout=2) == "done"
     names = [call[1] for call in connection.calls]
-    assert names == ["GetUnit", "Ref", "GetNameOwner", "AddMatch", "Subscribe", "StopUnit", "Unsubscribe", "RemoveMatch"]
+    assert names == [
+        "GetNameOwner", "GetUnit", "Ref", "GetNameOwner",
+        "AddMatch", "Subscribe", "StopUnit", "GetNameOwner",
+        "Unsubscribe", "RemoveMatch",
+    ]
     pin.close()
 
 
-
-
-def test_stop_ignores_job_removed_from_unexpected_bus_sender(monkeypatch):
+def test_stop_rejects_unexpected_sender_instead_of_accepting_signal(monkeypatch):
     connection = install_fakes(monkeypatch)
-    unit = "frontier-run@run-" + "a" * 24 + ".service"
-    wrong = SimpleNamespace(
-        header=SimpleNamespace(fields={HeaderFields.sender: ":1.99"}),
-        body=(8, "/org/freedesktop/systemd1/job/77", unit, "done"),
-    )
-    right = SimpleNamespace(
-        header=SimpleNamespace(fields={HeaderFields.sender: ":1.0"}),
-        body=(7, "/org/freedesktop/systemd1/job/77", unit, "done"),
-    )
-    connection.signals = [wrong, right]
-    pin = pinmod.SystemdUnitPin(unit)
+    connection.signal = signal(sender=":1.99")
+    pin = pinmod.SystemdUnitPin(UNIT)
+    with pytest.raises(pinmod.SystemdUnitPinError, match="sender differs"):
+        pin.stop_and_wait(timeout=2)
+    pin.close()
+
+
+def test_stop_buffers_job_removed_arriving_before_stopunit_reply(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    connection.signal = signal()
+    pin = pinmod.SystemdUnitPin(UNIT)
     assert pin.stop_and_wait(timeout=2) == "done"
+    assert connection.signal_queue is None
     pin.close()
 
 
 def test_stop_rejects_non_done_job_result(monkeypatch):
     connection = install_fakes(monkeypatch)
-    unit = "frontier-run@run-" + "a" * 24 + ".service"
-    connection.signal.body = (7, "/org/freedesktop/systemd1/job/77", unit, "timeout")
-    pin = pinmod.SystemdUnitPin(unit)
+    connection.signal = signal(body=(77, JOB_PATH, UNIT, "timeout"))
+    pin = pinmod.SystemdUnitPin(UNIT)
     with pytest.raises(pinmod.SystemdUnitPinError, match="timeout"):
         pin.stop_and_wait(timeout=2)
+    pin.close()
+
+
+def test_stop_ignores_unrelated_job_then_accepts_exact_job(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    connection.signals = [
+        signal(body=(76, "/org/freedesktop/systemd1/job/76", UNIT, "done")),
+        signal(),
+    ]
+    pin = pinmod.SystemdUnitPin(UNIT)
+    assert pin.stop_and_wait(timeout=2) == "done"
     pin.close()
 
 
@@ -128,16 +207,50 @@ def test_noncanonical_systemd_unit_name_rejected(monkeypatch):
     assert called == []
 
 
-
-def test_is_loaded_reports_getunit_success(monkeypatch):
+def test_is_loaded_reports_getunit_success_and_rechecks_owner(monkeypatch):
     connection = install_fakes(monkeypatch)
-    unit = "frontier-run@run-" + "a" * 24 + ".service"
-    assert pinmod.SystemdUnitPin.is_loaded(unit) is True
-    assert [call[1] for call in connection.calls] == ["GetUnit"]
+    assert pinmod.SystemdUnitPin.is_loaded(UNIT) is True
+    assert [call[1] for call in connection.calls] == [
+        "GetNameOwner", "GetUnit", "GetNameOwner"
+    ]
+    assert connection.closed
 
 
-def test_is_loaded_reports_nosuchunit_after_gc(monkeypatch):
+def test_is_loaded_reports_exact_nosuchunit_after_owner_recheck(monkeypatch):
     connection = install_fakes(monkeypatch)
     connection.get_unit_error_name = "org.freedesktop.systemd1.NoSuchUnit"
-    unit = "frontier-run@run-" + "a" * 24 + ".service"
-    assert pinmod.SystemdUnitPin.is_loaded(unit) is False
+    assert pinmod.SystemdUnitPin.is_loaded(UNIT) is False
+    assert [call[1] for call in connection.calls] == ["GetNameOwner", "GetUnit", "GetNameOwner"]
+    assert connection.closed
+
+
+def test_is_loaded_propagates_access_denied(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    connection.get_unit_error_name = "org.freedesktop.systemd1.AccessDenied"
+    with pytest.raises(pinmod.DBusErrorResponse):
+        pinmod.SystemdUnitPin.is_loaded(UNIT)
+    assert connection.closed
+
+
+def test_is_loaded_rejects_invalid_success_object_path(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    monkeypatch.setattr(
+        pinmod, "new_method_call",
+        lambda address, method, signature="", body=(): (address, method, signature, body),
+    )
+    original = connection.send_and_get_reply
+
+    def malformed(message, timeout=None):
+        address, method, signature, body = message
+        if method == "GetUnit":
+            connection.calls.append((address, method, signature, body, timeout))
+            return SimpleNamespace(
+                header=SimpleNamespace(message_type=MessageType.method_return),
+                body=("not-a-systemd-unit-path",),
+            )
+        return original(message, timeout)
+
+    monkeypatch.setattr(connection, "send_and_get_reply", malformed)
+    with pytest.raises(pinmod.SystemdUnitPinError, match="invalid Unit object path"):
+        pinmod.SystemdUnitPin.is_loaded(UNIT)
+    assert connection.closed
