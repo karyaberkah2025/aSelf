@@ -1,0 +1,69 @@
+# FRONTIER — Adversarial Review Register
+Date: 2026-11-24
+Target: `karyaberkah2025/aSelf`
+Branch: `integration/source-reconciliation-2026-11-23`
+Base commit: `9c99994ea565fd441df24924ba4b60e0e7c9769d`
+Base tree: `a0e4f08c8b51c5d1967f660abc7fe658e3a2f522`
+
+## Evidence rules
+
+This register separates source inspection, local test evidence, inferred risks, and runtime proof. Claude's review was report/narrative-only. Qwen explicitly classified its pass as `METADATA_AND_NARRATIVE_ONLY`; it did not receive or execute the source patch. Their findings are therefore not described as code-review verdicts unless independently verified against source in the local candidate.
+
+Qualification states are distinct: `PASS`, `FAIL`, `SKIP`, `NOT_COLLECTED`, `NOT_RUN`, and `BLOCKED`. Any skipped/not-run critical test blocks the qualification profile. Green counts do not imply runtime qualification.
+
+## Current local validation snapshot
+
+- `compileall -q -f ci sandbox tests`: PASS.
+- `ci/check_undefined_globals.py ci sandbox tests`: PASS (custom supplemental checker only).
+- `pytest -q -rs`: 436 passed, 29 skipped, 0 failed (Python 3.13.5 / pytest 9.0.2).
+- `tests/test_systemd_unit_pin.py`: 14 collected and individually skipped because the real Jeepney dependency is absent; NOT_RUN, not PASS. No shim was used.
+- Remaining 15 skips are due to unavailable clone3/cgroup delegation/bubblewrap/systemd slice/strict runtime prerequisites; NOT_RUN for runtime qualification.
+- `ci/pyflakes_gate.py ci sandbox tests`: BLOCKED (Pyflakes 4.1.0 unavailable; package index/DNS unavailable). It did not pass.
+- Systemd255 disposable-VM probe: NOT_RUN; current container is not Ubuntu 24.04 with systemd255 as PID 1, system D-Bus, delegated cgroup v2, Bubblewrap, and AppArmor.
+
+Raw logs and local artifact hashes are indexed in `REVIEW_ARTIFACT_INDEX_2026-11-24.md`.
+
+## Claude findings and dispositions
+
+| ID | Finding | Current disposition |
+|---|---|---|
+| C-01 | Start ordering: unit can start before durable enrollment/lease verification completes. Exceptions attempt stop, but stop completion and durable pre-start intent are not proved. Boot recovery quarantines rather than proving orphan stop. | CONFIRMED GAP in active controller. Requires pre-start WAL intent, preflight lease verification, correlated stop/finalize on every post-start exception, and boot reconciliation of un-enrolled prefix units. |
+| C-02 | Match JobRemoved before Start/Stop; correlate exact job identity. | PARTIAL. `SystemdUnitPin.stop_and_wait()` subscribes before StopUnit and correlates returned job path/unit/sender/result. Active controller still uses systemctl stop; not wired end-to-end. |
+| C-03 | 14 critical SystemdUnitPin tests were hidden by CLI ignore. | COLLECTION FIX APPLIED LOCALLY. Tests now import-skip individually with reasons and all 14 are collected; still NOT_RUN without real Jeepney. |
+| C-04 | Independent static checker and frozen qualification criteria. | PARTIAL. Pyflakes gate and F821/F823 canaries exist locally; gate BLOCKED because dependency unavailable. |
+| C-05 | Race an attacker swap between path validation and deletion. | PARTIAL. Held parent/object FDs and identity rechecks exist, but deterministic interleaved symlink-swap adversarial test remains missing. |
+| C-06 | Prove polkit denial for wrong UID/account/unit/verb on real systemd. | OPEN / NOT_RUN. |
+| C-07 | Ref cleanup and bus lifetime. | PARTIAL. UnitPin owns per-run connection and attempts Unref/close in finally; controller integration and runtime leak proof remain open. |
+| C-08 | Split patch into reviewable concern-level units. | OPEN. Current candidate is still a monolithic patch. |
+
+## Qwen findings and dispositions
+
+| ID | Finding | Current disposition |
+|---|---|---|
+| Q-101 | Critical-test exclusion inflated green metric. | PARTIAL FIX. Tests are collected and individually skipped; 14 remain NOT_RUN. Collection ratchet added locally (44 test modules / 392 test functions). |
+| Q-201 | D-Bus read failures must not downgrade identity mismatch to EXPECTED_ABSENT. | LOCAL CONTRACT FIX, END-TO-END OPEN. Observation distinguishes PRESENT, EMPTY, UNIT_GONE, UNAVAILABLE, UNRECORDED. Generic transport/permission/unknown failures become BLOCKED. Active controller still hard-fails missing/changed ID; exact D-Bus UNIT_GONE mapping is not wired end-to-end. |
+| Q-202 | Empty cgroup is not proof that a process terminated; migration/PID reuse/threaded hierarchy. | OPEN. No pidfd-backed termination proof or migration/threaded cgroup experiment. Cgroup emptiness remains supporting evidence only. |
+| Q-203 | Unit name may be reused between observation and pinned-FD proof. | OPEN. FD pins old object but does not establish name exclusivity or prove no new invocation. |
+| Q-301..305 | Polkit account-name/UID asymmetry, unit canonicalization, Unref authority, rules.d precedence, exact action IDs. | OPEN / VM REQUIRED. Existing narrow rule is not a substitute for direct adversarial authorization tests. |
+| Q-401..404 | Jeepney wheel/RECORD and import trust: RECORD self-consistency, shadow imports, pyc, pip report. | OPEN. External trust anchor, isolated interpreter validation, and pyc/import-shadowing tests not implemented or run. |
+| Q-501..502 | AppArmor transition does not authenticate bootstrap bytes; FD inheritance/memfd seals. | OPEN. No verified native wrapper/memfd execution implementation or post-exec FD identity proof. |
+| Q-601..606 | WAL fsync ordering, replay idempotency, CSPRNG run IDs, root-only journal, marker trust, UID reuse. | PARTIAL/OPEN. Existing enrollment record fsyncs file+directory but is written post-start; remaining durability/identity invariants are not complete. |
+| Q-701 | Symtable checker does not cover unbound locals and must be independently checked. | PARTIAL. Pyflakes gate and F821/F823 canaries added locally, but not executed due missing dependency. Custom checker is supplemental, not independent proof. |
+| Q-801 | Environment has only negative guard class; no positive runtime control. | CONFIRMED ENVIRONMENT LIMIT. Runtime allow path cannot be validated in this container. |
+
+## Required proof plan
+
+1. Land review artifacts and candidate patch on an isolated review branch only; keep `main` frozen.
+2. Split engineering patch into independently reviewable concern patches: static checks/collection; cleanup/TOCTOU; evaluator/lifecycle; polkit/systemd pinning; controller integration.
+3. Fix C-01 before enabling RT90 controller. Write durable intent and verify lease before StartUnit. Every post-start exception must execute correlated StopUnit + cleanup; boot reconciliation must stop or explicitly quarantine un-enrolled units without releasing resources.
+4. Treat systemd observation outcomes as a closed enum. Timeouts, access denied, connection lost, unknown errors = BLOCKED. Only explicit NoSuchUnit/object-gone plus independent cleanup proof can produce EXPECTED_ABSENT.
+5. Keep cgroup emptiness as supporting evidence. Add pidfd/process identity proof, name-reuse control, and threaded-cgroup probe before a positive termination claim.
+6. Install the hash-pinned real Jeepney package in a clean isolated environment and execute all 14 SystemdUnitPin tests without shims.
+7. Run independent Pyflakes/Ruff static checking and canary negative controls. Missing tool = BLOCKED, not PASS.
+8. Run six original systemd255 cases plus fast-exit-before-Ref, unit-name reuse, bus disconnect, timeout/access-denied, cgroup migration/threaded, and polkit identity/verb adversarial cases in a disposable Ubuntu 24.04/systemd255 VM.
+9. No GitHub Actions until the Owner gives explicit workflow-run authorization. This commit is documentation-only and must not trigger workflows.
+10. Preserve raw logs, exact source/patch/manifest hashes, skip reasons, and a verifier/criteria hash for every qualification result.
+
+## Qualification decision
+
+Phase 11.1 remains **PARTIAL / BLOCKED**. This register is a record of evidence and open work, not approval to merge, deploy, or claim production readiness.
