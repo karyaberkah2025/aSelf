@@ -783,7 +783,7 @@ class SystemdTcbController:
             raise TcbBlocked("cgroup proof descriptors were already pinned")
         opened: dict[str, tuple[int, int, int]] = {}
         try:
-            for name in ("cgroup.events", "cgroup.procs", "pids.current"):
+            for name in ("cgroup.events", "cgroup.procs", "pids.current", "memory.events"):
                 fd = handle.root_pin.open_child(name, os.O_RDONLY)
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
@@ -854,6 +854,17 @@ class SystemdTcbController:
                 if fields[0] in events:
                     raise ValueError("duplicate cgroup.events key")
                 events[fields[0]] = int(fields[1], 10)
+            memory_events: dict[str, int] = {}
+            for line in reads["memory.events"].decode("ascii", "strict").splitlines():
+                fields = line.split()
+                if len(fields) != 2 or not fields[1].isdecimal():
+                    raise ValueError("malformed memory.events entry")
+                if fields[0] in memory_events:
+                    raise ValueError("duplicate memory.events key")
+                memory_events[fields[0]] = int(fields[1], 10)
+            oom_kill_count = memory_events.get("oom_kill")
+            if type(oom_kill_count) is not int or oom_kill_count < 0:
+                raise ValueError("memory.events omitted a valid oom_kill counter")
             populated = events.get("populated")
             pids_raw = reads["pids.current"].decode("ascii", "strict").strip()
             if not pids_raw.isdecimal():
@@ -868,8 +879,8 @@ class SystemdTcbController:
                 state = "unknown"
             return {
                 "state": state, "populated": populated, "procs_empty": procs_empty,
-                "pids_current": pids_current, "root_dev": root_st.st_dev,
-                "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
+                "pids_current": pids_current, "oom_kill_count": oom_kill_count,
+                "root_dev": root_st.st_dev, "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
                 "parent_ino": parent_st.st_ino,
             }
         except OSError as exc:
