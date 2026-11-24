@@ -165,9 +165,23 @@ class SystemdUnitPin:
                     raise SystemdUnitPinError("StartUnit did not return a canonical job object path")
                 expected_job_path = reply.body[0]
                 while True:
-                    while signals:
+                    if signals:
                         message = signals.popleft()
-                        sender = message.header.fields.get(HeaderFields.sender)
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise SystemdUnitPinError("timed out waiting for matching job completion")
+                        try:
+                            # Jeepney 0.9 returns AND removes the next matching
+                            # message; do not ignore this return value.
+                            message = self.connection.recv_until_filtered(
+                                signals, timeout=remaining
+                            )
+                        except TimeoutError as exc:
+                            raise SystemdUnitPinError(
+                                "timed out waiting for matching job completion"
+                            ) from exc
+                    sender = message.header.fields.get(HeaderFields.sender)
                         try:
                             event = validate_job_removed(
                                 sender=sender,
@@ -182,10 +196,7 @@ class SystemdUnitPin:
                             continue
                         self._assert_systemd_owner()
                         return event.result
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise SystemdUnitPinError("timed out waiting for matching StartUnit JobRemoved")
-                    self.connection.recv_until_filtered(signals, timeout=remaining)
+
             finally:
                 try:
                     self._call(manager, "Unsubscribe")
@@ -233,9 +244,23 @@ class SystemdUnitPin:
                     raise SystemdUnitPinError("StopUnit did not return a canonical job object path")
                 expected_job_path = reply.body[0]
                 while True:
-                    while signals:
+                    if signals:
                         message = signals.popleft()
-                        sender = message.header.fields.get(HeaderFields.sender)
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise SystemdUnitPinError("timed out waiting for matching job completion")
+                        try:
+                            # Jeepney 0.9 returns AND removes the next matching
+                            # message; do not ignore this return value.
+                            message = self.connection.recv_until_filtered(
+                                signals, timeout=remaining
+                            )
+                        except TimeoutError as exc:
+                            raise SystemdUnitPinError(
+                                "timed out waiting for matching job completion"
+                            ) from exc
+                    sender = message.header.fields.get(HeaderFields.sender)
                         try:
                             event = validate_job_removed(
                                 sender=sender,
@@ -250,10 +275,7 @@ class SystemdUnitPin:
                             continue
                         self._assert_systemd_owner()
                         return event.result
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise SystemdUnitPinError("timed out waiting for matching JobRemoved")
-                    self.connection.recv_until_filtered(signals, timeout=remaining)
+
             finally:
                 try:
                     self._call(manager, "Unsubscribe")

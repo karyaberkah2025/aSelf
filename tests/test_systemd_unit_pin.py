@@ -96,6 +96,8 @@ class FakeConnection:
             self.signal_queue = None
 
     def recv_until_filtered(self, queue, timeout=None):
+        # Match Jeepney 0.9: this method returns and removes the next queued
+        # message. Tests can also model a signal that arrives after the reply.
         if queue:
             return queue.popleft()
         if self.signals:
@@ -351,4 +353,20 @@ def test_read_properties_uses_requested_service_interface(monkeypatch):
     assert [call[3][0] for call in get_calls] == [
         pinmod.UNIT_IFACE, pinmod.SERVICE_IFACE, pinmod.SERVICE_IFACE
     ]
+    pin.close()
+
+
+def test_start_accepts_job_removed_delivered_after_startunit_reply(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    connection.signals = [signal()]
+    pin = pinmod.SystemdUnitPin(UNIT, load_from_disk=True)
+    assert pin.start_and_wait(timeout=2) == "done"
+    pin.close()
+
+
+def test_stop_accepts_job_removed_delivered_after_stopunit_reply(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    connection.signals = [signal()]
+    pin = pinmod.SystemdUnitPin(UNIT)
+    assert pin.stop_and_wait(timeout=2) == "done"
     pin.close()
