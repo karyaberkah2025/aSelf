@@ -14,6 +14,7 @@ from pathlib import Path
 
 from sandbox.run_envelope import evaluate_run_envelope
 from sandbox.systemd_tcb_controller import SystemdTcbController
+from sandbox.tcb_anchor_client import SocketMonotonicAnchor
 from sandbox.fd_hygiene import close_fds, cmsg_cloexec_flag, extract_scm_rights_fds
 
 
@@ -115,6 +116,10 @@ class SystemdTcbDaemon:
             raise ValueError("request_timeout_seconds must be a finite number in (0, 60]")
         self.request_timeout_seconds = float(request_timeout)
         self.socket_path = Path(config.get("socket_path", "/run/frontier-tcb/control.sock"))
+        anchor_socket = config.get("wal_anchor_socket")
+        if type(anchor_socket) is not str or not anchor_socket.startswith("/"):
+            raise ValueError("wal_anchor_socket must be configured as an absolute root-broker socket path")
+        self.wal_anchor = SocketMonotonicAnchor(anchor_socket)
         self.controller = SystemdTcbController(
             tcb_uid=tcb_uid,
             tcb_gid=tcb_gid,
@@ -131,6 +136,7 @@ class SystemdTcbDaemon:
             cgroup_root=config.get("cgroup_root", "/sys/fs/cgroup"),
             systemd_run=config.get("systemd_run", "/usr/bin/systemd-run"),
             systemctl=config.get("systemctl", "/usr/bin/systemctl"),
+            wal_anchor=self.wal_anchor,
         )
         self.startup_recovery = self.controller.recover_startup_orphans()
 
