@@ -14,17 +14,22 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
-import tempfile
 import time
 import traceback
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+
+from sandbox.safe_probe_dir import SafeProbeDir
 RUNUSER = shutil.which("runuser") or next(
     (candidate for candidate in ("/usr/sbin/runuser", "/sbin/runuser") if Path(candidate).is_file()),
     None,
@@ -80,18 +85,349 @@ def allocate_ids(count=3):
     raise RuntimeError("cannot allocate isolated UID/GID test principals")
 
 
-def account_create(name, uid):
+def account_create(name, uid, owner_marker):
+    if type(uid) is not int or not 62000 <= uid < 65000:
+        raise ValueError("probe account UID must be within the allocated 62000-64999 range")
+    if (
+        not isinstance(owner_marker, str)
+        or not re.fullmatch(r"FRONTIER_TCB_PROBE_[0-9a-f]{32}", owner_marker)
+    ):
+        raise ValueError("probe account owner marker is malformed")
     if run(["getent", "passwd", name], check=False).returncode == 0:
         raise RuntimeError(f"reserved runtime test account already exists: {name}")
     run([
         "useradd", "--system", "--uid", str(uid), "--user-group",
+        "--comment", owner_marker,
         "--no-create-home", "--shell", "/usr/sbin/nologin", name,
     ])
+    created = run(["getent", "passwd", name], check=False)
+    fields = created.stdout.rstrip("\n").split(":") if created.returncode == 0 else []
+    if (
+        len(fields) != 7 or fields[0] != name or fields[2] != str(uid)
+        or fields[3] != str(uid) or fields[4] != owner_marker
+    ):
+        raise RuntimeError(f"new probe account failed UID/GID/owner-marker readback: {name}")
 
 
-def account_remove(name):
-    if run(["getent", "passwd", name], check=False).returncode == 0:
-        run(["userdel", name], check=False)
+def account_remove(name, expected_uid, owner_marker):
+    if type(expected_uid) is not int or not 62000 <= expected_uid < 65000:
+        raise ValueError("expected_uid must be within the allocated 62000-64999 range")
+    if (
+        not isinstance(owner_marker, str)
+        or not re.fullmatch(r"FRONTIER_TCB_PROBE_[0-9a-f]{32}", owner_marker)
+    ):
+        raise ValueError("account owner marker is malformed")
+
+    user = run(["getent", "passwd", name], check=False)
+    if user.returncode == 2:
+        # A missing user does not authorize deletion of a same-name group.
+        # But a remaining group is a cleanup failure, not a successful no-op.
+        group = run(["getent", "group", name], check=False)
+        if group.returncode == 2:
+            return
+        if group.returncode == 0:
+            raise RuntimeError(
+                f"user {name} is absent but a same-name primary group remains; refusing unproven removal"
+            )
+        raise RuntimeError(f"cannot determine whether primary group remains for {name}")
+    if user.returncode != 0:
+        raise RuntimeError(f"cannot safely inspect account {name}: getent rc={user.returncode}")
+    fields = user.stdout.rstrip("\n").split(":")
+    if (
+        len(fields) != 7 or fields[0] != name
+        or fields[2] != str(expected_uid) or fields[3] != str(expected_uid)
+        or fields[4] != owner_marker
+    ):
+        raise RuntimeError(
+            f"refusing to remove account {name}: UID/GID/owner marker do not match this probe"
+        )
+
+    group = run(["getent", "group", name], check=False)
+    if group.returncode == 0:
+        group_fields = group.stdout.rstrip("\n").split(":")
+        if (
+            len(group_fields) != 4 or group_fields[0] != name
+            or group_fields[2] != str(expected_uid) or group_fields[3] != ""
+        ):
+            raise RuntimeError(
+                f"refusing to remove group {name}: GID or membership does not match this probe"
+            )
+    elif group.returncode not in (1, 2):
+        raise RuntimeError(f"cannot safely inspect primary group for {name}")
+
+    run(["userdel", name], check=True)
+    user_after = run(["getent", "passwd", name], check=False)
+    if user_after.returncode == 0:
+        raise RuntimeError(f"created account remains after cleanup: {name}")
+    group_after = run(["getent", "group", name], check=False)
+    if group_after.returncode == 0:
+        group_fields = group_after.stdout.rstrip("\n").split(":")
+        if (
+            len(group_fields) != 4 or group_fields[0] != name
+            or group_fields[2] != str(expected_uid) or group_fields[3] != ""
+        ):
+            raise RuntimeError(f"refusing to remove changed primary group: {name}")
+        run(["groupdel", name], check=True)
+    elif group_after.returncode not in (1, 2):
+        raise RuntimeError(f"cannot verify primary group cleanup for {name}")
+
+
+@dataclass
+class OwnedPath:
+    """A created filesystem object pinned by its parent and object descriptors."""
+
+    path: Path
+    name: str
+    parent_fd: int
+    object_fd: int
+    parent_dev: int
+    parent_ino: int
+    parent_uid: int
+    parent_gid: int
+    object_dev: int
+    object_ino: int
+    object_uid: int
+    object_gid: int
+    object_type: int
+
+    def close(self) -> None:
+        for name in ("object_fd", "parent_fd"):
+            fd = getattr(self, name)
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                finally:
+                    setattr(self, name, -1)
+
+
+def _open_directory_nofollow(path: Path) -> int:
+    """Open an absolute directory component-by-component without following links."""
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    fd = os.open(
+        "/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_CLOEXEC", 0),
+    )
+    try:
+        for component in absolute.parts[1:]:
+            if component in ("", ".", ".."):
+                raise ValueError(f"unsafe directory component in {path}")
+            next_fd = os.open(
+                component,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=fd,
+            )
+            os.close(fd)
+            fd = next_fd
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _register_owned_path(path: Path, owned_paths: dict[Path, OwnedPath]) -> None:
+    """Record the exact created object while retaining parent/object FDs.
+
+    The final parent must be owned by the creating principal and not writable
+    by group/other. This closes the untrusted-worker rename race at the parent
+    boundary. O_PATH pins the object even after its directory entry is moved.
+    """
+    if path in owned_paths:
+        raise RuntimeError(f"owned path was registered twice: {path}")
+    parent_fd = _open_directory_nofollow(path.parent)
+    object_fd = -1
+    try:
+        parent_st = os.fstat(parent_fd)
+        if (
+            not stat.S_ISDIR(parent_st.st_mode)
+            or parent_st.st_uid != os.geteuid()
+            or stat.S_IMODE(parent_st.st_mode) & 0o022
+        ):
+            raise RuntimeError(f"owned path parent is not protected by the creating principal: {path.parent}")
+        object_fd = os.open(
+            path.name,
+            getattr(os, "O_PATH", os.O_RDONLY)
+            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent_fd,
+        )
+        metadata = os.fstat(object_fd)
+        file_type = stat.S_IFMT(metadata.st_mode)
+        if stat.S_ISLNK(metadata.st_mode) or file_type not in (stat.S_IFREG, stat.S_IFDIR):
+            raise RuntimeError(f"refusing to register unsupported owned path type: {path}")
+        if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink != 1:
+            raise RuntimeError(f"refusing to register multiply-linked owned file: {path}")
+        owned_paths[path] = OwnedPath(
+            path=path,
+            name=path.name,
+            parent_fd=parent_fd,
+            object_fd=object_fd,
+            parent_dev=parent_st.st_dev,
+            parent_ino=parent_st.st_ino,
+            parent_uid=parent_st.st_uid,
+            parent_gid=parent_st.st_gid,
+            object_dev=metadata.st_dev,
+            object_ino=metadata.st_ino,
+            object_uid=metadata.st_uid,
+            object_gid=metadata.st_gid,
+            object_type=file_type,
+        )
+        parent_fd = object_fd = -1
+    finally:
+        if object_fd >= 0:
+            os.close(object_fd)
+        if parent_fd >= 0:
+            os.close(parent_fd)
+
+
+def _remove_owned_path(
+    path: Path,
+    owned_paths: dict[Path, OwnedPath],
+    errors: list[str],
+) -> None:
+    """Unlink only the pinned object relative to the pinned protected parent."""
+    owned = owned_paths.get(path)
+    if owned is None:
+        return
+    try:
+        parent_st = os.fstat(owned.parent_fd)
+        object_st = os.fstat(owned.object_fd)
+        if (
+            (parent_st.st_dev, parent_st.st_ino)
+            != (owned.parent_dev, owned.parent_ino)
+            or not stat.S_ISDIR(parent_st.st_mode)
+            or parent_st.st_uid != owned.parent_uid
+            or parent_st.st_gid != owned.parent_gid
+            or stat.S_IMODE(parent_st.st_mode) & 0o022
+        ):
+            errors.append(f"{path}: pinned parent directory identity/permissions changed; refusing removal")
+            return
+        expected = (
+            owned.object_dev, owned.object_ino, owned.object_uid,
+            owned.object_gid, owned.object_type,
+        )
+        pinned = (
+            object_st.st_dev, object_st.st_ino, object_st.st_uid,
+            object_st.st_gid, stat.S_IFMT(object_st.st_mode),
+        )
+        if pinned != expected:
+            errors.append(f"{path}: pinned object identity changed; refusing removal")
+            return
+        try:
+            entry = os.stat(owned.name, dir_fd=owned.parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        current = (
+            entry.st_dev, entry.st_ino, entry.st_uid, entry.st_gid,
+            stat.S_IFMT(entry.st_mode),
+        )
+        if stat.S_ISLNK(entry.st_mode):
+            errors.append(f"{path}: directory entry was replaced by a symlink; refusing removal")
+            return
+        if current != expected:
+            errors.append(f"{path}: directory entry no longer names the pinned object; refusing removal")
+            return
+        if owned.object_type == stat.S_IFDIR:
+            if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+                errors.append(f"{path}: platform lacks symlink-resistant rmtree; refusing removal")
+                return
+            shutil.rmtree(owned.name, dir_fd=owned.parent_fd)
+        elif owned.object_type == stat.S_IFREG:
+            os.unlink(owned.name, dir_fd=owned.parent_fd)
+        else:
+            errors.append(f"{path}: registered path type is unsupported")
+            return
+        try:
+            os.stat(owned.name, dir_fd=owned.parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        errors.append(f"{path}: still exists after removal")
+    except OSError as exc:
+        errors.append(f"{path}: descriptor-pinned removal failed: {type(exc).__name__}: {exc}")
+    finally:
+        owned.close()
+        owned_paths.pop(path, None)
+
+
+def _termination_mode_is_closed(observation: dict) -> bool:
+    """Accept exactly one independently evidenced post-stop termination mode."""
+    if not isinstance(observation, dict):
+        return False
+    common = (
+        observation.get("systemd_job_result") == "done"
+        and observation.get("cgroup_root_identity_verified") is True
+        and observation.get("subtree_removal_evidence_verified") is True
+        and observation.get("process_enumeration_complete") is True
+        and observation.get("process_set_empty") is True
+        and observation.get("resource_policy_verified") is True
+        and observation.get("confinement_policy_preserved") is True
+        and observation.get("enrollment_record_verified") is True
+        and observation.get("observer_authoritative") is True
+        and observation.get("tcb_authority_present") is True
+        and observation.get("subtree_kill_requested") is True
+        and observation.get("active_state") == "inactive"
+        and observation.get("sub_state") == "dead"
+        and observation.get("cgroup_type") == "domain"
+        and observation.get("dac_containment_verified") is True
+        and observation.get("restart_policy") == "no"
+        and observation.get("n_restarts") == 0
+        and isinstance(observation.get("unit_result"), str)
+        and bool(observation.get("unit_result"))
+        and type(observation.get("oom_kill_count")) is int
+        and observation.get("oom_kill_count") >= 0
+        and isinstance(observation.get("unit_name"), str)
+        and re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\.service", observation.get("unit_name", "")) is not None
+        and observation.get("control_group") == "/system.slice/" + observation.get("unit_name", "")
+        and isinstance(observation.get("invocation_id"), str)
+        and re.fullmatch(r"[0-9a-f]{32}", observation.get("invocation_id", "")) is not None
+        and observation.get("unit_name_single_use") is True
+        and observation.get("pre_stop_wal_sealed") is True
+        and isinstance(observation.get("unit_lease_sha256"), str)
+        and re.fullmatch(r"[0-9a-f]{64}", observation.get("unit_lease_sha256", "")) is not None
+        and isinstance(observation.get("pre_stop_wal_sha256"), str)
+        and re.fullmatch(r"[0-9a-f]{64}", observation.get("pre_stop_wal_sha256", "")) is not None
+    )
+    if not common:
+        return False
+
+    mode = observation.get("termination_mode")
+    if mode == "DIRECT":
+        direct_evidence = all((
+            observation.get("unit_loaded") is True,
+            observation.get("unit_gc_verified") is False,
+            observation.get("control_group_current") in (
+                observation.get("control_group"), ""
+            ),
+            observation.get("cgroup_fd_state") == "empty",
+            observation.get("cgroup_procs_empty") is True,
+            observation.get("pids_current") == 0,
+            observation.get("cgroup_children_empty") is True,
+            observation.get("cgroup_path_state") in ("same_ino", "absent"),
+            observation.get("populated") is False,
+        ))
+        invocation_read_status = observation.get("invocation_id_read_status")
+        invocation_state_ok = (
+            observation.get("invocation_id_current") == observation.get("invocation_id")
+            and invocation_read_status == "PRESENT"
+            or (
+                observation.get("invocation_id_current") == ""
+                and invocation_read_status == "EMPTY"
+                and direct_evidence
+            )
+        )
+        return direct_evidence and invocation_state_ok
+    if mode == "VERIFIED_GC":
+        return all((
+            observation.get("unit_loaded") is False,
+            observation.get("unit_gc_verified") is True,
+            observation.get("invocation_id_current") == "",
+            observation.get("invocation_id_read_status") == "UNIT_GONE",
+            observation.get("control_group_current") == "",
+            observation.get("cgroup_fd_state") == "dead",
+            observation.get("cgroup_path_state") == "absent",
+            observation.get("cgroup_root_removed") is True,
+            observation.get("populated") is None,
+        ))
+    return False
 
 
 def wait_socket(socket_path: Path, service: str, timeout=30):
@@ -264,27 +600,38 @@ try:
     worker.wait(timeout=15)
     observation = final.get("observation", {{}})
     verdict = final.get("verdict", {{}})
-    if verdict.get("status") != "VERIFIED" or verdict.get("code") != "RUN_ENVELOPE_CLOSED":
-        raise RuntimeError("TCB did not close the run envelope: " + repr(verdict))
-    for required in (
-        "process_enumeration_complete", "process_set_empty",
-        "resource_policy_verified", "confinement_policy_preserved",
-        "enrollment_record_verified", "cgroup_root_removed",
-        "cgroup_root_identity_verified", "subtree_removal_evidence_verified",
-        "observer_authoritative",
-    ):
-        if observation.get(required) is not True:
-            raise RuntimeError(f"TCB final observation is not closed for {{required}}: " + repr(observation))
+    # Persist raw observation and independent-verifier inputs even when the
+    # verdict is BLOCKED. Failed evidence must remain inspectable.
     result = {{
         "ok": final.get("ok"),
-        "verdict": final.get("verdict"),
+        "verdict": verdict,
         "observation": observation,
+        "attestation_bundle": final.get("attestation_bundle"),
         "attestation_bundle_present": "attestation_bundle" in final,
         "worker_pidfd_closed_after_finalize": worker.pidfd < 0,
         "restart_active_run_ids": ping.get("active_run_ids", []),
         "restart_recovery": ping.get("startup_recovery", []),
     }}
     Path({str(final_path)!r}).write_text(json.dumps(result, sort_keys=True), encoding="utf-8")
+    if verdict.get("status") != "VERIFIED" or verdict.get("code") != "RUN_ENVELOPE_CLOSED":
+        raise RuntimeError("TCB did not close the run envelope: " + repr(verdict))
+    for required in (
+        "process_enumeration_complete", "process_set_empty",
+        "resource_policy_verified", "confinement_policy_preserved",
+        "enrollment_record_verified", "cgroup_root_identity_verified",
+        "subtree_removal_evidence_verified", "observer_authoritative",
+    ):
+        if observation.get(required) is not True:
+            raise RuntimeError(f"TCB final observation is not closed for {{required}}: " + repr(observation))
+    if (
+        observation.get("systemd_job_result") != "done"
+        or observation.get("cgroup_fd_state") != "empty"
+        or observation.get("cgroup_procs_empty") is not True
+        or observation.get("pids_current") != 0
+        or observation.get("cgroup_path_state") not in ("same_ino", "absent")
+        or observation.get("unit_loaded") is not True
+    ):
+        raise RuntimeError("TCB final observation lacks direct pinned-cgroup proof: " + repr(observation))
 finally:
     if worker is not None:
         try:
@@ -429,14 +776,24 @@ def main():
     rule_path = Path(f"/etc/polkit-1/rules.d/50-frontier-tcb-runtime-{token}.rules")
     config_dir = Path("/etc/frontier-tcb")
     state_dir = Path("/var/lib/frontier-tcb")
-    socket_path = Path("/run/frontier-tcb/control.sock")
+    runtime_parent = Path("/run/frontier-tcb")
+    runtime_parent_preexisting = runtime_parent.exists() or runtime_parent.is_symlink()
+    runtime_parent_identity: tuple[int, int, int, int] | None = None
+    socket_path = runtime_parent / "control.sock"
     repo_path = Path(f"/opt/frontier-tcb-runtime-{token}")
     venv_path = Path(f"/opt/frontier-tcb-venv-{token}")
     libexec = Path(f"/usr/libexec/frontier-tcb-runtime-{token}")
-    runtime = Path(tempfile.mkdtemp(prefix=f"frontier-tcb-runtime-{token}-", dir="/var/tmp"))
-    created_accounts = []
+    runtime_scratch = SafeProbeDir(Path("/var/tmp") / f"frontier-tcb-runtime-{token}")
+    runtime = runtime_scratch.path
+    final_path = runtime / "final.json"
+    # The scratch root is deliberately excluded from recursive owned-path
+    # cleanup. SafeProbeDir removes only its registered nonce and empty
+    # workspaces directory; any unexpected content blocks cleanup.
+    owned_paths: dict[Path, OwnedPath] = {}
+    created_accounts: list[tuple[str, int]] = []
     backend_proc = None
-    started_units = []
+    started_units: list[str] = []
+    wrapper_path = libexec / "daemon-wrapper"
     evidence = {
         "schema": "FRONTIER-TCB-RUNTIME-DEPLOYMENT-2",
         "status": "IN_PROGRESS",
@@ -445,29 +802,45 @@ def main():
         "run_id": "run-" + uuid.uuid4().hex[:24],
     }
     try:
+        runtime_scratch.__enter__()
+        reserved_paths = (
+            config_dir, state_dir, runtime_parent, run_template_path,
+            service_path, rule_path, repo_path, venv_path, libexec,
+        )
+        collisions = [str(path) for path in reserved_paths if path.exists() or path.is_symlink()]
+        if collisions:
+            raise RuntimeError(
+                "pre-existing FRONTIER TCB deployment paths; refusing to overwrite: "
+                + ", ".join(collisions)
+            )
+        account_owner_marker = f"FRONTIER_TCB_PROBE_{token}"
         for name, uid in zip(names, ids):
-            account_create(name, uid)
-            created_accounts.append(name)
+            account_create(name, uid, account_owner_marker)
+            created_accounts.append((name, uid, account_owner_marker))
         tcb = pwd.getpwnam("frontier-tcb")
         backend = pwd.getpwnam("frontier-backend")
         worker = pwd.getpwnam("frontier-worker")
 
-        if config_dir.exists() or state_dir.exists() or Path("/run/frontier-tcb").exists() or run_template_path.exists():
-            raise RuntimeError("pre-existing FRONTIER TCB deployment paths; refusing to overwrite")
         config_dir.mkdir(mode=0o755)
         os.chown(config_dir, 0, 0)
         os.chmod(config_dir, 0o755)
+        _register_owned_path(config_dir, owned_paths)
         state_dir.mkdir(mode=0o700)
         os.chown(state_dir, tcb.pw_uid, tcb.pw_gid)
         os.chmod(state_dir, 0o700)
+        _register_owned_path(state_dir, owned_paths)
 
-        shutil.copytree(
-            REPO, repo_path,
-            ignore=shutil.ignore_patterns(
-                ".git", ".venv", "evidence", "__pycache__", ".pytest_cache",
-                ".mypy_cache", ".ruff_cache",
-            ),
-        )
+        try:
+            shutil.copytree(
+                REPO, repo_path,
+                ignore=shutil.ignore_patterns(
+                    ".git", ".venv", "evidence", "__pycache__", ".pytest_cache",
+                    ".mypy_cache", ".ruff_cache",
+                ),
+            )
+        finally:
+            if repo_path.exists() and not repo_path.is_symlink():
+                _register_owned_path(repo_path, owned_paths)
         for current, dirs, files in os.walk(repo_path):
             os.chown(current, 0, 0)
             os.chmod(current, 0o755)
@@ -476,11 +849,17 @@ def main():
                 os.chown(path, 0, 0)
                 os.chmod(path, 0o644)
 
-        run(["python3", "-m", "venv", str(venv_path)])
+        try:
+            run(["python3", "-m", "venv", str(venv_path)])
+        finally:
+            if venv_path.exists() and not venv_path.is_symlink():
+                _register_owned_path(venv_path, owned_paths)
         python = venv_path / "bin/python"
         run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "cryptography==45.0.7"])
+        run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "--no-deps", "--require-hashes", "-r", str(repo_path / "requirements-tcb-dbus.txt")])
 
         libexec.mkdir(mode=0o755, parents=True)
+        _register_owned_path(libexec, owned_paths)
         launcher = libexec / "frontier-clone3-launcher"
         run([
             "cc", "-O2", "-Wall", "-Wextra", "-Werror",
@@ -559,18 +938,42 @@ def main():
             "ExecStart=/usr/libexec/frontier-tcb-daemon", f"ExecStart={wrapper_path}"
         )
         write(service_path, service_source.encode(), 0o644, 0, 0)
+        _register_owned_path(service_path, owned_paths)
         template_source = (REPO / "systemd/frontier-run@.service").read_bytes()
         write(run_template_path, template_source, 0o644, 0, 0)
+        _register_owned_path(run_template_path, owned_paths)
 
         rule_source = (REPO / "polkit/50-frontier-tcb.rules").read_bytes()
         write(rule_path, rule_source, 0o644, 0, 0)
+        _register_owned_path(rule_path, owned_paths)
 
         run(["systemctl", "start", "dbus.service"], check=False)
         run(["systemctl", "start", "polkit.service"], check=False)
         run(["systemctl", "daemon-reload"])
         run(["systemctl", "restart", "polkit.service"])
-        run(["systemctl", "start", service], timeout=25)
         started_units.append(service)
+        start_result = run(["systemctl", "start", service], check=False, timeout=25)
+        if runtime_parent.exists() or runtime_parent.is_symlink():
+            runtime_st = runtime_parent.lstat()
+            runtime_mode = stat.S_IMODE(runtime_st.st_mode)
+            if (
+                not stat.S_ISDIR(runtime_st.st_mode)
+                or runtime_st.st_uid != tcb.pw_uid
+                or runtime_st.st_gid != tcb.pw_gid
+                or runtime_mode not in (0o750, 0o711)
+            ):
+                raise RuntimeError(
+                    "TCB runtime directory identity/mode is not owned by this service: "
+                    f"uid={runtime_st.st_uid} gid={runtime_st.st_gid} mode={oct(runtime_mode)}"
+                )
+            runtime_parent_identity = (
+                runtime_st.st_dev, runtime_st.st_ino, runtime_st.st_uid, runtime_st.st_gid
+            )
+        if start_result.returncode != 0:
+            raise RuntimeError(
+                f"TCB service start failed rc={start_result.returncode}: "
+                f"{start_result.stderr[-2000:]}"
+            )
         wait_socket(socket_path, service)
         evidence["accounts"] = {
             name: {"uid": pwd.getpwnam(name).pw_uid, "gid": pwd.getpwnam(name).pw_gid}
@@ -620,6 +1023,9 @@ def main():
 
         os.chown(runtime, backend.pw_uid, backend.pw_gid)
         os.chmod(runtime, 0o755)
+        runtime_scratch.add_directory(
+            "workspaces", owner_uid=backend.pw_uid, owner_gid=backend.pw_gid
+        )
         ready = runtime / "ready.json"
         go = runtime / "go"
         final_path = runtime / "final.json"
@@ -671,6 +1077,8 @@ def main():
         if not ready.is_file():
             raise TimeoutError("backend did not publish live run/worker probe")
         report = json.loads(ready.read_text(encoding="utf-8"))
+        if report.get("unit_name") not in started_units:
+            started_units.append(report["unit_name"])
         evidence["backend_enrollment"] = {
             "backend_pid": report["backend_pid"],
             "backend_uid": report["backend_uid"],
@@ -820,16 +1228,17 @@ def main():
         if verdict.get("status") != "VERIFIED" or verdict.get("code") != "RUN_ENVELOPE_CLOSED":
             raise RuntimeError("TCB attestation verdict is not VERIFIED: " + repr(verdict))
         observation = final.get("observation", {})
-        if observation.get("cgroup_root_removed") is not True:
-            raise RuntimeError("TCB did not prove run cgroup root removal")
+        if not _termination_mode_is_closed(observation):
+            raise RuntimeError(
+                "TCB final observation does not prove exactly one valid direct/verified-GC closure mode: "
+                + repr(observation)
+            )
         if observation.get("resource_policy_verified") is not True:
             raise RuntimeError("TCB did not preserve resource-policy verification through restart")
         if observation.get("confinement_policy_preserved") is not True:
             raise RuntimeError("TCB did not prove confinement policy was preserved")
         if observation.get("enrollment_record_verified") is not True:
             raise RuntimeError("TCB did not authenticate persisted enrollment evidence")
-        if observation.get("enrollment_record_verified") is not True:
-            raise RuntimeError("TCB did not verify persisted enrollment record")
         if not any(
             item.get("status") == "ADOPTED_LIVE_OWNER"
             for item in final.get("restart_recovery", [])
@@ -837,34 +1246,139 @@ def main():
             raise RuntimeError("live backend run was not adopted during daemon restart")
         evidence["status"] = "PASS"
     finally:
-        if backend_proc is not None and backend_proc.poll() is None:
-            backend_proc.terminate()
+        active_exception = sys.exc_info()[0] is not None
+        cleanup_errors: list[str] = []
+        if final_path.exists() or final_path.is_symlink():
             try:
-                backend_proc.wait(timeout=5)
-            except Exception:
-                backend_proc.kill()
-        for unit in (evidence.get("run_id") and f"frontier-run@{evidence['run_id']}.service", outside_unit, service):
-            if unit:
-                run(["systemctl", "stop", unit], check=False, timeout=12)
-        rule_path.unlink(missing_ok=True)
-        service_path.unlink(missing_ok=True)
-        run_template_path.unlink(missing_ok=True)
-        run(["systemctl", "daemon-reload"], check=False)
-        wrapper_path = libexec / "daemon-wrapper"
-        wrapper_path.unlink(missing_ok=True)
-        shutil.rmtree(libexec, ignore_errors=True)
-        shutil.rmtree(repo_path, ignore_errors=True)
-        shutil.rmtree(venv_path, ignore_errors=True)
-        shutil.rmtree(state_dir, ignore_errors=True)
-        shutil.rmtree(config_dir, ignore_errors=True)
-        shutil.rmtree(runtime, ignore_errors=True)
-        for name in reversed(created_accounts):
-            account_remove(name)
-        run(["systemctl", "restart", "polkit.service"], check=False, timeout=15)
-        evidence["cleanup_complete"] = True
+                partial_final = json.loads(final_path.read_text(encoding="utf-8"))
+                evidence["final_observation"] = partial_final.get("observation", {})
+                evidence["final_verdict"] = partial_final.get("verdict", {})
+                evidence["final_attestation_bundle"] = partial_final.get("attestation_bundle")
+            except Exception as exc:
+                cleanup_errors.append(f"final-evidence-read:{type(exc).__name__}:{exc}")
+        if backend_proc is not None:
+            if backend_proc.poll() is None:
+                try:
+                    backend_proc.terminate()
+                    backend_proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        backend_proc.kill()
+                        backend_proc.wait(timeout=5)
+                    except Exception as exc:
+                        cleanup_errors.append(
+                            f"backend process did not terminate: {type(exc).__name__}: {exc}"
+                        )
+            if backend_proc.poll() is None:
+                cleanup_errors.append("backend process remains alive after terminate/kill")
+        for unit in reversed(started_units):
+            try:
+                stop = run(["systemctl", "stop", unit], check=False, timeout=12)
+                state = run(["systemctl", "is-active", unit], check=False, timeout=8)
+                if state.stdout.strip() in {"active", "activating", "deactivating", "reloading"}:
+                    cleanup_errors.append(
+                        f"unit {unit} remains active after stop (stop_rc={stop.returncode})"
+                    )
+            except Exception as exc:
+                cleanup_errors.append(f"unit {unit} cleanup failed: {type(exc).__name__}: {exc}")
+        try:
+            reload_result = run(["systemctl", "daemon-reload"], check=False, timeout=15)
+            if reload_result.returncode != 0:
+                cleanup_errors.append(
+                    f"systemctl daemon-reload failed rc={reload_result.returncode}: "
+                    + reload_result.stderr[-500:]
+                )
+        except Exception as exc:
+            cleanup_errors.append(f"systemd daemon-reload failed: {type(exc).__name__}: {exc}")
+        for path in (
+            rule_path, service_path, run_template_path, libexec,
+            repo_path, venv_path, state_dir, config_dir, runtime,
+        ):
+            _remove_owned_path(path, owned_paths, cleanup_errors)
+        if runtime_parent_identity is not None:
+            try:
+                current = runtime_parent.lstat()
+                current_mode = stat.S_IMODE(current.st_mode)
+                if (
+                    stat.S_ISDIR(current.st_mode)
+                    and not stat.S_ISLNK(current.st_mode)
+                    and (current.st_dev, current.st_ino, current.st_uid, current.st_gid)
+                    == runtime_parent_identity
+                    and current_mode in (0o750, 0o711)
+                ):
+                    runtime_parent.rmdir()
+                else:
+                    cleanup_errors.append(
+                        f"{runtime_parent}: runtime directory identity changed; refusing removal"
+                    )
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                cleanup_errors.append(
+                    f"{runtime_parent}: owned runtime directory was not empty/removable: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+        elif not runtime_parent_preexisting and (
+            runtime_parent.exists() or runtime_parent.is_symlink()
+        ):
+            cleanup_errors.append(
+                f"{runtime_parent}: directory appeared without a captured TCB-owned inode; refusing removal"
+            )
+        if runtime_scratch.created and "backend" in locals():
+            for filename in ("backend_probe.py", "worker_attack.py", "rt67_override_probe.py"):
+                try:
+                    runtime_scratch.register_file(filename, owner_uid=0, owner_gid=0)
+                except FileNotFoundError:
+                    pass
+                except Exception as exc:
+                    cleanup_errors.append(
+                        f"scratch:{filename}: registration failed: {type(exc).__name__}: {exc}"
+                    )
+            for filename, owner_uid, owner_gid in (
+                ("ready.json", backend.pw_uid, backend.pw_gid),
+                ("final.json", backend.pw_uid, backend.pw_gid),
+                ("go", 0, 0),
+            ):
+                candidate = runtime / filename
+                if candidate.exists() or candidate.is_symlink():
+                    try:
+                        runtime_scratch.register_file(
+                            filename, owner_uid=owner_uid, owner_gid=owner_gid
+                        )
+                    except Exception as exc:
+                        cleanup_errors.append(
+                            f"scratch:{filename}: registration failed: {type(exc).__name__}: {exc}"
+                        )
+        if not runtime_scratch.cleanup():
+            if runtime_scratch.cleanup_complete is None:
+                cleanup_errors.append("scratch:directory was not created by this probe")
+            cleanup_errors.extend(f"scratch:{item}" for item in runtime_scratch.errors)
+        for name, uid, owner_marker in reversed(created_accounts):
+            try:
+                account_remove(name, uid, owner_marker)
+            except Exception as exc:
+                cleanup_errors.append(f"account {name} cleanup failed: {type(exc).__name__}: {exc}")
+        try:
+            polkit_restart = run(["systemctl", "restart", "polkit.service"], check=False, timeout=15)
+            polkit_state = run(["systemctl", "is-active", "polkit.service"], check=False, timeout=8)
+            if polkit_restart.returncode != 0 or polkit_state.stdout.strip() != "active":
+                cleanup_errors.append(
+                    "polkit restart/active verification failed: "
+                    f"restart_rc={polkit_restart.returncode} state={polkit_state.stdout.strip()!r}"
+                )
+        except Exception as exc:
+            cleanup_errors.append(f"polkit recovery failed: {type(exc).__name__}: {exc}")
+        evidence["cleanup_errors"] = cleanup_errors
+        evidence["cleanup_complete"] = not cleanup_errors
+        if cleanup_errors:
+            evidence["status"] = "BLOCKED_CLEANUP_INCOMPLETE"
+        elif active_exception and evidence.get("status") == "IN_PROGRESS":
+            evidence["status"] = "BLOCKED"
         EVIDENCE.parent.mkdir(parents=True, exist_ok=True)
         EVIDENCE.write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(evidence, sort_keys=True, indent=2))
+        if cleanup_errors and not active_exception:
+            raise RuntimeError("TCB runtime cleanup was incomplete: " + "; ".join(cleanup_errors))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ contains only /usr/bin/sleep and is always stopped in a finally block.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -40,6 +41,9 @@ from sandbox.tcb_attestation import (
     create_observation_mac,
     read_tcb_key_fd,
 )
+
+from ci.disposable_vm_guard import require_disposable_systemd_vm
+
 
 
 def run(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -200,7 +204,13 @@ def populated(events: str) -> str | None:
     return None
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Manual destructive FRONTIER systemd probe; disposable VM only"
+    )
+    parser.add_argument("--confirm-disposable-vm", action="store_true")
+    args = parser.parse_args(argv)
+    require_disposable_systemd_vm(confirmed=args.confirm_disposable_vm)
     bus = run(["sudo", "busctl", "--system", "status", "org.freedesktop.systemd1"], check=False)
     if bus.returncode != 0:
         raise RuntimeError("systemd manager bus is unavailable; cannot run envelope integration probe")
@@ -250,6 +260,8 @@ def main() -> int:
                 "--property=DelegateSubgroup=init",
                 "--property=KillMode=control-group",
                 "--property=TimeoutStopSec=3s",
+                "--property=RuntimeMaxSec=120s",
+                "--property=Environment=FRONTIER_DISPOSABLE_SYSTEMD_VM=YES",
                 # cgroup.kill deliberately sends SIGKILL; declare it a
                 # successful service result so systemd transitions to dead.
                 "--property=SuccessExitStatus=SIGKILL",
@@ -259,6 +271,7 @@ def main() -> int:
                 "-S",
                 "-B",
                 str(permission_probe_path),
+                "--confirm-disposable-vm",
                 str(permission_marker),
                 str(enrollment_gate),
             ]
@@ -433,7 +446,20 @@ def main() -> int:
             time.sleep(0.05)
         if not permission_marker.is_file():
             raise RuntimeError("delegated cgroup permission probe did not create its marker")
-        permission_result = json.loads(permission_marker.read_text(encoding="utf-8"))
+        marker_fd = os.open(
+            permission_marker,
+            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            marker_stat = os.fstat(marker_fd)
+            if not stat.S_ISREG(marker_stat.st_mode) or marker_stat.st_size > 1024 * 1024:
+                raise RuntimeError("delegated migration probe marker is not a bounded regular file")
+            marker_raw = os.pread(marker_fd, marker_stat.st_size, 0)
+            if len(marker_raw) != marker_stat.st_size:
+                raise RuntimeError("delegated migration probe marker was read incompletely")
+        finally:
+            os.close(marker_fd)
+        permission_result = json.loads(marker_raw.decode("utf-8", "strict"))
         if permission_result.get("probe_error"):
             raise RuntimeError(
                 "in-unit delegated migration probe failed: "
