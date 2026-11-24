@@ -2148,12 +2148,14 @@ class SystemdTcbController:
                 # Continue closing other process-local resources. The durable
                 # WAL remains authoritative across this daemon shutdown.
                 pass
-        for unit_pin in list(self._pending_unit_pins.values()):
+        pending_unit_pins = getattr(self, "_pending_unit_pins", {})
+        for unit_pin in list(pending_unit_pins.values()):
             try:
                 unit_pin.close()
             except Exception:
                 pass
-        self._pending_unit_pins.clear()
+        if hasattr(self, "_pending_unit_pins"):
+            self._pending_unit_pins.clear()
         for name in ("launcher_fd", "private_key_fd"):
             fd = getattr(self, name, -1)
             if type(fd) is int and fd >= 0:
