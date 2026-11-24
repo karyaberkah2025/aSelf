@@ -24,6 +24,7 @@ class StopRecoveryResult:
     cgroup_snapshot: Mapping[str, object]
     wal_sequence: int
     wal_digest: str
+    pre_stop_n_restarts: int
     unit_pin: object | None
 
 
@@ -310,7 +311,7 @@ class StopRecoveryCoordinator:
                         head, _ = self.journal.verify()
                     return StopRecoveryResult(
                         "VERIFIED_GC", "done", after, snapshot,
-                        head.sequence, head.digest, None,
+                        head.sequence, head.digest, n_restarts, None,
                     )
                 if loaded is not True:
                     raise StopRecoveryBlocked("Unit existence observation returned a non-boolean result")
@@ -447,7 +448,7 @@ class StopRecoveryCoordinator:
                         )
                     return StopRecoveryResult(
                         "DIRECT", "done", after, snapshot,
-                        head.sequence, head.digest, pin,
+                        head.sequence, head.digest, n_restarts, pin,
                     )
                 if dead_gc_candidate:
                     pin.close()
