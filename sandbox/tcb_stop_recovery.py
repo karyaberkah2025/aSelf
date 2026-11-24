@@ -195,11 +195,16 @@ class StopRecoveryCoordinator:
                 self.identity.unit_name, timeout=self.timeout_seconds + 5.0
             )
             before = self._read_properties(pin)
-            if (
+            if not has_done and (
                 before.get("InvocationID") != self.identity.invocation_id
                 or before.get("ControlGroup") != self.identity.control_group
             ):
                 raise StopRecoveryBlocked("pre-stop pinned InvocationID/ControlGroup mismatch")
+            if has_done and (
+                before.get("InvocationID") not in (self.identity.invocation_id, "")
+                or before.get("ControlGroup") not in (self.identity.control_group, "")
+            ):
+                raise StopRecoveryBlocked("recovered pinned InvocationID/ControlGroup mismatch")
             head, entries, n_restarts = self._journal_state(before)
 
             if not has_done:
@@ -248,7 +253,7 @@ class StopRecoveryCoordinator:
                     snapshot.get("root_dev") == self.identity.cgroup_dev,
                     snapshot.get("root_ino") == self.identity.cgroup_ino,
                     snapshot.get("parent_dev") == self.identity.parent_dev,
-                    snapshot.get("parent_ino") == self.identity.parent_dev,
+                    snapshot.get("parent_ino") == self.identity.parent_ino,
                 ))
                 if not identity_ok or path_state in {"other", "unknown"}:
                     raise StopRecoveryBlocked(
