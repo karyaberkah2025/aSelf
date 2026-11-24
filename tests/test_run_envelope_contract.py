@@ -71,6 +71,13 @@ def observation(item: RunEnvelopeIdentity) -> RunEnvelopeObservation:
         cgroup_root_removed=True,
         cgroup_root_identity_verified=True,
         subtree_removal_evidence_verified=True,
+        oom_kill_count=0,
+        control_group_current=item.control_group,
+        stop_wal_verified=True,
+        stop_job_done=True,
+        post_stop_properties_verified=True,
+        cgroup_snapshot_verified=True,
+        termination_mode="DIRECT",
     )
 
 
@@ -108,7 +115,12 @@ def test_run_envelope_requires_full_identity_and_independent_closure():
         ("confinement_policy_preserved", False),
         ("observer_authoritative", False),
         ("subtree_kill_requested", False),
-        ("cgroup_root_removed", False),
+        ("cgroup_snapshot_verified", False),
+        ("stop_wal_verified", False),
+        ("stop_job_done", False),
+        ("post_stop_properties_verified", False),
+        ("control_group_current", "/system.slice/replaced.service"),
+        ("termination_mode", ""),
         ("cgroup_root_identity_verified", False),
         ("subtree_removal_evidence_verified", False),
     ],
@@ -265,3 +277,34 @@ def test_finalizer_fails_closed_on_controller_stop_failure():
     verdict = finalize_run_envelope(Controller(), item)
     assert verdict.status == "INCOMPLETE"
     assert verdict.code == "ERR_TCB_STOP_OR_OBSERVATION_FAILED"
+
+
+
+def test_blank_invocation_id_requires_complete_anchored_stop_proof():
+    item = identity()
+    baseline = observation(item)
+    assert baseline.invocation_id_current == ""
+    verdict = evaluate_run_envelope(item, baseline)
+    assert "invocation_id_current_matches" not in verdict.reasons
+
+    unanchored = replace(baseline, stop_wal_verified=False)
+    verdict = evaluate_run_envelope(item, unanchored)
+    assert verdict.status == "INCOMPLETE"
+    assert not verdict.verified
+    assert "stop_wal_verified" in verdict.reasons
+
+
+def test_direct_empty_does_not_require_systemd_unit_gc():
+    item = identity()
+    baseline = observation(item)
+    direct = replace(
+        baseline,
+        cgroup_root_removed=False,
+        unit_gc_verified=False,
+        termination_mode="DIRECT",
+        populated=False,
+        cgroup_snapshot_verified=True,
+    )
+    verdict = evaluate_run_envelope(item, direct)
+    assert "cgroup_cleanup_proven" not in verdict.reasons
+    assert "unit_gc_verified_or_direct_empty" not in verdict.reasons
