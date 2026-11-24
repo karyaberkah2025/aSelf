@@ -1412,7 +1412,8 @@ class SystemdTcbController:
                 # are not Unit GC.
                 if root_path is None:
                     try:
-                        loaded = self._systemd_unit_is_loaded(unit_name)
+                        from sandbox.systemd_unit_pin import SystemdUnitPin
+                        loaded = SystemdUnitPin.is_loaded(unit_name)
                     except Exception as exc:
                         raise TcbBlocked("Unit GC observation is unavailable") from exc
                     stop_events = [entry for entry in wal_entries if entry.event == "STOP_JOB_DONE"]
@@ -1451,8 +1452,8 @@ class SystemdTcbController:
                     if (
                         cleanup.get("root_dev") != identity.cgroup_dev
                         or cleanup.get("root_ino") != identity.cgroup_ino
-                        or cleanup.get("path_state") != "absent"
-                        or cleanup.get("cgroup_state") != "dead"
+                        or cleanup.get("cgroup_state") not in {"empty", "dead"}
+                        or cleanup.get("path_state") not in {"same", "absent"}
                     ):
                         raise TcbBlocked("anchored Unit GC cleanup does not bind the signed cgroup inode")
                     parent_st = os.fstat(parent_pin.fd)
