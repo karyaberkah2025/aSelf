@@ -1203,18 +1203,6 @@ class SystemdTcbController:
             self._runs[run_id] = handle
             return handle
         except Exception:
-            if handle is not None:
-                self._close_cgroup_proof_files(handle)
-            if leaf_fd >= 0:
-                try:
-                    os.close(leaf_fd)
-                except OSError:
-                    pass
-            if root_pin is not None:
-                root_pin.close()
-            if parent_pin is not None:
-                parent_pin.close()
-
             # A failed enrollment after StartUnit is ambiguous until the exact
             # stop job and cgroup removal are proven. Never fall back to a
             # blind systemctl stop; retain the live Unit.Ref for daemon-local
@@ -1230,7 +1218,10 @@ class SystemdTcbController:
                     path_removed = False
                     if parent_pin is not None and root_path is not None:
                         try:
-                            os.stat(root_path.name, dir_fd=parent_pin.fd, follow_symlinks=False)
+                            os.stat(
+                                root_path.name, dir_fd=parent_pin.fd,
+                                follow_symlinks=False,
+                            )
                         except FileNotFoundError:
                             path_removed = True
                         except OSError:
@@ -1245,6 +1236,17 @@ class SystemdTcbController:
                         self._pending_unit_pins[run_id] = unit_pin
                 except Exception:
                     self._pending_unit_pins[run_id] = unit_pin
+            if handle is not None:
+                self._close_cgroup_proof_files(handle)
+            if leaf_fd >= 0:
+                try:
+                    os.close(leaf_fd)
+                except OSError:
+                    pass
+            if root_pin is not None:
+                root_pin.close()
+            if parent_pin is not None:
+                parent_pin.close()
             raise
 
     def recover_startup_orphans(self, *, timeout_seconds: float = 10.0) -> list[dict[str, str]]:
