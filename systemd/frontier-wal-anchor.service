@@ -6,8 +6,11 @@ Before=frontier-tcb.service
 Type=simple
 User=root
 Group=root
+WorkingDirectory=/opt/frontier
 Environment=FRONTIER_WAL_ANCHOR_CONFIG=/etc/frontier-wal-anchor/config.json
-ExecStart=/usr/libexec/frontier-wal-anchor-broker
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m sandbox.tcb_anchor_broker
 Restart=on-failure
 RestartSec=2s
 UMask=0077
