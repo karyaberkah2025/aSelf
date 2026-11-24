@@ -108,3 +108,11 @@ PYFLAKES_GATE_BLOCKED: ModuleNotFoundError: No module named 'pyflakes'
 - The focused suite includes critical TCB/UnitPin tests, but the 20 real D-Bus tests remain NOT_RUN because hash-locked Jeepney 0.9.0 is unavailable.
 - The strict systemd255/cgroup/AppArmor/polkit VM profile remains NOT_RUN.
 - A skipped test is never counted as PASS.
+
+
+## 5. JUnit verifier module — split execution
+The module's 28 tests were executed in two disjoint invocations because the combined module invocation did not terminate within the tool's timeout:
+- 27 passed, 1 deselected (the final comments/processing-instructions case): SHA-256 `600e0157dac7a72a5253afde967ba7cd4e3deb7868bcc98b82275e8c2d911fdf`.
+- Final case separately: 1 passed in 1.27s: SHA-256 `a16353b8dc4c6f9e52d17bebe630d48503c3c8c6f5ac659eb0bfd2d527739fb4`.
+
+Across the disjoint broad-suite and JUnit selections, all 502 collected node IDs were covered: **467 passed, 35 skipped, 0 failed**. This aggregate is across separate pytest invocations, not one monolithic invocation. The 35 skipped remain NOT_RUN and block runtime qualification.
