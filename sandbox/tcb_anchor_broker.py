@@ -259,7 +259,19 @@ class AnchorBroker:
             raise ValueError("tcb_uid must be a positive exact integer")
         if type(self.tcb_gid) is not int or self.tcb_gid <= 0:
             raise ValueError("tcb_gid must be a positive exact integer")
-        if type(self.timeout_seconds) not in (int, float) or not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0 or self.timeout_seconds > 10:
+        if (
+            type(self.tcb_cgroup) is not str
+            or not self.tcb_cgroup.startswith("/")
+            or self.tcb_cgroup != os.path.normpath(self.tcb_cgroup)
+            or self.tcb_cgroup == "/"
+        ):
+            raise ValueError("tcb_cgroup must be an absolute canonical cgroup path")
+        if (
+            type(self.timeout_seconds) not in (int, float)
+            or not math.isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+            or self.timeout_seconds > 10
+        ):
             raise ValueError("request_timeout_seconds must be in (0, 10]")
         state_dir = config.get("state_dir", "/var/lib/frontier-wal-anchor")
         self.store = store or AnchorStore(state_dir)
@@ -340,12 +352,15 @@ class AnchorBroker:
         return not bool(poller.poll(0))
 
     def _handle(self, conn: socket.socket) -> None:
-        raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        raw = conn.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+        )
         peer_pid, peer_uid, peer_gid = struct.unpack("3i", raw)
         pidfd = -1
         try:
             if not hasattr(os, "pidfd_open"):
-                conn.send(_canonical({"ok": False, "error": "PIDFD_UNAVAILABLE"}))
+                response = {"ok": False, "error": "PIDFD_UNAVAILABLE"}
+                conn.send(_canonical(response))
                 return
             try:
                 pidfd = os.pidfd_open(peer_pid, 0)
@@ -361,38 +376,43 @@ class AnchorBroker:
 
             conn.settimeout(float(self.timeout_seconds))
             packet, ancillary, flags, _address = conn.recvmsg(
-            _MAX_PACKET + 1, socket.CMSG_SPACE(4 * struct.calcsize("i"))
-        )
-        if ancillary or flags & getattr(socket, "MSG_CTRUNC", 0) or flags & getattr(socket, "MSG_TRUNC", 0):
-            conn.send(_canonical({"ok": False, "error": "ANCILLARY_DATA_REJECTED"}))
-            return
-        if not packet or len(packet) > _MAX_PACKET:
-            conn.send(_canonical({"ok": False, "error": "INVALID_PACKET_SIZE"}))
-            return
-        try:
-            request = json.loads(packet.decode("utf-8", "strict"))
-            response = self._dispatch(request)
-        except Exception as exc:
-            response = {
-                "ok": False,
-                "error": "ANCHOR_REQUEST_REJECTED",
-                "detail": type(exc).__name__,
-            }
-        # Revalidate the same connected peer after request receipt. pidfd
-        # prevents PID reuse; starttime/cgroup/credentials prevent another
-        # process sharing the UID from using the root anchor as an oracle.
-        authorized_after, start_after = self._peer_is_authorized(
-            peer_pid, peer_uid, peer_gid
-        )
-        if (
-            not authorized_after
-            or start_after != start_time
-            or not self._pidfd_alive(pidfd)
-        ):
-            response = {"ok": False, "error": "PEER_IDENTITY_CHANGED"}
-        reply = _canonical(response)
-        if conn.send(reply) != len(reply):
-            raise AnchorBrokerError("anchor response packet was not sent atomically")
+                _MAX_PACKET + 1,
+                socket.CMSG_SPACE(4 * struct.calcsize("i")),
+            )
+            if (
+                ancillary
+                or flags & getattr(socket, "MSG_CTRUNC", 0)
+                or flags & getattr(socket, "MSG_TRUNC", 0)
+            ):
+                response = {"ok": False, "error": "ANCILLARY_DATA_REJECTED"}
+            elif not packet or len(packet) > _MAX_PACKET:
+                response = {"ok": False, "error": "INVALID_PACKET_SIZE"}
+            else:
+                try:
+                    request = json.loads(packet.decode("utf-8", "strict"))
+                    response = self._dispatch(request)
+                except Exception as exc:
+                    response = {
+                        "ok": False,
+                        "error": "ANCHOR_REQUEST_REJECTED",
+                        "detail": type(exc).__name__,
+                    }
+
+            # Revalidate the same connected process after request receipt.
+            # pidfd prevents PID reuse; starttime + cgroup + credentials
+            # prevent another process sharing the UID from using this service.
+            authorized_after, start_after = self._peer_is_authorized(
+                peer_pid, peer_uid, peer_gid
+            )
+            if (
+                not authorized_after
+                or start_after != start_time
+                or not self._pidfd_alive(pidfd)
+            ):
+                response = {"ok": False, "error": "PEER_IDENTITY_CHANGED"}
+            reply = _canonical(response)
+            if conn.send(reply) != len(reply):
+                raise AnchorBrokerError("anchor response packet was not sent atomically")
         finally:
             if pidfd >= 0:
                 os.close(pidfd)
@@ -424,7 +444,9 @@ class AnchorBroker:
                 raise RuntimeError("refusing to replace non-owned anchor socket path")
             self.socket_path.unlink()
 
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | getattr(socket, "SOCK_CLOEXEC", 0))
+        server = socket.socket(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET | getattr(socket, "SOCK_CLOEXEC", 0)
+        )
         server.bind(str(self.socket_path))
         os.chown(self.socket_path, 0, self.tcb_gid)
         os.chmod(self.socket_path, 0o660)
@@ -443,7 +465,6 @@ class AnchorBroker:
                 self.socket_path.unlink()
             except FileNotFoundError:
                 pass
-
 
 def _read_config(path: Path) -> dict[str, Any]:
     fd = os.open(
