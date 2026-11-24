@@ -1754,7 +1754,7 @@ class SystemdTcbController:
                 and property_body.get("pre_stop_n_restarts") == pre_stop_n_restarts
                 and isinstance(properties, Mapping)
                 and StopRecoveryCoordinator._post_properties_are_stable(
-                    None, properties, pre_stop_n_restarts
+                    identity, properties, pre_stop_n_restarts
                 )
             )
             if isinstance(properties, Mapping):
