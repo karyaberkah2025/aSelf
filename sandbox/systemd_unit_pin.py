@@ -41,7 +41,7 @@ class SystemdUnitPinError(RuntimeError):
 
 
 class SystemdUnitPin:
-    """One live system-bus connection holding Unit.Ref() for one unit."""
+    """One live system-bus connection observing and optionally referencing one unit."""
 
     def __init__(self, unit_name: str, *, timeout: float = 10.0, load_from_disk: bool = False, hold_ref: bool = True):
         if not isinstance(unit_name, str) or re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\.service", unit_name) is None:
@@ -61,6 +61,8 @@ class SystemdUnitPin:
         self.unit_path: str | None = None
         self._referenced = False
         self._closed = False
+        self.last_job_path: str | None = None
+        self.last_job_removed: dict[str, str] | None = None
         try:
             self.systemd_owner = self._get_systemd_owner()
             manager = DBusAddress(
@@ -273,6 +275,7 @@ class SystemdUnitPin:
             elif isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str):
                 value = value[1]
             result[name] = value
+        self._assert_systemd_owner()
         return result
 
     @classmethod

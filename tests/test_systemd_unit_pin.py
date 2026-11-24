@@ -370,3 +370,12 @@ def test_stop_accepts_job_removed_delivered_after_stopunit_reply(monkeypatch):
     pin = pinmod.SystemdUnitPin(UNIT)
     assert pin.stop_and_wait(timeout=2) == "done"
     pin.close()
+
+
+def test_read_properties_rejects_systemd_owner_change_during_observation(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    connection.owner_values = [":1.0", ":1.99"]
+    pin = pinmod.SystemdUnitPin(UNIT, hold_ref=False)
+    with pytest.raises(pinmod.SystemdUnitPinError, match="owner changed"):
+        pin.read_properties(("ActiveState",))
+    pin.close()
