@@ -43,6 +43,7 @@ class FakeConnection:
         self.signal_queue = None
         self.signal = None
         self.start_signal = None
+        self.get_properties = {"ActiveState": "inactive", "InvocationID": "b" * 32, "Result": "success"}
         self.signals = []
 
     def _owner(self):
@@ -72,6 +73,8 @@ class FakeConnection:
                 self.signal_queue.append(self.start_signal)
                 self.start_signal = None
             payload = (JOB_PATH,)
+        elif method == "Get":
+            payload = (("s", self.get_properties.get(body[1], "")),)
         elif method == "StopUnit":
             if self.signal is not None and self.signal_queue is not None:
                 self.signal_queue.append(self.signal)
@@ -303,4 +306,49 @@ def test_start_buffers_job_removed_before_startunit_reply(monkeypatch):
     pin = pinmod.SystemdUnitPin(UNIT, load_from_disk=True)
     assert pin.start_and_wait(timeout=2) == "done"
     assert connection.signal_queue is None
+    pin.close()
+
+
+def test_unit_observer_can_compare_without_ref(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    pin = pinmod.SystemdUnitPin(UNIT, hold_ref=False)
+    assert pin.hold_ref is False
+    assert pin._referenced is False
+    pin.close()
+    names = [call[1] for call in connection.calls]
+    assert names == ["GetNameOwner", "GetUnit"]
+    assert "Ref" not in names and "Unref" not in names
+
+
+def test_start_job_can_be_observed_without_unit_ref(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    connection.start_signal = signal()
+    pin = pinmod.SystemdUnitPin(UNIT, load_from_disk=True, hold_ref=False)
+    assert pin.start_and_wait(timeout=2) == "done"
+    assert pin._referenced is False
+    pin.close()
+    names = [call[1] for call in connection.calls]
+    assert "LoadUnit" in names and "StartUnit" in names
+    assert "Ref" not in names and "Unref" not in names
+
+
+def test_read_properties_uses_requested_service_interface(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    pin = pinmod.SystemdUnitPin(UNIT, hold_ref=False)
+    values = pin.read_properties(
+        ("ActiveState", "InvocationID", "Result"),
+        interfaces={
+            "InvocationID": pinmod.SERVICE_IFACE,
+            "Result": pinmod.SERVICE_IFACE,
+        },
+    )
+    assert values == {
+        "ActiveState": "inactive",
+        "InvocationID": "b" * 32,
+        "Result": "success",
+    }
+    get_calls = [call for call in connection.calls if call[1] == "Get"]
+    assert [call[3][0] for call in get_calls] == [
+        pinmod.UNIT_IFACE, pinmod.SERVICE_IFACE, pinmod.SERVICE_IFACE
+    ]
     pin.close()

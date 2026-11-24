@@ -30,7 +30,9 @@ SYSTEMD = "org.freedesktop.systemd1"
 MANAGER_PATH = "/org/freedesktop/systemd1"
 MANAGER_IFACE = SYSTEMD + ".Manager"
 UNIT_IFACE = SYSTEMD + ".Unit"
+SERVICE_IFACE = SYSTEMD + ".Service"
 DBUS_IFACE = "org.freedesktop.DBus"
+PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
 
 
 class SystemdUnitPinError(RuntimeError):
@@ -40,14 +42,19 @@ class SystemdUnitPinError(RuntimeError):
 class SystemdUnitPin:
     """One live system-bus connection holding Unit.Ref() for one unit."""
 
-    def __init__(self, unit_name: str, *, timeout: float = 10.0, load_from_disk: bool = False):
+    def __init__(self, unit_name: str, *, timeout: float = 10.0, load_from_disk: bool = False, hold_ref: bool = True):
         if not isinstance(unit_name, str) or re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\.service", unit_name) is None:
             raise ValueError("unit_name must be a single-use FRONTIER run-template instance")
         self.unit_name = unit_name
         if type(load_from_disk) is not bool:
             raise ValueError("load_from_disk must be a boolean")
-        self.timeout = timeout
+        if type(hold_ref) is not bool:
+            raise ValueError("hold_ref must be an exact boolean")
+        if type(timeout) not in (int, float) or timeout <= 0 or not float(timeout) < float("inf"):
+            raise ValueError("timeout must be a positive finite number")
+        self.timeout = float(timeout)
         self.load_from_disk = load_from_disk
+        self.hold_ref = hold_ref
         self.connection = open_dbus_connection(bus="SYSTEM")
         self.systemd_owner: str | None = None
         self.unit_path: str | None = None
@@ -71,8 +78,9 @@ class SystemdUnitPin:
                 raise SystemdUnitPinError("systemd returned an invalid Unit object path")
             self.unit_path = path
             unit = DBusAddress(path, bus_name=self.systemd_owner, interface=UNIT_IFACE)
-            self._call(unit, "Ref")
-            self._referenced = True
+            if self.hold_ref:
+                self._call(unit, "Ref")
+                self._referenced = True
         except Exception:
             self.close()
             raise
@@ -111,7 +119,7 @@ class SystemdUnitPin:
 
     def start_and_wait(self, *, timeout: float | None = None) -> str:
         """Start the pre-loaded, referenced unit and wait for its exact start job."""
-        if self._closed or not self._referenced or not self.unit_path or not self.systemd_owner:
+        if self._closed or not self.unit_path or not self.systemd_owner:
             raise SystemdUnitPinError("systemd Unit reference is not live")
         if not self.load_from_disk:
             raise SystemdUnitPinError(
@@ -185,7 +193,7 @@ class SystemdUnitPin:
 
     def stop_and_wait(self, *, timeout: float | None = None) -> str:
         """Stop the exact unit and require sender-pinned JobRemoved(done)."""
-        if self._closed or not self._referenced or not self.unit_path or not self.systemd_owner:
+        if self._closed or not self.unit_path or not self.systemd_owner:
             raise SystemdUnitPinError("systemd Unit reference is not live")
         wait_seconds = self.timeout if timeout is None else timeout
         if (
@@ -250,6 +258,44 @@ class SystemdUnitPin:
                     self._call(manager, "Unsubscribe")
                 finally:
                     self._call(bus, "RemoveMatch", "s", (rule.serialise(),))
+
+    def read_properties(
+        self,
+        names: tuple[str, ...],
+        *,
+        interfaces: Mapping[str, str] | None = None,
+    ) -> dict[str, object]:
+        """Read selected properties using the pinned Unit object's connection."""
+        if self._closed or not self.unit_path or not self.systemd_owner:
+            raise SystemdUnitPinError("systemd Unit observer is not live")
+        if type(names) is not tuple or any(type(name) is not str or not name for name in names):
+            raise ValueError("property names must be a tuple of non-empty strings")
+        if interfaces is not None and not isinstance(interfaces, Mapping):
+            raise ValueError("interfaces must be a property-to-interface mapping")
+        interface_map = dict(interfaces or {})
+        if any(
+            type(name) is not str or name not in names
+            or type(interface) is not str or not interface
+            for name, interface in interface_map.items()
+        ):
+            raise ValueError("interface map must name requested properties and interfaces")
+        self._assert_systemd_owner()
+        properties = DBusAddress(
+            self.unit_path, bus_name=self.systemd_owner, interface=PROPERTIES_IFACE
+        )
+        result: dict[str, object] = {}
+        for name in names:
+            interface = interface_map.get(name, UNIT_IFACE)
+            reply = self._call(properties, "Get", "ss", (interface, name))
+            if not reply.body:
+                raise SystemdUnitPinError(f"systemd returned no value for property {name}")
+            value = reply.body[0]
+            if hasattr(value, "value"):
+                value = value.value
+            elif isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str):
+                value = value[1]
+            result[name] = value
+        return result
 
     @classmethod
     def is_loaded(cls, unit_name: str, *, timeout: float = 2.0) -> bool:
