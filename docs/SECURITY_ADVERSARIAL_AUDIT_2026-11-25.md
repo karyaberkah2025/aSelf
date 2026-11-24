@@ -19,7 +19,7 @@ This is an engineering audit, not a security certification. A code path is not c
 
 The security branch is isolated from `main`. `main` was not modified. The repository branch listing reports `main.protected=false`; protection is therefore **not enabled** at this audit point. The GitHub protection endpoint is not accessible to this integration, so settings changes are not attempted here. Owner should enable required reviews, status checks, force-push denial, and deletion denial before any merge.
 
-## 2. New committed hardening on the integration lineage
+## 2. Committed hardening on the security branch
 
 The security branch now contains the complete 44-path RT90 candidate, applied in concern-level commits rather than one opaque patch. The original 44-file patch is also preserved as a review artifact for byte-level provenance. The branch includes:
 - RT90 TCB lifecycle controller with durable single-use lease/start-intent, start/stop JobRemoved correlation through `SystemdUnitPin`, Unit.Ref lifetime, pre-stop WAL, cgroup pinning, and startup recovery.
@@ -79,7 +79,7 @@ The complete 44-file reconciliation candidate is now preserved in this repositor
 |---|---|
 | Q-701 broken AST/bytecode snippet | ACCEPTED correction. The proposed module-wide AST assignment subtraction is unsound. The stdlib symtable checker is supplemental; independent Pyflakes with F821/F823 canaries remains required. |
 | Q-101 aggregate test counts do not prove node-ID continuity | ACCEPTED. Freeze exact node-ID sets and assert no missing/changed/skipped required case before qualification. |
-| Q-905 patch base mismatch | CONFIRMED. The old patch cannot be applied blindly to the latest branch; the 44-file patch is preserved and must be rebased. |
+| Q-905 patch base mismatch | CONFIRMED and RESOLVED FOR THIS BRANCH. The earlier patch did not apply cleanly to the newer integration HEAD. The 44-file candidate was reconstructed against its frozen source base and then applied concern-by-concern to this isolated security branch. Do not replay it blindly on integration. |
 | Q-1001 fast exit before Unit.Ref | OPEN / VM REQUIRED. Subscribe to StartUnit before the side effect and keep the supervisor unit alive through enrollment, but verify object retention, CollectMode, and InvocationID behavior on systemd 255. |
 | Q-1002 JobRemoved sender spoofing | FIXED IN SECURITY BRANCH CODE. UnitPin pins the systemd unique sender and correlates exact job path/unit/result; the RT90 controller now uses it for StartUnit and StopUnit. Real D-Bus/systemd255 tests remain NOT_RUN. |
 | Q-1003 JobRemoved before method reply | FIXED IN SECURITY BRANCH CODE. UnitPin buffers pre-reply signals with a bounded queue and fails closed on overflow; controller wiring is present. Real D-Bus timing qualification remains OPEN. |
@@ -102,7 +102,7 @@ The complete 44-file reconciliation candidate is now preserved in this repositor
 2. Add and validate controller-generated nonce binding if the systemd unit/cgroup can expose a stable authenticated copy; do not add a nonce that is only stored in WAL and never independently observed. Verify durable intent/lease readback before StartUnit and bind enrollment/pre-stop records to their digests.
 3. Close InvocationID/ABA handling: distinguish explicit `NoSuchUnit`/object-gone from timeout, AccessDenied, bus disconnect, and unknown errors. Only explicit absence plus independent cleanup proof may produce EXPECTED_ABSENT; all other read failures are BLOCKED.
 4. Complete crash recovery: test crash before StartUnit, after StartUnit/before enrollment, during StopUnit, after JobRemoved/before final receipt, and daemon restart. Unknown ownership remains quarantined with resources retained.
-5. Port the RT90 AEDA/cgroup closure work, including recursive cgroup.kill, fork-storm control, migration denial, pinned directory identity, and pidfd evidence. Keep RT-75 process-group escape and RT2-02 sibling migration as separate negative controls.
+5. Qualify the integrated RT90 AEDA/cgroup closure work, including recursive cgroup.kill, fork-storm control, migration denial, pinned directory identity, and pidfd evidence. Keep RT-75 process-group escape and RT2-02 sibling migration as separate negative controls.
 6. Run the full target profile on a disposable Ubuntu 24.04/systemd255 VM with real Jeepney 0.9.0, system D-Bus, cgroup v2 delegation, Bubblewrap, AppArmor, and native clone3. Critical skips must be zero.
 
 ### P1 — defense-in-depth
@@ -117,14 +117,14 @@ The complete 44-file reconciliation candidate is now preserved in this repositor
 
 Never kill an orphan solely because its name has the FRONTIER prefix. Never adopt it solely because a backend PID exists. The recovery decision must bind:
 - canonical run ID and single-use unit lease;
-- durable pre-start intent and controller-generated nonce;
+- durable pre-start intent, single-use lease, correlated StartUnit result, and manager-owner identity; a controller nonce bound into the systemd unit is still an open hardening item;
 - boot ID and authenticated backend process identity;
 - signed enrollment/attestation record;
 - systemd invocation/job identity;
 - pinned cgroup device/inode and expected path;
 - state transition digests and pre-stop evidence.
 
-If any required link is absent, stale, malformed, or unavailable, quarantine and retain evidence. A cleanup action is permitted only when the TCB proves the exact resource belongs to that run.
+If any required link is absent, stale, malformed, or unavailable, quarantine and retain evidence. A cleanup action is permitted only when the TCB proves the exact resource belongs to that run. Until a unit-observable controller nonce is implemented and tested, a missing or ambiguous nonce link must not be treated as proof; quarantine remains the safe default.
 
 ## 8. Qualification status
 
