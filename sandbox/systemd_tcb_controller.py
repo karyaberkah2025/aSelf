@@ -16,7 +16,7 @@ import stat
 import subprocess
 import time
 import secrets
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
@@ -31,6 +31,8 @@ from sandbox.run_envelope import (
 )
 from sandbox.payload_binding import inspect_sealed_payload_fd
 from sandbox.policy_manifest import build_policy_digest
+from sandbox.tcb_state_wal import JournalIntegrityError, MonotonicAnchor, StopRecoveryJournal
+from sandbox.tcb_stop_recovery import StopRecoveryBlocked, StopRecoveryCoordinator
 
 from sandbox.tcb_ed25519 import (
     Ed25519Attestation,
@@ -97,6 +99,14 @@ class TcbRunHandle:
     start_intent_sha256: str = ""
     systemd_job_result: str = ""
     systemd_pin: object | None = None
+    cgroup_proof_fds: dict[str, tuple[int, int, int]] = field(default_factory=dict)
+    termination_mode: str = ""
+    stop_wal_sequence: int = 0
+    stop_wal_digest: str = ""
+    pre_stop_n_restarts: int | None = None
+    post_active_state: str = ""
+    post_sub_state: str = ""
+    post_control_group: str = ""
 
 
 class SystemdTcbController:
@@ -270,6 +280,7 @@ class SystemdTcbController:
         systemctl: str = "/usr/bin/systemctl",
         limits: SystemdTcbLimits | None = None,
         command_runner=None,
+        wal_anchor: MonotonicAnchor | None = None,
     ):
         if os.getuid() != tcb_uid or os.getgid() != tcb_gid:
             raise TcbBlocked(
@@ -299,7 +310,9 @@ class SystemdTcbController:
         self.limits = limits or SystemdTcbLimits()
         self.limits.validate()
         self._runner = command_runner or subprocess.run
+        self.wal_anchor = wal_anchor
         self._runs: dict[str, TcbRunHandle] = {}
+        self._pending_unit_pins: dict[str, object] = {}
         self._self_cgroup_path = self._read_self_cgroup_path()
 
         self._validate_private_state_dir()
@@ -603,6 +616,302 @@ class SystemdTcbController:
         finally:
             os.close(dir_fd)
         return target, nonce, digest
+
+
+    def _stop_journal(self, run_id: str) -> StopRecoveryJournal:
+        try:
+            return StopRecoveryJournal(
+                self.state_dir,
+                run_id,
+                uid=self.tcb_uid,
+                gid=self.tcb_gid,
+                anchor=self.wal_anchor,
+            )
+        except JournalIntegrityError as exc:
+            raise TcbBlocked(f"independent stop WAL anchor is unavailable: {exc}") from exc
+
+    def _read_start_intent_record(self, run_id: str) -> tuple[dict[str, Any], str]:
+        if type(run_id) is not str or _RUN_ID_RE.fullmatch(run_id) is None:
+            raise TcbBlocked("start-intent run ID is malformed")
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        flags |= getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            dir_fd = os.open(self.state_dir, flags)
+        except OSError as exc:
+            raise TcbBlocked("TCB start-intent directory cannot be opened safely") from exc
+        try:
+            dir_st = os.fstat(dir_fd)
+            if (
+                not stat.S_ISDIR(dir_st.st_mode)
+                or dir_st.st_uid != self.tcb_uid
+                or dir_st.st_gid != self.tcb_gid
+                or stat.S_IMODE(dir_st.st_mode) != 0o700
+            ):
+                raise TcbBlocked("TCB start-intent directory owner/mode is not trusted")
+            try:
+                fd = os.open(
+                    f"{run_id}.start-intent.json",
+                    os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=dir_fd,
+                )
+            except OSError as exc:
+                raise TcbBlocked("durable TCB start-intent record is missing or unsafe") from exc
+            try:
+                st = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or st.st_uid != self.tcb_uid
+                    or st.st_gid != self.tcb_gid
+                    or stat.S_IMODE(st.st_mode) != 0o400
+                    or st.st_nlink != 1
+                    or st.st_size <= 0
+                    or st.st_size > 32768
+                ):
+                    raise TcbBlocked("durable TCB start-intent metadata is not trusted")
+                raw = os.pread(fd, st.st_size, 0)
+                if len(raw) != st.st_size:
+                    raise TcbBlocked("durable TCB start-intent read was incomplete")
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dir_fd)
+
+        try:
+            record = json.loads(raw.decode("utf-8", "strict"))
+            if type(record) is not dict or set(record) != {
+                "schema", "sequence", "run_id", "unit_name", "controller_nonce",
+                "boot_id", "created_unix_ns", "policy_digest", "payload_digest",
+                "backend_owner",
+            }:
+                raise ValueError("start-intent record shape is invalid")
+            canonical = StopRecoveryJournal.canonical_bytes(record)
+            if raw != canonical:
+                raise ValueError("start-intent record is not canonical JSON")
+            if (
+                record["schema"] != "frontier-tcb-start-intent-v1"
+                or type(record["sequence"]) is not int or record["sequence"] != 1
+                or record["run_id"] != run_id
+                or record["unit_name"] != self._unit_name(run_id)
+                or type(record["controller_nonce"]) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", record["controller_nonce"], re.ASCII) is None
+                or type(record["boot_id"]) is not str
+                or re.fullmatch(
+                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                    record["boot_id"], re.ASCII,
+                ) is None
+                or type(record["created_unix_ns"]) is not int or record["created_unix_ns"] <= 0
+                or type(record["policy_digest"]) is not str
+                or _SHA256_RE.fullmatch(record["policy_digest"]) is None
+                or type(record["payload_digest"]) is not str
+                or _SHA256_RE.fullmatch(record["payload_digest"]) is None
+                or type(record["backend_owner"]) is not dict
+                or set(record["backend_owner"]) != {
+                    "pid", "uid", "gid", "process_start_time", "boot_id"
+                }
+            ):
+                raise ValueError("start-intent record values are invalid")
+            owner = record["backend_owner"]
+            if (
+                type(owner["pid"]) is not int or owner["pid"] <= 0
+                or type(owner["uid"]) is not int or owner["uid"] < 0
+                or type(owner["gid"]) is not int or owner["gid"] < 0
+                or type(owner["process_start_time"]) is not str
+                or not owner["process_start_time"].isascii()
+                or not owner["process_start_time"].isdecimal()
+                or type(owner["boot_id"]) is not str
+                or not owner["boot_id"]
+            ):
+                raise ValueError("start-intent backend owner is invalid")
+            digest = hashlib.sha256(raw).hexdigest()
+            return record, digest
+        except (UnicodeError, ValueError, TypeError, KeyError, JournalIntegrityError) as exc:
+            raise TcbBlocked("durable TCB start-intent record is malformed or tampered") from exc
+
+    @staticmethod
+    def _run_start_intent_body(record: Mapping[str, Any], digest: str) -> dict[str, object]:
+        return {
+            "schema": "frontier-tcb-run-start-intent-v1",
+            "run_id": record["run_id"],
+            "unit_name": record["unit_name"],
+            "start_intent_sha256": digest,
+            "controller_nonce": record["controller_nonce"],
+            "boot_id": record["boot_id"],
+            "policy_digest": record["policy_digest"],
+            "payload_digest": record["payload_digest"],
+            "backend_owner": dict(record["backend_owner"]),
+        }
+
+    def _verify_start_intent_for_identity(
+        self,
+        identity: RunEnvelopeIdentity,
+        expected_digest: str,
+        expected_nonce: str,
+    ) -> tuple[dict[str, Any], dict[str, object]]:
+        record, digest = self._read_start_intent_record(identity.run_id)
+        owner = record["backend_owner"]
+        if (
+            digest != expected_digest
+            or record["controller_nonce"] != expected_nonce
+            or record["unit_name"] != identity.unit_name
+            or record["policy_digest"] != identity.policy_digest
+            or record["payload_digest"] != identity.payload_digest
+            or owner["pid"] != identity.backend_pid
+            or owner["uid"] != identity.backend_uid
+            or owner["gid"] != identity.backend_gid
+            or owner["process_start_time"] != identity.backend_start_time
+            or owner["boot_id"] != identity.backend_boot_id
+        ):
+            raise TcbBlocked("durable start-intent does not bind the enrolled run identity")
+        body = self._run_start_intent_body(record, digest)
+        journal = self._stop_journal(identity.run_id)
+        start_entry = journal.run_start_intent()
+        if dict(start_entry.body) != body:
+            raise TcbBlocked("external WAL anchor does not bind the durable start-intent record")
+        return record, body
+
+    @staticmethod
+    def _pin_cgroup_proof_files(handle: TcbRunHandle) -> None:
+        if handle.cgroup_proof_fds:
+            raise TcbBlocked("cgroup proof descriptors were already pinned")
+        opened: dict[str, tuple[int, int, int]] = {}
+        try:
+            for name in ("cgroup.events", "cgroup.procs", "pids.current"):
+                fd = handle.root_pin.open_child(name, os.O_RDONLY)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    os.close(fd)
+                    raise TcbBlocked(f"cgroup proof file is not regular: {name}")
+                opened[name] = (fd, st.st_dev, st.st_ino)
+            handle.cgroup_proof_fds = opened
+        except Exception:
+            for fd, _dev, _ino in opened.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+
+    @staticmethod
+    def _close_cgroup_proof_files(handle: TcbRunHandle) -> None:
+        for fd, _dev, _ino in handle.cgroup_proof_fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        handle.cgroup_proof_fds.clear()
+
+    @staticmethod
+    def _read_pinned_file(fd: int, expected_dev: int, expected_ino: int, name: str) -> bytes:
+        st = os.fstat(fd)
+        if (
+            (st.st_dev, st.st_ino) != (expected_dev, expected_ino)
+            or not stat.S_ISREG(st.st_mode)
+        ):
+            raise OSError(getattr(os, "ESTALE", 116), f"pinned cgroup proof identity changed: {name}")
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks = []
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def _read_cgroup_proof_snapshot(self, handle: TcbRunHandle) -> dict[str, object]:
+        root_st = os.fstat(handle.root_pin.fd)
+        parent_st = os.fstat(handle.parent_pin.fd)
+        identity_ok = (
+            root_st.st_dev == handle.identity.cgroup_dev
+            and root_st.st_ino == handle.identity.cgroup_ino
+            and parent_st.st_dev == handle.identity.parent_dev
+            and parent_st.st_ino == handle.identity.parent_ino
+        )
+        if not identity_ok:
+            return {
+                "state": "unknown", "populated": None, "procs_empty": None,
+                "pids_current": None, "root_dev": root_st.st_dev,
+                "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
+                "parent_ino": parent_st.st_ino,
+            }
+        try:
+            reads = {
+                name: self._read_pinned_file(*handle.cgroup_proof_fds[name], name)
+                for name in ("cgroup.events", "cgroup.procs", "pids.current")
+            }
+            events: dict[str, int] = {}
+            for line in reads["cgroup.events"].decode("ascii", "strict").splitlines():
+                fields = line.split()
+                if len(fields) != 2 or not fields[1].isdecimal():
+                    raise ValueError("malformed cgroup.events entry")
+                if fields[0] in events:
+                    raise ValueError("duplicate cgroup.events key")
+                events[fields[0]] = int(fields[1], 10)
+            populated = events.get("populated")
+            pids_raw = reads["pids.current"].decode("ascii", "strict").strip()
+            if not pids_raw.isdecimal():
+                raise ValueError("malformed pids.current value")
+            pids_current = int(pids_raw, 10)
+            procs_empty = not reads["cgroup.procs"].strip()
+            if populated == 0 and procs_empty and pids_current == 0:
+                state = "empty"
+            elif populated == 1 or not procs_empty or pids_current > 0:
+                state = "populated"
+            else:
+                state = "unknown"
+            return {
+                "state": state, "populated": populated, "procs_empty": procs_empty,
+                "pids_current": pids_current, "root_dev": root_st.st_dev,
+                "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
+                "parent_ino": parent_st.st_ino,
+            }
+        except OSError as exc:
+            if exc.errno in {
+                getattr(os, "ENOENT", 2), getattr(os, "ENODEV", 19),
+                getattr(os, "ESTALE", 116), getattr(os, "EBADF", 9),
+            }:
+                state = "dead"
+            else:
+                state = "unknown"
+            return {
+                "state": state, "populated": None, "procs_empty": None,
+                "pids_current": None, "root_dev": root_st.st_dev,
+                "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
+                "parent_ino": parent_st.st_ino,
+            }
+        except (UnicodeError, ValueError):
+            return {
+                "state": "unknown", "populated": None, "procs_empty": None,
+                "pids_current": None, "root_dev": root_st.st_dev,
+                "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
+                "parent_ino": parent_st.st_ino,
+            }
+
+    @staticmethod
+    def _cgroup_path_state(handle: TcbRunHandle) -> str:
+        try:
+            parent_st = os.fstat(handle.parent_pin.fd)
+            if (
+                parent_st.st_dev != handle.identity.parent_dev
+                or parent_st.st_ino != handle.identity.parent_ino
+            ):
+                return "unknown"
+            current = os.stat(
+                handle.root_path.name,
+                dir_fd=handle.parent_pin.fd,
+                follow_symlinks=False,
+            )
+        except FileNotFoundError:
+            return "absent"
+        except OSError:
+            return "unknown"
+        if not stat.S_ISDIR(current.st_mode):
+            return "other"
+        if (current.st_dev, current.st_ino) != (
+            handle.identity.cgroup_dev, handle.identity.cgroup_ino
+        ):
+            return "other"
+        return "same"
 
     def _verify_enrollment_record(self, handle: TcbRunHandle) -> bool:
         try:
