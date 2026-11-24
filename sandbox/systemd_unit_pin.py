@@ -9,6 +9,12 @@ from __future__ import annotations
 import re
 import time
 
+from sandbox.systemd_job_events import (
+    JobRemovedSignalError,
+    StrictSignalDeque,
+    validate_job_removed,
+)
+
 from jeepney import (
     DBusAddress,
     DBusErrorResponse,
@@ -40,14 +46,18 @@ class SystemdUnitPin:
         self.unit_name = unit_name
         self.timeout = timeout
         self.connection = open_dbus_connection(bus="SYSTEM")
+        self.systemd_owner: str | None = None
         self.unit_path: str | None = None
         self._referenced = False
         self._closed = False
         try:
+            self.systemd_owner = self._get_systemd_owner()
             manager = DBusAddress(
-                MANAGER_PATH, bus_name=SYSTEMD, interface=MANAGER_IFACE
+                MANAGER_PATH, bus_name=self.systemd_owner, interface=MANAGER_IFACE
             )
             reply = self._call(manager, "GetUnit", "s", (unit_name,))
+            if not reply.body:
+                raise SystemdUnitPinError("systemd GetUnit returned no object path")
             path = reply.body[0]
             if (
                 not isinstance(path, str)
@@ -56,7 +66,7 @@ class SystemdUnitPin:
             ):
                 raise SystemdUnitPinError("systemd returned an invalid Unit object path")
             self.unit_path = path
-            unit = DBusAddress(path, bus_name=SYSTEMD, interface=UNIT_IFACE)
+            unit = DBusAddress(path, bus_name=self.systemd_owner, interface=UNIT_IFACE)
             self._call(unit, "Ref")
             self._referenced = True
         except Exception:
@@ -72,56 +82,91 @@ class SystemdUnitPin:
             raise DBusErrorResponse(message)
         return message
 
+    @staticmethod
+    def _bus_address():
+        return DBusAddress(
+            "/org/freedesktop/DBus", bus_name=DBUS_IFACE, interface=DBUS_IFACE
+        )
+
+    def _get_systemd_owner(self) -> str:
+        reply = self._call(self._bus_address(), "GetNameOwner", "s", (SYSTEMD,))
+        if (
+            not reply.body
+            or type(reply.body[0]) is not str
+            or not reply.body[0].startswith(":")
+        ):
+            raise SystemdUnitPinError("could not authenticate systemd's unique D-Bus owner")
+        return reply.body[0]
+
+    def _assert_systemd_owner(self) -> None:
+        if self._get_systemd_owner() != self.systemd_owner:
+            raise SystemdUnitPinError(
+                "systemd D-Bus owner changed during the pinned unit lifecycle"
+            )
+
+
     def stop_and_wait(self, *, timeout: float | None = None) -> str:
-        """Stop the exact unit and wait for its matching JobRemoved(result=done)."""
-        if self._closed or not self._referenced or not self.unit_path:
+        """Stop the exact unit and require sender-pinned JobRemoved(done)."""
+        if self._closed or not self._referenced or not self.unit_path or not self.systemd_owner:
             raise SystemdUnitPinError("systemd Unit reference is not live")
         wait_seconds = self.timeout if timeout is None else timeout
-        if type(wait_seconds) not in (int, float) or wait_seconds <= 0:
-            raise ValueError("stop timeout must be positive")
-
+        if (
+            type(wait_seconds) not in (int, float)
+            or wait_seconds <= 0
+            or not float(wait_seconds) < float("inf")
+        ):
+            raise ValueError("stop timeout must be a positive finite number")
+        self._assert_systemd_owner()
         manager = DBusAddress(
-            MANAGER_PATH, bus_name=SYSTEMD, interface=MANAGER_IFACE
+            MANAGER_PATH, bus_name=self.systemd_owner, interface=MANAGER_IFACE
         )
-        bus = DBusAddress("/org/freedesktop/DBus", bus_name=DBUS_IFACE, interface=DBUS_IFACE)
+        bus = self._bus_address()
         rule = MatchRule(
             type="signal",
+            sender=self.systemd_owner,
             interface=MANAGER_IFACE,
             member="JobRemoved",
             path=MANAGER_PATH,
         )
-        owner_reply = self._call(bus, "GetNameOwner", "s", (SYSTEMD,))
-        if not owner_reply.body or not isinstance(owner_reply.body[0], str):
-            raise SystemdUnitPinError("could not authenticate systemd D-Bus owner")
-        expected_sender = owner_reply.body[0]
-        deadline = time.monotonic() + wait_seconds
-        with self.connection.filter(rule) as signals:
+        rule.add_arg_condition(2, self.unit_name)
+        deadline = time.monotonic() + float(wait_seconds)
+        signals = StrictSignalDeque(capacity=32)
+        with self.connection.filter(rule, queue=signals):
             self._call(bus, "AddMatch", "s", (rule.serialise(),))
             try:
                 self._call(manager, "Subscribe")
                 reply = self._call(manager, "StopUnit", "ss", (self.unit_name, "replace"))
-                if not reply.body or not isinstance(reply.body[0], str):
-                    raise SystemdUnitPinError("StopUnit did not return a job object path")
+                if (
+                    not reply.body
+                    or type(reply.body[0]) is not str
+                    or re.fullmatch(
+                        r"/org/freedesktop/systemd1/job/[1-9][0-9]*", reply.body[0]
+                    ) is None
+                ):
+                    raise SystemdUnitPinError("StopUnit did not return a canonical job object path")
                 expected_job_path = reply.body[0]
                 while True:
+                    while signals:
+                        message = signals.popleft()
+                        sender = message.header.fields.get(HeaderFields.sender)
+                        try:
+                            event = validate_job_removed(
+                                sender=sender,
+                                body=message.body,
+                                expected_sender=self.systemd_owner,
+                                expected_unit=self.unit_name,
+                                expected_job_path=expected_job_path,
+                            )
+                        except JobRemovedSignalError as exc:
+                            raise SystemdUnitPinError(str(exc)) from exc
+                        if event is None:
+                            continue
+                        self._assert_systemd_owner()
+                        return event.result
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise SystemdUnitPinError("timed out waiting for matching JobRemoved")
-                    message = self.connection.recv_until_filtered(signals, timeout=remaining)
-                    sender = message.header.fields.get(HeaderFields.sender)
-                    if sender != expected_sender:
-                        continue
-                    body = message.body
-                    if (
-                        len(body) == 4
-                        and body[1] == expected_job_path
-                        and body[2] == self.unit_name
-                    ):
-                        if body[3] != "done":
-                            raise SystemdUnitPinError(
-                                f"systemd stop job completed with result {body[3]!r}"
-                            )
-                        return body[3]
+                    self.connection.recv_until_filtered(signals, timeout=remaining)
             finally:
                 try:
                     self._call(manager, "Unsubscribe")
@@ -130,26 +175,56 @@ class SystemdUnitPin:
 
     @classmethod
     def is_loaded(cls, unit_name: str, *, timeout: float = 2.0) -> bool:
-        """Query GetUnit without retaining a Unit.Ref; NoSuchUnit proves GC."""
+        """Query GetUnit; only exact NoSuchUnit proves the object is absent."""
         if not isinstance(unit_name, str) or re.fullmatch(
             r"frontier-run@run-[0-9a-f]{24}\.service", unit_name
         ) is None:
             raise ValueError("unit_name must be a single-use FRONTIER run-template instance")
         connection = open_dbus_connection(bus="SYSTEM")
         try:
+            bus = DBusAddress(
+                "/org/freedesktop/DBus", bus_name=DBUS_IFACE, interface=DBUS_IFACE
+            )
+            def call(address, method, signature="", body=()):
+                reply = connection.send_and_get_reply(
+                    new_method_call(address, method, signature, body),
+                    timeout=timeout,
+                )
+                if reply.header.message_type == MessageType.error:
+                    raise DBusErrorResponse(reply)
+                return reply
+            owner_reply = call(bus, "GetNameOwner", "s", (SYSTEMD,))
+            if (
+                not owner_reply.body
+                or type(owner_reply.body[0]) is not str
+                or not owner_reply.body[0].startswith(":")
+            ):
+                raise SystemdUnitPinError("could not authenticate systemd's unique D-Bus owner")
+            owner = owner_reply.body[0]
             manager = DBusAddress(
-                MANAGER_PATH, bus_name=SYSTEMD, interface=MANAGER_INTERFACE
+                MANAGER_PATH, bus_name=owner, interface=MANAGER_IFACE
             )
-            reply = connection.send_and_get_reply(
-                new_method_call(manager, "GetUnit", "s", (unit_name,)),
-                timeout=timeout,
-            )
-            if reply.header.message_type == MessageType.error:
-                error_name = reply.header.fields.get(HeaderFields.error_name)
-                if error_name == f"{SYSTEMD}.NoSuchUnit":
-                    return False
-                raise DBusErrorResponse(reply)
-            return bool(reply.body and isinstance(reply.body[0], str))
+            try:
+                reply = call(manager, "GetUnit", "s", (unit_name,))
+            except DBusErrorResponse as exc:
+                error_name = exc.message.header.fields.get(HeaderFields.error_name)
+                if error_name != f"{SYSTEMD}.NoSuchUnit":
+                    raise
+                if call(bus, "GetNameOwner", "s", (SYSTEMD,)).body[0] != owner:
+                    raise SystemdUnitPinError(
+                        "systemd D-Bus owner changed during NoSuchUnit observation"
+                    )
+                return False
+            if (
+                not reply.body
+                or type(reply.body[0]) is not str
+                or not reply.body[0].startswith("/org/freedesktop/systemd1/unit/")
+                or reply.body[0].endswith("/")
+            ):
+                raise SystemdUnitPinError("systemd returned an invalid Unit object path")
+            if call(bus, "GetNameOwner", "s", (SYSTEMD,)).body[0] != owner:
+                raise SystemdUnitPinError("systemd D-Bus owner changed during GetUnit observation")
+            return True
         finally:
             connection.close()
 
@@ -159,7 +234,7 @@ class SystemdUnitPin:
         try:
             if self._referenced and self.unit_path:
                 unit = DBusAddress(
-                    self.unit_path, bus_name=SYSTEMD, interface=UNIT_IFACE
+                    self.unit_path, bus_name=self.systemd_owner, interface=UNIT_IFACE
                 )
                 try:
                     self._call(unit, "Unref")
