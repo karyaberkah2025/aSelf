@@ -285,6 +285,14 @@ class StopRecoveryCoordinator:
                         raise StopRecoveryBlocked(
                             "NoSuchUnit is not accompanied by matching cgroup removal evidence"
                         )
+                    cleanup_entries = [
+                        entry for entry in entries if entry.event == "CLEANUP_VERIFIED"
+                    ]
+                    if not cleanup_entries:
+                        raise StopRecoveryBlocked("anchored cgroup cleanup evidence is missing")
+                    persisted_oom = cleanup_entries[-1].body.get("oom_kill_count")
+                    snapshot = dict(snapshot)
+                    snapshot["oom_kill_count"] = persisted_oom
                     latest = entries[-1].event
                     if latest != "UNIT_GC_VERIFIED":
                         if latest != "CLEANUP_VERIFIED":
@@ -444,6 +452,7 @@ class StopRecoveryCoordinator:
                                 "root_dev": self.identity.cgroup_dev,
                                 "root_ino": self.identity.cgroup_ino,
                                 "job_path": job["job_path"],
+                                "oom_kill_count": snapshot.get("oom_kill_count"),
                             },
                         )
                     return StopRecoveryResult(
@@ -474,6 +483,7 @@ class StopRecoveryCoordinator:
                                 "root_dev": self.identity.cgroup_dev,
                                 "root_ino": self.identity.cgroup_ino,
                                 "job_path": job["job_path"],
+                                "oom_kill_count": snapshot.get("oom_kill_count"),
                             },
                         )
                         head, entries = self.journal.verify()
