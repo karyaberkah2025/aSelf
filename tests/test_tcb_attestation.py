@@ -80,7 +80,7 @@ def make_observation(identity: RunEnvelopeIdentity) -> RunEnvelopeObservation:
         confinement_policy_preserved=True,
         observer_authoritative=True,
         subtree_kill_requested=True,
-        cgroup_root_removed=True,
+        cgroup_root_removed=False,
         cgroup_root_identity_verified=True,
         subtree_removal_evidence_verified=True,
         dac_containment_verified=True,
@@ -90,6 +90,24 @@ def make_observation(identity: RunEnvelopeIdentity) -> RunEnvelopeObservation:
         unit_result="signal",
         oom_kill_count=0,
         finalizer_kill_attributed=True,
+        control_group_current=identity.control_group,
+        systemd_job_result="done",
+        systemd_job_path="/org/freedesktop/systemd1/job/77",
+        systemd_job_unit=identity.unit_name,
+        systemd_job_sender=":1.42",
+        systemd_manager_owner=":1.42",
+        cgroup_fd_state="empty",
+        cgroup_path_state="same_ino",
+        cgroup_procs_empty=True,
+        pids_current=0,
+        cgroup_children_empty=True,
+        unit_loaded=True,
+        unit_name_single_use=True,
+        pre_stop_wal_sealed=True,
+        unit_gc_verified=False,
+        termination_mode="DIRECT",
+        unit_lease_sha256="a" * 64,
+        pre_stop_wal_sha256="b" * 64,
     )
 
 
@@ -121,7 +139,7 @@ def test_observation_mac_binds_whole_subtree_and_stop_evidence():
     assert verify_observation_mac(
         identity, observed, mac, key=KEY, expected_key_id=KEY_ID
     )
-    changed = replace(observed, cgroup_root_removed=False)
+    changed = replace(observed, cgroup_procs_empty=False, pids_current=1)
     assert not verify_observation_mac(
         identity, changed, mac, key=KEY, expected_key_id=KEY_ID
     )
@@ -207,7 +225,7 @@ def test_evaluator_requires_both_authenticated_enrollment_and_observation():
     assert verdict.status == "PROTOTYPE_ONLY"
     assert verdict.code == "ERR_TCB_HMAC_PROTOTYPE_ONLY"
 
-    forged = replace(observed, cgroup_root_removed=False)
+    forged = replace(observed, cgroup_procs_empty=False, pids_current=1)
     rejected = evaluate_run_envelope(
         identity,
         forged,
