@@ -341,9 +341,7 @@ class StopRecoveryCoordinator:
                 "WAL verification/anchor failed; run is quarantined"
             ) from exc
         except Exception:
-            if pin is not None:
-                try:
-                    pin.close()
-                except Exception:
-                    pass
+            # The caller owns this UnitPin. A timeout or lost method response
+            # does not prove that StopUnit failed, so do not discard the held
+            # reference or erase the caller's ability to retry/reconcile.
             raise
