@@ -32,7 +32,7 @@
     "test_sandbox_security_contracts.py": 6,
     "test_systemd_invocation_lifetime_probe.py": 3,
     "test_systemd_run_envelope_probe.py": 4,
-    "test_systemd_tcb_controller.py": 14,
+    "test_systemd_tcb_controller.py": 15,
     "test_systemd_tcb_daemon.py": 7,
     "test_systemd_tcb_startup_recovery.py": 13,
     "test_systemd_unit_pin.py": 14,
