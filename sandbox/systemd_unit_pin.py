@@ -40,11 +40,14 @@ class SystemdUnitPinError(RuntimeError):
 class SystemdUnitPin:
     """One live system-bus connection holding Unit.Ref() for one unit."""
 
-    def __init__(self, unit_name: str, *, timeout: float = 10.0):
+    def __init__(self, unit_name: str, *, timeout: float = 10.0, load_from_disk: bool = False):
         if not isinstance(unit_name, str) or re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\.service", unit_name) is None:
             raise ValueError("unit_name must be a single-use FRONTIER run-template instance")
         self.unit_name = unit_name
+        if type(load_from_disk) is not bool:
+            raise ValueError("load_from_disk must be a boolean")
         self.timeout = timeout
+        self.load_from_disk = load_from_disk
         self.connection = open_dbus_connection(bus="SYSTEM")
         self.systemd_owner: str | None = None
         self.unit_path: str | None = None
@@ -55,7 +58,8 @@ class SystemdUnitPin:
             manager = DBusAddress(
                 MANAGER_PATH, bus_name=self.systemd_owner, interface=MANAGER_IFACE
             )
-            reply = self._call(manager, "GetUnit", "s", (unit_name,))
+            load_method = "LoadUnit" if load_from_disk else "GetUnit"
+            reply = self._call(manager, load_method, "s", (unit_name,))
             if not reply.body:
                 raise SystemdUnitPinError("systemd GetUnit returned no object path")
             path = reply.body[0]
@@ -104,6 +108,80 @@ class SystemdUnitPin:
                 "systemd D-Bus owner changed during the pinned unit lifecycle"
             )
 
+
+    def start_and_wait(self, *, timeout: float | None = None) -> str:
+        """Start the pre-loaded, referenced unit and wait for its exact start job."""
+        if self._closed or not self._referenced or not self.unit_path or not self.systemd_owner:
+            raise SystemdUnitPinError("systemd Unit reference is not live")
+        if not self.load_from_disk:
+            raise SystemdUnitPinError(
+                "start_and_wait requires a Unit instance loaded before the start side effect"
+            )
+        wait_seconds = self.timeout if timeout is None else timeout
+        if (
+            type(wait_seconds) not in (int, float)
+            or wait_seconds <= 0
+            or not float(wait_seconds) < float("inf")
+        ):
+            raise ValueError("start timeout must be a positive finite number")
+        self._assert_systemd_owner()
+        manager = DBusAddress(
+            MANAGER_PATH, bus_name=self.systemd_owner, interface=MANAGER_IFACE
+        )
+        bus = self._bus_address()
+        rule = MatchRule(
+            type="signal",
+            sender=self.systemd_owner,
+            interface=MANAGER_IFACE,
+            member="JobRemoved",
+            path=MANAGER_PATH,
+        )
+        rule.add_arg_condition(2, self.unit_name)
+        deadline = time.monotonic() + float(wait_seconds)
+        signals = StrictSignalDeque(capacity=32)
+        with self.connection.filter(rule, queue=signals):
+            self._call(bus, "AddMatch", "s", (rule.serialise(),))
+            try:
+                self._call(manager, "Subscribe")
+                # "fail" prevents this unique run ID from replacing a conflicting
+                # queued job; only this exact new start job can be accepted.
+                reply = self._call(manager, "StartUnit", "ss", (self.unit_name, "fail"))
+                if (
+                    not reply.body
+                    or type(reply.body[0]) is not str
+                    or re.fullmatch(
+                        r"/org/freedesktop/systemd1/job/[1-9][0-9]*", reply.body[0]
+                    ) is None
+                ):
+                    raise SystemdUnitPinError("StartUnit did not return a canonical job object path")
+                expected_job_path = reply.body[0]
+                while True:
+                    while signals:
+                        message = signals.popleft()
+                        sender = message.header.fields.get(HeaderFields.sender)
+                        try:
+                            event = validate_job_removed(
+                                sender=sender,
+                                body=message.body,
+                                expected_sender=self.systemd_owner,
+                                expected_unit=self.unit_name,
+                                expected_job_path=expected_job_path,
+                            )
+                        except JobRemovedSignalError as exc:
+                            raise SystemdUnitPinError(str(exc)) from exc
+                        if event is None:
+                            continue
+                        self._assert_systemd_owner()
+                        return event.result
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise SystemdUnitPinError("timed out waiting for matching StartUnit JobRemoved")
+                    self.connection.recv_until_filtered(signals, timeout=remaining)
+            finally:
+                try:
+                    self._call(manager, "Unsubscribe")
+                finally:
+                    self._call(bus, "RemoveMatch", "s", (rule.serialise(),))
 
     def stop_and_wait(self, *, timeout: float | None = None) -> str:
         """Stop the exact unit and require sender-pinned JobRemoved(done)."""

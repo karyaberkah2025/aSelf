@@ -42,6 +42,7 @@ class FakeConnection:
         self.owner_index = 0
         self.signal_queue = None
         self.signal = None
+        self.start_signal = None
         self.signals = []
 
     def _owner(self):
@@ -54,6 +55,8 @@ class FakeConnection:
         self.calls.append((address, method, signature, body, timeout))
         if method == "GetNameOwner":
             payload = (self._owner(),)
+        elif method == "LoadUnit":
+            payload = (UNIT_PATH,)
         elif method == "GetUnit":
             if self.get_unit_error_name:
                 return SimpleNamespace(
@@ -64,6 +67,11 @@ class FakeConnection:
                     body=(),
                 )
             payload = (UNIT_PATH,)
+        elif method == "StartUnit":
+            if self.start_signal is not None and self.signal_queue is not None:
+                self.signal_queue.append(self.start_signal)
+                self.start_signal = None
+            payload = (JOB_PATH,)
         elif method == "StopUnit":
             if self.signal is not None and self.signal_queue is not None:
                 self.signal_queue.append(self.signal)
@@ -254,3 +262,45 @@ def test_is_loaded_rejects_invalid_success_object_path(monkeypatch):
     with pytest.raises(pinmod.SystemdUnitPinError, match="invalid Unit object path"):
         pinmod.SystemdUnitPin.is_loaded(UNIT)
     assert connection.closed
+
+
+def test_load_unit_and_ref_happen_before_start_job(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    connection.start_signal = signal()
+    pin = pinmod.SystemdUnitPin(UNIT, load_from_disk=True)
+    assert pin.start_and_wait(timeout=2) == "done"
+    names = [call[1] for call in connection.calls]
+    assert names == [
+        "GetNameOwner", "LoadUnit", "Ref", "GetNameOwner",
+        "AddMatch", "Subscribe", "StartUnit", "GetNameOwner",
+        "Unsubscribe", "RemoveMatch",
+    ]
+    assert pin.unit_path == UNIT_PATH
+    pin.close()
+
+
+def test_start_requires_preloaded_unit_reference(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    pin = pinmod.SystemdUnitPin(UNIT)
+    with pytest.raises(pinmod.SystemdUnitPinError, match="loaded before"):
+        pin.start_and_wait(timeout=2)
+    assert "StartUnit" not in [call[1] for call in connection.calls]
+    pin.close()
+
+
+def test_start_rejects_non_done_job_result(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    connection.start_signal = signal(body=(77, JOB_PATH, UNIT, "failed"))
+    pin = pinmod.SystemdUnitPin(UNIT, load_from_disk=True)
+    with pytest.raises(pinmod.SystemdUnitPinError, match="failed"):
+        pin.start_and_wait(timeout=2)
+    pin.close()
+
+
+def test_start_buffers_job_removed_before_startunit_reply(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    connection.start_signal = signal()
+    pin = pinmod.SystemdUnitPin(UNIT, load_from_disk=True)
+    assert pin.start_and_wait(timeout=2) == "done"
+    assert connection.signal_queue is None
+    pin.close()
