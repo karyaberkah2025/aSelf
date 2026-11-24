@@ -14,6 +14,7 @@ import os
 import re
 import socket
 import stat
+import select
 import struct
 import sys
 from pathlib import Path
@@ -252,6 +253,7 @@ class AnchorBroker:
         self.socket_path = Path(config.get("socket_path", "/run/frontier-wal-anchor/anchor.sock"))
         self.tcb_uid = config.get("tcb_uid")
         self.tcb_gid = config.get("tcb_gid")
+        self.tcb_cgroup = config.get("tcb_cgroup")
         self.timeout_seconds = config.get("request_timeout_seconds", 2.0)
         if type(self.tcb_uid) is not int or self.tcb_uid <= 0:
             raise ValueError("tcb_uid must be a positive exact integer")
@@ -285,14 +287,80 @@ class AnchorBroker:
             return {"ok": True, "advanced": advanced}
         raise ValueError("unknown or malformed anchor operation")
 
+    @staticmethod
+    def _process_start_time(pid: int) -> str | None:
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        except (OSError, UnicodeError):
+            return None
+        close = raw.rfind(")")
+        if close < 0:
+            return None
+        fields = raw[close + 2:].split()
+        return fields[19] if len(fields) > 19 and fields[19].isdecimal() else None
+
+    def _peer_is_authorized(self, pid: int, peer_uid: int, peer_gid: int) -> tuple[bool, str | None]:
+        if (
+            type(pid) is not int or pid <= 0
+            or peer_uid != self.tcb_uid or peer_gid != self.tcb_gid
+        ):
+            return False, None
+        try:
+            status = Path(f"/proc/{pid}/status").read_text(encoding="ascii")
+            cgroup = Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii")
+        except (OSError, UnicodeError):
+            return False, None
+        values: dict[str, list[int]] = {}
+        for line in status.splitlines():
+            if line.startswith("Uid:") or line.startswith("Gid:"):
+                fields = line.split()
+                try:
+                    values[fields[0][:-1]] = [int(item, 10) for item in fields[1:]]
+                except (ValueError, IndexError):
+                    return False, None
+        if (
+            values.get("Uid") != [self.tcb_uid] * 4
+            or values.get("Gid") != [self.tcb_gid] * 4
+        ):
+            return False, None
+        unified = [
+            line.split(":", 2)[2]
+            for line in cgroup.splitlines()
+            if line.startswith("0::")
+        ]
+        if unified != [self.tcb_cgroup]:
+            return False, None
+        start_time = self._process_start_time(pid)
+        return (start_time is not None), start_time
+
+    @staticmethod
+    def _pidfd_alive(pidfd: int) -> bool:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        return not bool(poller.poll(0))
+
     def _handle(self, conn: socket.socket) -> None:
         raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-        _pid, peer_uid, peer_gid = struct.unpack("3i", raw)
-        if peer_uid != self.tcb_uid or peer_gid != self.tcb_gid:
-            conn.send(_canonical({"ok": False, "error": "UNAUTHORIZED_PEER"}))
-            return
-        conn.settimeout(float(self.timeout_seconds))
-        packet, ancillary, flags, _address = conn.recvmsg(
+        peer_pid, peer_uid, peer_gid = struct.unpack("3i", raw)
+        pidfd = -1
+        try:
+            if not hasattr(os, "pidfd_open"):
+                conn.send(_canonical({"ok": False, "error": "PIDFD_UNAVAILABLE"}))
+                return
+            try:
+                pidfd = os.pidfd_open(peer_pid, 0)
+            except OSError:
+                conn.send(_canonical({"ok": False, "error": "PEER_PIDFD_UNAVAILABLE"}))
+                return
+            authorized, start_time = self._peer_is_authorized(
+                peer_pid, peer_uid, peer_gid
+            )
+            if not authorized or start_time is None or not self._pidfd_alive(pidfd):
+                conn.send(_canonical({"ok": False, "error": "UNAUTHORIZED_PEER"}))
+                return
+
+            conn.settimeout(float(self.timeout_seconds))
+            packet, ancillary, flags, _address = conn.recvmsg(
             _MAX_PACKET + 1, socket.CMSG_SPACE(4 * struct.calcsize("i"))
         )
         if ancillary or flags & getattr(socket, "MSG_CTRUNC", 0) or flags & getattr(socket, "MSG_TRUNC", 0):
@@ -310,9 +378,24 @@ class AnchorBroker:
                 "error": "ANCHOR_REQUEST_REJECTED",
                 "detail": type(exc).__name__,
             }
+        # Revalidate the same connected peer after request receipt. pidfd
+        # prevents PID reuse; starttime/cgroup/credentials prevent another
+        # process sharing the UID from using the root anchor as an oracle.
+        authorized_after, start_after = self._peer_is_authorized(
+            peer_pid, peer_uid, peer_gid
+        )
+        if (
+            not authorized_after
+            or start_after != start_time
+            or not self._pidfd_alive(pidfd)
+        ):
+            response = {"ok": False, "error": "PEER_IDENTITY_CHANGED"}
         reply = _canonical(response)
         if conn.send(reply) != len(reply):
             raise AnchorBrokerError("anchor response packet was not sent atomically")
+        finally:
+            if pidfd >= 0:
+                os.close(pidfd)
 
     def serve_forever(self) -> None:
         if os.geteuid() != 0:
