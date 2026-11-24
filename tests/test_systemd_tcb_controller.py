@@ -7,6 +7,7 @@ import pytest
 from sandbox.systemd_tcb_controller import (
     SystemdTcbController,
     SystemdTcbLimits,
+    TcbBlocked,
 )
 from sandbox.execution_backend import SandboxLimits
 
@@ -444,6 +445,13 @@ def test_observe_after_stop_requires_job_ref_and_independent_cgroup_proof(tmp_pa
         _verify_worker_dac_containment=lambda *_args: True,
     )
     try:
+        complete_properties = dict(handle.post_properties)
+        for missing_property in ("InvocationID", "ControlGroup"):
+            handle.post_properties = dict(complete_properties)
+            del handle.post_properties[missing_property]
+            with pytest.raises(TcbBlocked, match="property snapshot is incomplete"):
+                SystemdTcbController.observe_after_stop(controller, identity)
+        handle.post_properties = complete_properties
         observation = SystemdTcbController.observe_after_stop(controller, identity)
         assert observation.termination_mode == "DIRECT"
         assert observation.invocation_id_read_status == "EMPTY"
@@ -470,6 +478,29 @@ def test_observe_after_stop_requires_job_ref_and_independent_cgroup_proof(tmp_pa
                 pass
         for fd in (root_fd, parent_fd):
             os.close(fd)
+
+
+def test_closed_cgroup_proof_fd_is_unknown_not_dead(tmp_path):
+    root = tmp_path / "run"
+    root.mkdir()
+    proof = root / "cgroup.events"
+    proof.write_text("populated 0\\n", encoding="ascii")
+    root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    proof_fd = os.open(proof, os.O_RDONLY)
+    st = os.fstat(proof_fd)
+    os.close(proof_fd)
+    try:
+        state, procs_empty, pids_current, children_empty = (
+            SystemdTcbController._read_cgroup_fd_state(
+                root_fd, {"cgroup.events": (proof_fd, st.st_dev, st.st_ino)}
+            )
+        )
+        assert state == "unknown"
+        assert procs_empty is None
+        assert pids_current is None
+        assert children_empty is None
+    finally:
+        os.close(root_fd)
 
 
 def test_durable_start_intent_and_single_use_lease_precede_systemd_side_effects(tmp_path):
