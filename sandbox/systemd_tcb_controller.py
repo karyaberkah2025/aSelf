@@ -991,9 +991,17 @@ class SystemdTcbController:
     ) -> TcbRunHandle:
         if not self.tcb_authority_present:
             raise TcbBlocked("external TCB authority is absent")
-        if run_id in self._runs:
-            raise TcbBlocked("run_id is already enrolled in this TCB process")
+        if run_id in self._runs or run_id in self._pending_unit_pins:
+            raise TcbBlocked("run_id is already active or awaiting recovery")
         unit = self._unit_name(run_id)
+
+        # Fail before creating an intent or contacting systemd if the independent
+        # monotonic anchor is not reachable or this run ID has already been used.
+        journal = self._stop_journal(run_id)
+        anchor_head, anchor_entries = journal.verify()
+        if anchor_head.sequence != 0 or anchor_entries:
+            raise TcbBlocked("run ID already has an anchored WAL; unit names are single-use")
+
         policy_digest, unit_policy = self._canonical_policy_digest(policy_manifest)
         owner = policy_manifest["backend_owner"]
         if (
@@ -1005,11 +1013,18 @@ class SystemdTcbController:
             or owner.get("boot_id") != self._current_boot_id()
             or owner.get("process_start_time") != self._proc_start_time(peer_pid)
         ):
-            raise TcbBlocked("backend owner binding does not match authenticated SO_PEERCRED/process identity")
+            raise TcbBlocked(
+                "backend owner binding does not match authenticated SO_PEERCRED/process identity"
+            )
         try:
-            payload = inspect_sealed_payload_fd(payload_fd, policy_manifest["payload_binding"])
+            payload = inspect_sealed_payload_fd(
+                payload_fd, policy_manifest["payload_binding"]
+            )
         except (OSError, ValueError, TypeError) as exc:
             raise TcbBlocked(f"sealed payload verification failed: {exc}") from exc
+
+        # Persist and independently re-read the single-use start intent, then
+        # anchor its digest/nonce BEFORE any systemd side effect.
         start_intent_path, controller_nonce, start_intent_digest = self._persist_start_intent(
             run_id=run_id,
             unit_name=unit,
@@ -1021,37 +1036,64 @@ class SystemdTcbController:
             backend_start_time=str(owner["process_start_time"]),
             backend_boot_id=str(owner["boot_id"]),
         )
-        # Use a root-installed template unit, not StartTransientUnit.
-        # systemd's StartTransientUnit polkit check does not reliably include
-        # unit/verb details, so it cannot be narrowly authorized by our rule.
-        # systemctl start on a preinstalled template carries the exact instance
-        # name and "start" verb to polkit, allowing a strict run-ID allowlist.
-        argv = [self.systemctl, "start", unit]
-        self._run(argv, check=True, timeout=15.0)
-        deadline = time.monotonic() + 10.0
-        invocation_id = ""
-        control_group = ""
-        while time.monotonic() < deadline:
-            invocation_id = self._show(unit, "InvocationID", check=False)
-            control_group = self._show(unit, "ControlGroup", check=False)
-            active_state = self._show(unit, "ActiveState", check=False)
-            if _INVOCATION_ID_RE.fullmatch(invocation_id) and control_group.startswith("/") and active_state == "active":
-                break
-            time.sleep(0.05)
-        else:
-            self._run([self.systemctl, "stop", unit], check=False)
-            raise TcbBlocked("systemd unit did not reach active state with a valid InvocationID")
+        intent_record, observed_digest = self._read_start_intent_record(run_id)
+        if (
+            observed_digest != start_intent_digest
+            or intent_record["controller_nonce"] != controller_nonce
+            or intent_record["policy_digest"] != policy_digest
+            or intent_record["payload_digest"] != payload["payload_digest"]
+        ):
+            raise TcbBlocked("start-intent readback did not match the newly persisted intent")
+        run_start_body = self._run_start_intent_body(intent_record, observed_digest)
+        journal.append("RUN_START_INTENT", run_start_body)
 
-        control_path = PurePosixPath(control_group)
-        if control_path.name != unit or control_path.parent.as_posix() != "/system.slice":
-            self._run([self.systemctl, "stop", unit], check=False)
-            raise TcbBlocked(f"unexpected systemd ControlGroup path: {control_group!r}")
-        root_path = self.cgroup_root / control_group.lstrip("/")
-        parent_path = root_path.parent
+        root_path: Path | None = None
+        parent_path: Path | None = None
         root_pin = None
         parent_pin = None
         leaf_fd = -1
+        unit_pin = None
+        handle: TcbRunHandle | None = None
         try:
+            # LoadUnit + Ref pins the exact Unit object before StartUnit. The
+            # signal match and Subscribe are installed before the start job.
+            try:
+                from sandbox.systemd_unit_pin import SystemdUnitPin, SERVICE_IFACE
+            except Exception as exc:
+                raise TcbBlocked("real Jeepney/SystemdUnitPin is required before systemd start") from exc
+            unit_pin = SystemdUnitPin(
+                unit, timeout=15.0, load_from_disk=True, hold_ref=True
+            )
+            start_result = unit_pin.start_and_wait(timeout=15.0)
+            if start_result != "done":
+                raise TcbBlocked(f"systemd StartUnit result is not done: {start_result!r}")
+            start_properties = unit_pin.read_properties(
+                ("InvocationID", "ControlGroup", "ActiveState"),
+                interfaces={"InvocationID": SERVICE_IFACE},
+            )
+            invocation_id = start_properties.get("InvocationID")
+            control_group = start_properties.get("ControlGroup")
+            active_state = start_properties.get("ActiveState")
+            if (
+                type(invocation_id) is not str
+                or _INVOCATION_ID_RE.fullmatch(invocation_id) is None
+                or type(control_group) is not str
+                or not control_group.startswith("/")
+                or active_state != "active"
+            ):
+                raise TcbBlocked(
+                    "pinned Unit properties do not establish an active exact invocation"
+                )
+
+            control_path = PurePosixPath(control_group)
+            if (
+                control_path.name != unit
+                or control_path.parent.as_posix() != "/system.slice"
+                or control_path.as_posix() != control_group
+            ):
+                raise TcbBlocked(f"unexpected systemd ControlGroup path: {control_group!r}")
+            root_path = self.cgroup_root / control_group.lstrip("/")
+            parent_path = root_path.parent
             root_pin = CgroupDirectoryPin.open(root_path)
             parent_pin = CgroupDirectoryPin.open(parent_path)
             leaf_path = root_path / "init"
@@ -1059,7 +1101,8 @@ class SystemdTcbController:
                 leaf_path,
                 os.O_RDONLY
                 | getattr(os, "O_DIRECTORY", 0)
-                | getattr(os, "O_CLOEXEC", 0),
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
             )
             leaf_st = os.fstat(leaf_fd)
             procs_st = os.stat("cgroup.procs", dir_fd=leaf_fd, follow_symlinks=False)
@@ -1079,6 +1122,7 @@ class SystemdTcbController:
             root_type = (root_path / "cgroup.type").read_text(encoding="ascii").strip()
             if root_type != "domain":
                 raise TcbBlocked(f"systemd unit root is not a domain cgroup: {root_type!r}")
+
             observed_properties = {
                 name: self._show(unit, name, check=False)
                 for name in unit_policy
@@ -1087,8 +1131,7 @@ class SystemdTcbController:
                 observed_properties[name] == expected
                 for name, expected in unit_policy.items()
             )
-            # Keep the run enrolled but record an unverified resource policy.
-            # The evaluator will return INCOMPLETE; never infer enforcement.
+
             root_st = os.fstat(root_pin.fd)
             parent_st = os.fstat(parent_pin.fd)
             identity0 = RunEnvelopeIdentity(
@@ -1120,7 +1163,13 @@ class SystemdTcbController:
                 private_key=self.private_key,
                 key_id=self.key_id,
             )
-            record_path = self._persist_enrollment(identity, signature, policy_manifest)
+            record_path = self._persist_enrollment(
+                identity,
+                signature,
+                policy_manifest,
+                start_intent_sha256=observed_digest,
+                controller_nonce=controller_nonce,
+            )
             handle = TcbRunHandle(
                 identity=identity,
                 enrollment_signature=signature,
@@ -1139,22 +1188,63 @@ class SystemdTcbController:
                 ),
                 start_intent_record_path=start_intent_path,
                 controller_nonce=controller_nonce,
-                start_intent_sha256=start_intent_digest,
+                start_intent_sha256=observed_digest,
+                systemd_job_result="done",
+                systemd_pin=unit_pin,
             )
             if not handle.closure_premise_verified:
                 raise TcbBlocked(
                     "worker DAC containment closure premise could not be verified"
                 )
+            self._pin_cgroup_proof_files(handle)
+            self._verify_start_intent_for_identity(
+                identity, handle.start_intent_sha256, handle.controller_nonce
+            )
             self._runs[run_id] = handle
             return handle
         except Exception:
+            if handle is not None:
+                self._close_cgroup_proof_files(handle)
             if leaf_fd >= 0:
-                os.close(leaf_fd)
+                try:
+                    os.close(leaf_fd)
+                except OSError:
+                    pass
             if root_pin is not None:
                 root_pin.close()
             if parent_pin is not None:
                 parent_pin.close()
-            self._run([self.systemctl, "stop", unit], check=False)
+
+            # A failed enrollment after StartUnit is ambiguous until the exact
+            # stop job and cgroup removal are proven. Never fall back to a
+            # blind systemctl stop; retain the live Unit.Ref for daemon-local
+            # recovery if the pinned StopUnit cannot be completed.
+            if unit_pin is not None:
+                try:
+                    stop_result = unit_pin.stop_and_wait(timeout=15.0)
+                    if stop_result != "done":
+                        raise TcbBlocked("compensating StopUnit did not report done")
+                    stop_properties = unit_pin.read_properties(
+                        ("ActiveState", "SubState")
+                    )
+                    path_removed = False
+                    if parent_pin is not None and root_path is not None:
+                        try:
+                            os.stat(root_path.name, dir_fd=parent_pin.fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            path_removed = True
+                        except OSError:
+                            path_removed = False
+                    if (
+                        stop_properties.get("ActiveState") == "inactive"
+                        and stop_properties.get("SubState") == "dead"
+                        and path_removed
+                    ):
+                        unit_pin.close()
+                    else:
+                        self._pending_unit_pins[run_id] = unit_pin
+                except Exception:
+                    self._pending_unit_pins[run_id] = unit_pin
             raise
 
     def recover_startup_orphans(self, *, timeout_seconds: float = 10.0) -> list[dict[str, str]]:
