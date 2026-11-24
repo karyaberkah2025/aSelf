@@ -44,7 +44,7 @@ All 44 paths from the preserved candidate are present in the security branch tre
 - `ci/verify_test_collection.py`: PASS. Frozen baseline `security-sandbox-hardening-2026-11-25-p3`; **502 expected / 502 actual node IDs; 0 removed / 0 added**.
 - Focused adversarial group: **179 passed, 22 skipped** in 1.12s. Skips include the real Jeepney-dependent D-Bus cases and native clone3 unavailable in this host.
 - Broad suite excluding `tests/test_verify_lifecycle_junit.py`: **439 passed, 35 skipped** in 5.01s. This is explicitly a partial-suite result, not a full-suite green.
-- The three namespaced-JUnit rejection cases passed separately; the full `test_verify_lifecycle_junit.py` module did not produce a terminal summary in this host, so it remains NOT_FULLY_QUALIFIED.
+- `tests/test_verify_lifecycle_junit.py` was split into two disjoint invocations: 27 passed / 1 deselected, then the final case 1 passed. Across the broad suite and this module, all 502 frozen node IDs were covered: **467 passed, 35 skipped, 0 failed** across separate invocations (not one monolithic run).
 - Pyflakes gate: **BLOCKED**, exit 2, `ModuleNotFoundError: No module named 'pyflakes'`. The package is hash-pinned but not present locally and network installation is unavailable.
 - The 35 broad-suite skips are not passes. They include 20 D-Bus/Jeepney tests, one controller test requiring system.slice, one native clone3 test, and strict-runtime tests requiring cgroup delegation, Bubblewrap, and trusted bootstrap.
 - No Ubuntu 24.04/systemd 255 disposable-VM run was performed.
