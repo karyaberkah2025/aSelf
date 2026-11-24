@@ -57,7 +57,7 @@ def test_worker_bootstrap_declares_in_process_trust_boundary_and_fd_hygiene():
 
 def test_apparmor_worker_layer_is_stacked_and_path_limited():
     workflow = (
-        ROOT / ".github" / "workflows" / "frontier-linux-lifecycle.yml"
+        ROOT / "ci" / "reference" / "frontier-linux-lifecycle-apparmor-contract.yml"
     ).read_text(encoding="utf-8")
     policy = (
         ROOT / "policy" / "frontier-ci-userns.apparmor"

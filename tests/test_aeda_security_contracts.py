@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from ci.aeda_dynamicuser_cell_probe import _inner_bwrap_python, _is_worker_apparmor_stack
+from ci.aeda_dynamicuser_cell_probe import _inner_bwrap_python, _is_worker_apparmor_stack, _stack_onexec_python
 from ci.aeda_security_contracts import (
     IdentityLeaseManager,
     LeaseError,
@@ -399,14 +399,15 @@ def test_aeda_worker_requires_exact_stacked_enforce_profile(label, expected):
 
 def test_aeda_stack_rule_adds_worker_restrictions_under_setup_domain():
     root = Path(__file__).resolve().parents[1]
-    workflow = (root / ".github" / "workflows" / "frontier-linux-lifecycle.yml").read_text(encoding="utf-8")
+    workflow = (root / "ci" / "reference" / "frontier-linux-lifecycle-apparmor-contract.yml").read_text(encoding="utf-8")
     policy = (root / "policy" / "frontier-ci-userns.apparmor").read_text(encoding="utf-8")
     assert "policy/frontier-ci-userns.apparmor" in workflow
     assert "policy_hash_match=true" in workflow
     assert not re.search(r"\baudit\b", policy, re.IGNORECASE)
-    assert "/usr/bin/python3 pix -> &frontier-ci-bwrap-worker," in policy
-    assert "/usr/bin/python3.12 pix -> &frontier-ci-bwrap-worker," in policy
-    assert "/usr/bin/python3 ix -> &frontier-ci-bwrap-worker," not in policy
+    assert "/usr/bin/python3 ix," in policy
+    assert "/usr/bin/python3.12 ix," in policy
+    assert "change_profile -> &frontier-ci-bwrap-worker," in policy
+    assert "pix -> &frontier-ci-bwrap-worker" not in policy
     assert "profile frontier-ci-bwrap /usr/bin/bwrap flags=(attach_disconnected.path=/proc,mediate_deleted)" in policy
     assert 'signal (receive, send) set=("exists", "kill") peer=frontier-ci-bwrap,' in policy
     assert "profile frontier-ci-bwrap-worker flags=(attach_disconnected.path=/dev,mediate_deleted)" in policy
@@ -460,3 +461,12 @@ def test_aeda_inner_probe_source_is_real_multiline_python():
     assert chr(10) in source
     assert chr(92) + "n" not in source
     compile(source, "<frontier-aeda-inner-probe>", "exec")
+
+
+
+def test_aeda_dynamicuser_launcher_uses_explicit_stack_onexec_without_fallback():
+    source = _stack_onexec_python("print('FRONTIER_STACKED_PAYLOAD')")
+    assert "aa_stack_onexec" in source
+    assert "FRONTIER_STACK_ONEXEC_ERRNO" in source
+    assert "os.execv" in source
+    assert "FRONTIER_STACKED_PAYLOAD" in source

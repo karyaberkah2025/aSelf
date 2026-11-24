@@ -68,9 +68,33 @@ def observation(item: RunEnvelopeIdentity) -> RunEnvelopeObservation:
         confinement_policy_preserved=True,
         observer_authoritative=True,
         subtree_kill_requested=True,
-        cgroup_root_removed=True,
+        cgroup_root_removed=False,
         cgroup_root_identity_verified=True,
         subtree_removal_evidence_verified=True,
+        dac_containment_verified=True,
+        invocation_id_current=item.invocation_id,
+        restart_policy="no",
+        n_restarts=0,
+        unit_result="signal",
+        oom_kill_count=0,
+        control_group_current=item.control_group,
+        systemd_job_result="done",
+        systemd_job_path="/org/freedesktop/systemd1/job/77",
+        systemd_job_unit=item.unit_name,
+        systemd_job_sender=":1.42",
+        systemd_manager_owner=":1.42",
+        cgroup_fd_state="empty",
+        cgroup_path_state="same_ino",
+        cgroup_procs_empty=True,
+        pids_current=0,
+        cgroup_children_empty=True,
+        unit_loaded=True,
+        unit_name_single_use=True,
+        pre_stop_wal_sealed=True,
+        unit_gc_verified=False,
+        termination_mode="DIRECT",
+        unit_lease_sha256="a" * 64,
+        pre_stop_wal_sha256="b" * 64,
     )
 
 
@@ -84,6 +108,93 @@ def test_run_envelope_requires_full_identity_and_independent_closure():
         "authenticated external TCB enrollment/observation MAC is absent",
     )
     assert not verdict.verified
+
+
+def test_invocation_id_expected_absent_requires_complete_direct_cleanup_proof():
+    from sandbox.run_envelope import classify_invocation_id_state
+
+    item = identity()
+    seen = replace(
+        observation(item), invocation_id_current="",
+        invocation_id_read_status="EMPTY",
+    )
+    assert classify_invocation_id_state(item, seen) == "EXPECTED_ABSENT"
+    verdict = evaluate_run_envelope(item, seen)
+    assert verdict.status == "INCOMPLETE"
+    assert verdict.code == "ERR_TCB_ATTESTOR_NOT_INTEGRATED"
+
+    for forged in (
+        replace(seen, cgroup_children_empty=False),
+        replace(seen, cgroup_children_empty=None),
+        replace(seen, cgroup_procs_empty=False),
+        replace(seen, pids_current=1),
+        replace(seen, systemd_job_result="failed"),
+        replace(seen, unit_name_single_use=False),
+        replace(seen, pre_stop_wal_sealed=False),
+    ):
+        assert classify_invocation_id_state(item, forged) == "MISMATCH"
+        rejected = evaluate_run_envelope(item, forged)
+        assert rejected.status == "INCOMPLETE"
+        assert "invocation_id_state_valid" in rejected.reasons
+
+
+
+def test_invocation_id_read_failures_are_blocked_not_downgraded_to_absence():
+    from sandbox.run_envelope import classify_invocation_id_state
+
+    item = identity()
+    for status in ("UNAVAILABLE", "UNRECORDED"):
+        failed_read = replace(
+            observation(item), invocation_id_current="",
+            invocation_id_read_status=status,
+        )
+        assert classify_invocation_id_state(item, failed_read) == "BLOCKED"
+        verdict = evaluate_run_envelope(item, failed_read)
+        assert verdict.status == "INCOMPLETE"
+        assert "invocation_id_state_valid" in verdict.reasons
+
+
+def test_verified_gc_requires_explicit_unit_gone_read_status():
+    from sandbox.run_envelope import classify_invocation_id_state
+
+    item = identity()
+    gc_observation = replace(
+        observation(item),
+        termination_mode="VERIFIED_GC",
+        unit_loaded=False,
+        unit_gc_verified=True,
+        invocation_id_current="",
+        invocation_id_read_status="EMPTY",
+        control_group_current="",
+        cgroup_fd_state="dead",
+        cgroup_path_state="absent",
+        cgroup_root_removed=True,
+        populated=None,
+    )
+    assert classify_invocation_id_state(item, gc_observation) == "MISMATCH"
+    explicit_gone = replace(gc_observation, invocation_id_read_status="UNIT_GONE")
+    assert classify_invocation_id_state(item, explicit_gone) == "EXPECTED_ABSENT"
+
+def test_invocation_id_mismatch_never_becomes_expected_absent():
+    from sandbox.run_envelope import classify_invocation_id_state
+
+    item = identity()
+    changed = replace(observation(item), invocation_id_current="e" * 32)
+    assert classify_invocation_id_state(item, changed) == "MISMATCH"
+    verdict = evaluate_run_envelope(item, changed)
+    assert verdict.status == "INCOMPLETE"
+    assert "invocation_id_state_valid" in verdict.reasons
+
+
+def test_direct_closure_rejects_empty_counters_with_child_cgroup_present():
+    from sandbox.run_envelope import classify_invocation_id_state
+
+    item = identity()
+    forged = replace(observation(item), cgroup_children_empty=False)
+    assert classify_invocation_id_state(item, forged) != "EXPECTED_ABSENT"
+    verdict = evaluate_run_envelope(item, forged)
+    assert verdict.status == "INCOMPLETE"
+    assert "termination_mode_valid" in verdict.reasons
 
 
 @pytest.mark.parametrize(
@@ -265,3 +376,43 @@ def test_finalizer_fails_closed_on_controller_stop_failure():
     verdict = finalize_run_envelope(Controller(), item)
     assert verdict.status == "INCOMPLETE"
     assert verdict.code == "ERR_TCB_STOP_OR_OBSERVATION_FAILED"
+
+def test_inspect_cgroup_children_empty_uses_pinned_directory_fd(tmp_path):
+    import os
+    from sandbox.run_envelope import inspect_cgroup_children_empty
+
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0)
+    root_fd = os.open(tmp_path, flags | getattr(os, "O_CLOEXEC", 0))
+    try:
+        assert inspect_cgroup_children_empty(root_fd) is True
+        child = tmp_path / "empty-child"
+        child.mkdir()
+        assert inspect_cgroup_children_empty(root_fd) is False
+        child.rmdir()
+        link = tmp_path / "child-link"
+        link.symlink_to(tmp_path, target_is_directory=True)
+        assert inspect_cgroup_children_empty(root_fd) is False
+        link.unlink()
+    finally:
+        os.close(root_fd)
+
+
+def test_inspect_cgroup_children_empty_rejects_bad_fd():
+    import pytest
+    from sandbox.run_envelope import inspect_cgroup_children_empty
+
+    with pytest.raises(ValueError):
+        inspect_cgroup_children_empty(-1)
+
+
+
+def test_run_envelope_rejects_jobremoved_from_non_systemd_sender():
+    item = identity()
+    forged = replace(
+        observation(item),
+        systemd_job_sender=":1.999",
+        systemd_manager_owner=":1.42",
+    )
+    verdict = evaluate_run_envelope(item, forged)
+    assert verdict.status == "INCOMPLETE"
+    assert "systemd_stop_job_identity_authenticated" in verdict.reasons
