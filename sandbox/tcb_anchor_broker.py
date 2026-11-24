@@ -145,7 +145,7 @@ class AnchorStore:
         except (UnicodeError, ValueError, TypeError, KeyError) as exc:
             raise AnchorBrokerError("anchor record is malformed or tampered") from exc
 
-    def read_head(self, run_id: str) -> dict[str, object]:
+    def read_head(self, run_id: str) -> tuple[int, str]:
         run_id = self._validate_run_id(run_id)
         dir_fd = self._open_dir()
         try:
@@ -268,7 +268,7 @@ class AnchorBroker:
         op = request.get("op")
         run_id = AnchorStore._validate_run_id(request.get("run_id"))
         if op == "read" and set(request) == {"op", "run_id"}:
-            sequence, digest = self.store.read_head(run_id).values() if isinstance(self.store.read_head(run_id), dict) else (0, _ZERO)
+            sequence, digest = self.store.read_head(run_id)
             return {"ok": True, "sequence": sequence, "digest": digest}
         if op == "cas" and set(request) == {"op", "run_id", "expected", "replacement"}:
             expected = request["expected"]
@@ -292,7 +292,12 @@ class AnchorBroker:
             conn.send(_canonical({"ok": False, "error": "UNAUTHORIZED_PEER"}))
             return
         conn.settimeout(float(self.timeout_seconds))
-        packet = conn.recv(_MAX_PACKET + 1)
+        packet, ancillary, flags, _address = conn.recvmsg(
+            _MAX_PACKET + 1, socket.CMSG_SPACE(4 * struct.calcsize("i"))
+        )
+        if ancillary or flags & getattr(socket, "MSG_CTRUNC", 0) or flags & getattr(socket, "MSG_TRUNC", 0):
+            conn.send(_canonical({"ok": False, "error": "ANCILLARY_DATA_REJECTED"}))
+            return
         if not packet or len(packet) > _MAX_PACKET:
             conn.send(_canonical({"ok": False, "error": "INVALID_PACKET_SIZE"}))
             return
@@ -305,7 +310,9 @@ class AnchorBroker:
                 "error": "ANCHOR_REQUEST_REJECTED",
                 "detail": type(exc).__name__,
             }
-        conn.send(_canonical(response))
+        reply = _canonical(response)
+        if conn.send(reply) != len(reply):
+            raise AnchorBrokerError("anchor response packet was not sent atomically")
 
     def serve_forever(self) -> None:
         if os.geteuid() != 0:
