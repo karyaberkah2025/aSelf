@@ -104,7 +104,7 @@ def make_vm(root: Path, vm: int):
     })
     write_json(evidence / "github_actions_preflight.json", {"strict_ready": True})
     (evidence / "github_actions_lifecycle_status.txt").write_text(
-        "STRICT_LIFECYCLE_STATUS=PASS\\n", encoding="utf-8"
+        "STRICT_LIFECYCLE_STATUS=PASS\n", encoding="utf-8"
     )
     wal_dir = root / "aeda_release_journal"
     wal_dir.mkdir()
@@ -130,7 +130,7 @@ def make_vm(root: Path, vm: int):
             raw = json.dumps(journal, sort_keys=True).encode("utf-8")
             (wal_dir / filename).write_bytes(raw)
             wal_entries.append(f"{hashlib.sha256(raw).hexdigest()}  {filename}")
-    (wal_dir / "SHA256SUMS").write_text("\\n".join(wal_entries) + "\\n", encoding="utf-8")
+    (wal_dir / "SHA256SUMS").write_text("\n".join(wal_entries) + "\n", encoding="utf-8")
     junit = '<testsuites><testsuite tests="1" failures="0" errors="0" skipped="0"><testcase classname="trusted" name="ok"/></testsuite></testsuites>'
     for name in REQUIRED_JUNIT:
         (evidence / name).write_text(junit, encoding="utf-8")
@@ -211,7 +211,7 @@ class TrustedVerifierTests(unittest.TestCase):
             sums = []
             for path in sorted(wal_dir.glob("*.service.json")):
                 sums.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}")
-            (wal_dir / "SHA256SUMS").write_text("\\n".join(sums) + "\\n", encoding="utf-8")
+            (wal_dir / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
             os.environ["GITHUB_RUN_ID"] = "123456789"
             result = verify_vm(root, 1, SUBJECT, VERIFIER)
             self.assertTrue(any(item.startswith("WAL_RELEASE_ATTEMPT_NOT_DURABLE") for item in result["errors"]))
