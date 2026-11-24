@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import array
 import json
+import os
 import socket
 import struct
 from dataclasses import dataclass
@@ -31,6 +32,57 @@ class RemoteTcbRun:
             import os
             os.close(self.leaf_fd)
             self.leaf_fd = -1
+
+
+def _decode_single_fd_response(
+    raw: bytes, ancillary: list[tuple[int, int, bytes]], flags: int
+) -> tuple[dict[str, Any], int]:
+    """Decode an enrollment response and own exactly one CLOEXEC FD.
+
+    Consume every SCM_RIGHTS descriptor before parsing the payload so malformed
+    JSON, negative responses, truncation or cardinality errors cannot leak FDs.
+    """
+    received_fds: list[int] = []
+    try:
+        for level, kind, data in ancillary:
+            if level != socket.SOL_SOCKET or kind != socket.SCM_RIGHTS:
+                continue
+            usable = len(data) - (len(data) % array.array("i").itemsize)
+            values = array.array("i")
+            values.frombytes(data[:usable])
+            received_fds.extend(values.tolist())
+            if usable != len(data):
+                raise TcbClientError("TCB returned malformed SCM_RIGHTS descriptor data")
+
+        truncation = getattr(socket, "MSG_CTRUNC", 0) | getattr(socket, "MSG_TRUNC", 0)
+        if flags & truncation:
+            raise TcbClientError("TCB enrollment response was truncated")
+
+        result = json.loads(raw.decode("utf-8", "strict"))
+        if not isinstance(result, dict):
+            raise TcbClientError("TCB enrollment response must be a JSON object")
+        if result.get("ok") is not True:
+            raise TcbClientError(
+                result.get("detail") or result.get("error", "TCB enrollment failed")
+            )
+        if len(received_fds) != 1:
+            raise TcbClientError(
+                f"TCB enrollment must return exactly one cgroup FD; received {len(received_fds)}"
+            )
+
+        received_fd = received_fds[0]
+        os.set_inheritable(received_fd, False)
+        if os.get_inheritable(received_fd):
+            raise TcbClientError("received cgroup FD unexpectedly became inheritable")
+        received_fds.clear()
+        return result, received_fd
+    except BaseException:
+        for fd in received_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
 
 
 class SystemdTcbClient:
@@ -98,25 +150,10 @@ class SystemdTcbClient:
                 return result
             raw, ancillary, flags, _address = conn.recvmsg(
                 1024 * 1024,
-                socket.CMSG_SPACE(array.array("i", [0]).itemsize),
+                socket.CMSG_SPACE(4 * array.array("i").itemsize),
+                getattr(socket, "MSG_CMSG_CLOEXEC", 0),
             )
-            result = json.loads(raw.decode("utf-8", "strict"))
-            if not result.get("ok") or flags & socket.MSG_CTRUNC:
-                raise TcbClientError(result.get("detail") or result.get("error", "TCB enrollment failed"))
-            received_fd = -1
-            for level, kind, data in ancillary:
-                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-                    fds = array.array("i")
-                    fds.frombytes(data[:fds.itemsize])
-                    if fds:
-                        if received_fd >= 0:
-                            import os
-                            os.close(fds[0])
-                            raise TcbClientError("TCB returned more than one cgroup FD")
-                        received_fd = fds[0]
-            if received_fd < 0:
-                raise TcbClientError("TCB enrollment response omitted the cgroup leaf FD")
-            return result, received_fd
+            return _decode_single_fd_response(raw, ancillary, flags)
         finally:
             conn.close()
 

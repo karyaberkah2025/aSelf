@@ -104,3 +104,105 @@ def test_tcb_client_control_socket_is_explicitly_noninheritable(tmp_path: Path):
         if conn is not None:
             conn.close()
         listener.close()
+
+
+def _rights(fd_values):
+    import array
+    return (
+        socket.SOL_SOCKET,
+        socket.SCM_RIGHTS,
+        array.array("i", fd_values).tobytes(),
+    )
+
+
+def _assert_closed(fd):
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+def test_tcb_client_received_cgroup_fd_is_noninheritable():
+    from sandbox.systemd_tcb_client import _decode_single_fd_response
+
+    read_fd, write_fd = os.pipe()
+    try:
+        result, received_fd = _decode_single_fd_response(
+            b'{"ok":true}', [_rights([read_fd])], 0
+        )
+        assert result == {"ok": True}
+        assert received_fd == read_fd
+        assert os.get_inheritable(received_fd) is False
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_tcb_client_closes_all_received_fds_on_multiple_fd_response():
+    from sandbox.systemd_tcb_client import TcbClientError, _decode_single_fd_response
+
+    read_a, write_a = os.pipe()
+    read_b, write_b = os.pipe()
+    try:
+        with pytest.raises(TcbClientError, match="exactly one cgroup FD"):
+            _decode_single_fd_response(
+                b'{"ok":true}', [_rights([read_a, read_b])], 0
+            )
+        _assert_closed(read_a)
+        _assert_closed(read_b)
+    finally:
+        for fd in (read_a, write_a, read_b, write_b):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def test_tcb_client_closes_received_fd_on_truncated_response():
+    from sandbox.systemd_tcb_client import TcbClientError, _decode_single_fd_response
+
+    read_fd, write_fd = os.pipe()
+    try:
+        with pytest.raises(TcbClientError, match="truncated"):
+            _decode_single_fd_response(
+                b'{"ok":true}', [_rights([read_fd])], socket.MSG_CTRUNC
+            )
+        _assert_closed(read_fd)
+    finally:
+        for fd in (read_fd, write_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def test_tcb_client_closes_received_fd_before_parsing_invalid_json():
+    from sandbox.systemd_tcb_client import _decode_single_fd_response
+
+    read_fd, write_fd = os.pipe()
+    try:
+        with pytest.raises(UnicodeDecodeError):
+            _decode_single_fd_response(b"\xff", [_rights([read_fd])], 0)
+        _assert_closed(read_fd)
+    finally:
+        for fd in (read_fd, write_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def test_tcb_client_closes_received_fd_for_negative_enrollment_response():
+    from sandbox.systemd_tcb_client import TcbClientError, _decode_single_fd_response
+
+    read_fd, write_fd = os.pipe()
+    try:
+        with pytest.raises(TcbClientError, match="denied"):
+            _decode_single_fd_response(
+                b'{"ok":false,"error":"denied"}', [_rights([read_fd])], 0
+            )
+        _assert_closed(read_fd)
+    finally:
+        for fd in (read_fd, write_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
