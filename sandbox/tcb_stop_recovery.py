@@ -391,7 +391,7 @@ class StopRecoveryCoordinator:
             # snapshot is a separate durable WAL event so a crash between
             # JobRemoved and property capture remains recoverable but BLOCKED.
             after = self._read_properties(pin)
-            stable = self._post_properties_are_stable(after, n_restarts)
+            stable = self._post_properties_are_stable(self.identity, after, n_restarts)
             if has_post_properties:
                 _stored_job, stored_after = self._stored_stop_and_properties(entries, n_restarts)
                 if stored_after != after or not stable:
