@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import array
 import json
+import os
 import socket
+import sys
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
 from sandbox.run_envelope import RunEnvelopeIdentity
+from sandbox.fd_hygiene import close_fds, cmsg_cloexec_flag, extract_scm_rights_fds
 
 
 class TcbClientError(RuntimeError):
@@ -83,6 +86,10 @@ class SystemdTcbClient:
             if send_fd is None:
                 conn.sendall(raw_request)
             else:
+                if type(send_fd) is not int or send_fd < 0:
+                    raise ValueError("send_fd must be a non-negative exact descriptor")
+                if os.get_inheritable(send_fd):
+                    raise TcbClientError("sealed payload FD must be non-inheritable before SCM_RIGHTS transfer")
                 rights = array.array("i", [send_fd])
                 sent = conn.sendmsg(
                     [raw_request],
@@ -98,25 +105,32 @@ class SystemdTcbClient:
                 return result
             raw, ancillary, flags, _address = conn.recvmsg(
                 1024 * 1024,
-                socket.CMSG_SPACE(array.array("i", [0]).itemsize),
+                socket.CMSG_SPACE(4 * struct.calcsize("i")),
+                cmsg_cloexec_flag(),
             )
-            result = json.loads(raw.decode("utf-8", "strict"))
-            if not result.get("ok") or flags & socket.MSG_CTRUNC:
-                raise TcbClientError(result.get("detail") or result.get("error", "TCB enrollment failed"))
-            received_fd = -1
-            for level, kind, data in ancillary:
-                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-                    fds = array.array("i")
-                    fds.frombytes(data[:fds.itemsize])
-                    if fds:
-                        if received_fd >= 0:
-                            import os
-                            os.close(fds[0])
-                            raise TcbClientError("TCB returned more than one cgroup FD")
-                        received_fd = fds[0]
-            if received_fd < 0:
-                raise TcbClientError("TCB enrollment response omitted the cgroup leaf FD")
-            return result, received_fd
+            received_fds = extract_scm_rights_fds(ancillary)
+            transfer_fd = -1
+            try:
+                if flags & getattr(socket, "MSG_CTRUNC", 0):
+                    raise TcbClientError("TCB response ancillary descriptor data was truncated")
+                result = json.loads(raw.decode("utf-8", "strict"))
+                if not isinstance(result, dict) or result.get("ok") is not True:
+                    detail = (result.get("detail") or result.get("error", "TCB enrollment failed")) if isinstance(result, dict) else "invalid TCB response"
+                    raise TcbClientError(str(detail))
+                if len(received_fds) != 1:
+                    raise TcbClientError(
+                        f"TCB must return exactly one cgroup FD; received {len(received_fds)}"
+                    )
+                transfer_fd = received_fds.pop()
+                if os.get_inheritable(transfer_fd):
+                    raise TcbClientError("received cgroup FD is unexpectedly inheritable")
+                return result, transfer_fd
+            finally:
+                close_fds(received_fds)
+                # Ownership is transferred only by the successful return.
+                # If response parsing or validation raises, close the descriptor.
+                if transfer_fd >= 0 and sys.exc_info()[0] is not None:
+                    close_fds((transfer_fd,))
         finally:
             conn.close()
 
@@ -150,33 +164,38 @@ class SystemdTcbClient:
             expect_fd=True,
             send_fd=payload_fd,
         )
-        if result.get("public_key_fingerprint") != self.expected_public_key_fingerprint:
-            import os
-            os.close(leaf_fd)
-            try:
-                self.abort(
-                    RemoteTcbRun(
-                        identity=RunEnvelopeIdentity(**result["identity"]),
-                        enrollment_signature=result["enrollment_signature"],
-                        leaf_fd=-1,
-                        leaf_path=Path(result["leaf_path"]),
-                        public_key_fingerprint=result.get("public_key_fingerprint", ""),
-                        worker_uid=int(result["worker_uid"]),
-                        worker_gid=int(result["worker_gid"]),
+        try:
+            if result.get("public_key_fingerprint") != self.expected_public_key_fingerprint:
+                try:
+                    self.abort(
+                        RemoteTcbRun(
+                            identity=RunEnvelopeIdentity(**result["identity"]),
+                            enrollment_signature=result["enrollment_signature"],
+                            leaf_fd=-1,
+                            leaf_path=Path(result["leaf_path"]),
+                            public_key_fingerprint=result.get("public_key_fingerprint", ""),
+                            worker_uid=int(result["worker_uid"]),
+                            worker_gid=int(result["worker_gid"]),
+                        )
                     )
-                )
-            except Exception:
-                pass
-            raise TcbClientError("enrollment returned a public key outside the pinned trust set")
-        return RemoteTcbRun(
-            identity=RunEnvelopeIdentity(**result["identity"]),
-            enrollment_signature=result["enrollment_signature"],
-            leaf_fd=leaf_fd,
-            leaf_path=Path(result["leaf_path"]),
-            public_key_fingerprint=result["public_key_fingerprint"],
-            worker_uid=int(result["worker_uid"]),
-            worker_gid=int(result["worker_gid"]),
-        )
+                except Exception:
+                    pass
+                raise TcbClientError("enrollment returned a public key outside the pinned trust set")
+            run = RemoteTcbRun(
+                identity=RunEnvelopeIdentity(**result["identity"]),
+                enrollment_signature=result["enrollment_signature"],
+                leaf_fd=leaf_fd,
+                leaf_path=Path(result["leaf_path"]),
+                public_key_fingerprint=result["public_key_fingerprint"],
+                worker_uid=int(result["worker_uid"]),
+                worker_gid=int(result["worker_gid"]),
+            )
+            leaf_fd = -1  # Ownership transferred to RemoteTcbRun.
+            return run
+        except BaseException:
+            if leaf_fd >= 0:
+                close_fds((leaf_fd,))
+            raise
 
     def verify_prelaunch(self, run: RemoteTcbRun) -> Mapping[str, Any]:
         return self._request({
