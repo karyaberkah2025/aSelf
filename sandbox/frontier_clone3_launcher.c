@@ -164,6 +164,24 @@ int main(int argc, char **argv) {
         target_uid == (uid_t)-1 || target_gid == (gid_t)-1) return 64;
     char **child_argv = &argv[i + 1];
 
+    /* Every descriptor role must be unambiguous. FD 3 is reserved for the
+     * pinned executable in the worker and cannot be a keep-fd. */
+    int fixed_fds[] = { cgroup_fd, exec_fd, notify_fd, error_fd };
+    for (size_t a = 0; a < sizeof(fixed_fds) / sizeof(fixed_fds[0]); a++) {
+        for (size_t b = a + 1; b < sizeof(fixed_fds) / sizeof(fixed_fds[0]); b++) {
+            if (fixed_fds[a] == fixed_fds[b]) return 64;
+        }
+    }
+    for (size_t a = 0; a < keep_count; a++) {
+        if (keep[a] == 3) return 64;
+        for (size_t b = 0; b < sizeof(fixed_fds) / sizeof(fixed_fds[0]); b++) {
+            if (keep[a] == fixed_fds[b]) return 64;
+        }
+        for (size_t b = a + 1; b < keep_count; b++) {
+            if (keep[a] == keep[b]) return 64;
+        }
+    }
+
     int pidfd = -1;
     struct clone_args_v0 args;
     memset(&args, 0, sizeof(args));
@@ -207,6 +225,15 @@ int main(int argc, char **argv) {
             allow[n++] = keep[k];
         }
         close_unlisted(allow, n);
+        /* Keep the error pipe available only until execveat succeeds. On an
+         * exec failure child_fail() can still report errno; on success the
+         * untrusted worker must not inherit this supervisor-owned channel. */
+        int exec_flags = fcntl(3, F_GETFD);
+        if (exec_flags < 0 || fcntl(3, F_SETFD, exec_flags | FD_CLOEXEC) < 0)
+            child_fail(error_fd, errno);
+        int error_flags = fcntl(error_fd, F_GETFD);
+        if (error_flags < 0 || fcntl(error_fd, F_SETFD, error_flags | FD_CLOEXEC) < 0)
+            child_fail(error_fd, errno);
         (void)syscall(SYS_execveat, 3, "", child_argv, environ, AT_EMPTY_PATH);
         child_fail(error_fd, errno);
     }
