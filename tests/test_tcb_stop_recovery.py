@@ -222,6 +222,7 @@ def test_timeout_can_be_retried_without_losing_prior_wal(tmp_path):
     assert journal.verify()[1][-1].event == "STOP_JOB_FAILED"
 
     pin.error = None
+    pin.read_count = 0
     _identity, _journal, _pin, retry = setup_existing(
         tmp_path, journal, pin
     )
