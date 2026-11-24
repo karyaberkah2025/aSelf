@@ -118,169 +118,124 @@ class SystemdUnitPin:
             )
 
 
-    def start_and_wait(self, *, timeout: float | None = None) -> str:
-        """Start the pre-loaded, referenced unit and wait for its exact start job."""
+    def _job_and_wait(
+        self,
+        *,
+        method: str,
+        mode: str,
+        timeout: float | None = None,
+    ) -> str:
+        if method not in ("StartUnit", "StopUnit"):
+            raise ValueError("unsupported systemd job method")
+        if mode not in ("fail", "replace"):
+            raise ValueError("unsupported systemd job mode")
         if self._closed or not self.unit_path or not self.systemd_owner:
-            raise SystemdUnitPinError("systemd Unit reference is not live")
+            raise SystemdUnitPinError("systemd Unit observer is not live")
+
+        wait_seconds = self.timeout if timeout is None else timeout
+        if (
+            type(wait_seconds) not in (int, float)
+            or wait_seconds <= 0
+            or not float(wait_seconds) < float("inf")
+        ):
+            raise ValueError("job timeout must be a positive finite number")
+
+        self._assert_systemd_owner()
+        manager = DBusAddress(
+            MANAGER_PATH, bus_name=self.systemd_owner, interface=MANAGER_IFACE
+        )
+        bus = self._bus_address()
+        rule = MatchRule(
+            type="signal",
+            sender=self.systemd_owner,
+            interface=MANAGER_IFACE,
+            member="JobRemoved",
+            path=MANAGER_PATH,
+        )
+        rule.add_arg_condition(2, self.unit_name)
+        deadline = time.monotonic() + float(wait_seconds)
+        signals = StrictSignalDeque(capacity=32)
+
+        with self.connection.filter(rule, queue=signals):
+            self._call(bus, "AddMatch", "s", (rule.serialise(),))
+            try:
+                # systemd emits these signals only after Subscribe. The match is
+                # already installed before the side effect is requested.
+                self._call(manager, "Subscribe")
+                reply = self._call(manager, method, "ss", (self.unit_name, mode))
+                if (
+                    not reply.body
+                    or type(reply.body[0]) is not str
+                    or re.fullmatch(
+                        r"/org/freedesktop/systemd1/job/[1-9][0-9]*", reply.body[0]
+                    ) is None
+                ):
+                    raise SystemdUnitPinError(
+                        f"{method} did not return a canonical job object path"
+                    )
+                expected_job_path = reply.body[0]
+                self.last_job_path = expected_job_path
+
+                while True:
+                    if signals:
+                        message = signals.popleft()
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise SystemdUnitPinError(
+                                f"timed out waiting for matching {method} JobRemoved"
+                            )
+                        try:
+                            # Jeepney 0.9 recv_until_filtered returns and removes
+                            # the message. Its return value must be processed.
+                            message = self.connection.recv_until_filtered(
+                                signals, timeout=remaining
+                            )
+                        except TimeoutError as exc:
+                            raise SystemdUnitPinError(
+                                f"timed out waiting for matching {method} JobRemoved"
+                            ) from exc
+
+                    sender = message.header.fields.get(HeaderFields.sender)
+                    try:
+                        event = validate_job_removed(
+                            sender=sender,
+                            body=message.body,
+                            expected_sender=self.systemd_owner,
+                            expected_unit=self.unit_name,
+                            expected_job_path=expected_job_path,
+                        )
+                    except JobRemovedSignalError as exc:
+                        raise SystemdUnitPinError(str(exc)) from exc
+
+                    if event is None:
+                        continue
+
+                    self._assert_systemd_owner()
+                    self.last_job_removed = {
+                        "sender": self.systemd_owner,
+                        "job_path": event.job_path,
+                        "unit_name": event.unit_name,
+                        "result": event.result,
+                    }
+                    return event.result
+            finally:
+                try:
+                    self._call(manager, "Unsubscribe")
+                finally:
+                    self._call(bus, "RemoveMatch", "s", (rule.serialise(),))
+
+    def start_and_wait(self, *, timeout: float | None = None) -> str:
+        """Start an already LoadUnit-loaded and referenced unit; require exact job proof."""
         if not self.load_from_disk:
             raise SystemdUnitPinError(
                 "start_and_wait requires a Unit instance loaded before the start side effect"
             )
-        wait_seconds = self.timeout if timeout is None else timeout
-        if (
-            type(wait_seconds) not in (int, float)
-            or wait_seconds <= 0
-            or not float(wait_seconds) < float("inf")
-        ):
-            raise ValueError("start timeout must be a positive finite number")
-        self._assert_systemd_owner()
-        manager = DBusAddress(
-            MANAGER_PATH, bus_name=self.systemd_owner, interface=MANAGER_IFACE
-        )
-        bus = self._bus_address()
-        rule = MatchRule(
-            type="signal",
-            sender=self.systemd_owner,
-            interface=MANAGER_IFACE,
-            member="JobRemoved",
-            path=MANAGER_PATH,
-        )
-        rule.add_arg_condition(2, self.unit_name)
-        deadline = time.monotonic() + float(wait_seconds)
-        signals = StrictSignalDeque(capacity=32)
-        with self.connection.filter(rule, queue=signals):
-            self._call(bus, "AddMatch", "s", (rule.serialise(),))
-            try:
-                self._call(manager, "Subscribe")
-                # "fail" prevents this unique run ID from replacing a conflicting
-                # queued job; only this exact new start job can be accepted.
-                reply = self._call(manager, "StartUnit", "ss", (self.unit_name, "fail"))
-                if (
-                    not reply.body
-                    or type(reply.body[0]) is not str
-                    or re.fullmatch(
-                        r"/org/freedesktop/systemd1/job/[1-9][0-9]*", reply.body[0]
-                    ) is None
-                ):
-                    raise SystemdUnitPinError("StartUnit did not return a canonical job object path")
-                expected_job_path = reply.body[0]
-                while True:
-                    if signals:
-                        message = signals.popleft()
-                    else:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise SystemdUnitPinError("timed out waiting for matching job completion")
-                        try:
-                            # Jeepney 0.9 returns AND removes the next matching
-                            # message; do not ignore this return value.
-                            message = self.connection.recv_until_filtered(
-                                signals, timeout=remaining
-                            )
-                        except TimeoutError as exc:
-                            raise SystemdUnitPinError(
-                                "timed out waiting for matching job completion"
-                            ) from exc
-                    sender = message.header.fields.get(HeaderFields.sender)
-                        try:
-                            event = validate_job_removed(
-                                sender=sender,
-                                body=message.body,
-                                expected_sender=self.systemd_owner,
-                                expected_unit=self.unit_name,
-                                expected_job_path=expected_job_path,
-                            )
-                        except JobRemovedSignalError as exc:
-                            raise SystemdUnitPinError(str(exc)) from exc
-                        if event is None:
-                            continue
-                        self._assert_systemd_owner()
-                        return event.result
-
-            finally:
-                try:
-                    self._call(manager, "Unsubscribe")
-                finally:
-                    self._call(bus, "RemoveMatch", "s", (rule.serialise(),))
+        return self._job_and_wait(method="StartUnit", mode="fail", timeout=timeout)
 
     def stop_and_wait(self, *, timeout: float | None = None) -> str:
         """Stop the exact unit and require sender-pinned JobRemoved(done)."""
-        if self._closed or not self.unit_path or not self.systemd_owner:
-            raise SystemdUnitPinError("systemd Unit reference is not live")
-        wait_seconds = self.timeout if timeout is None else timeout
-        if (
-            type(wait_seconds) not in (int, float)
-            or wait_seconds <= 0
-            or not float(wait_seconds) < float("inf")
-        ):
-            raise ValueError("stop timeout must be a positive finite number")
-        self._assert_systemd_owner()
-        manager = DBusAddress(
-            MANAGER_PATH, bus_name=self.systemd_owner, interface=MANAGER_IFACE
-        )
-        bus = self._bus_address()
-        rule = MatchRule(
-            type="signal",
-            sender=self.systemd_owner,
-            interface=MANAGER_IFACE,
-            member="JobRemoved",
-            path=MANAGER_PATH,
-        )
-        rule.add_arg_condition(2, self.unit_name)
-        deadline = time.monotonic() + float(wait_seconds)
-        signals = StrictSignalDeque(capacity=32)
-        with self.connection.filter(rule, queue=signals):
-            self._call(bus, "AddMatch", "s", (rule.serialise(),))
-            try:
-                self._call(manager, "Subscribe")
-                reply = self._call(manager, "StopUnit", "ss", (self.unit_name, "replace"))
-                if (
-                    not reply.body
-                    or type(reply.body[0]) is not str
-                    or re.fullmatch(
-                        r"/org/freedesktop/systemd1/job/[1-9][0-9]*", reply.body[0]
-                    ) is None
-                ):
-                    raise SystemdUnitPinError("StopUnit did not return a canonical job object path")
-                expected_job_path = reply.body[0]
-                while True:
-                    if signals:
-                        message = signals.popleft()
-                    else:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise SystemdUnitPinError("timed out waiting for matching job completion")
-                        try:
-                            # Jeepney 0.9 returns AND removes the next matching
-                            # message; do not ignore this return value.
-                            message = self.connection.recv_until_filtered(
-                                signals, timeout=remaining
-                            )
-                        except TimeoutError as exc:
-                            raise SystemdUnitPinError(
-                                "timed out waiting for matching job completion"
-                            ) from exc
-                    sender = message.header.fields.get(HeaderFields.sender)
-                        try:
-                            event = validate_job_removed(
-                                sender=sender,
-                                body=message.body,
-                                expected_sender=self.systemd_owner,
-                                expected_unit=self.unit_name,
-                                expected_job_path=expected_job_path,
-                            )
-                        except JobRemovedSignalError as exc:
-                            raise SystemdUnitPinError(str(exc)) from exc
-                        if event is None:
-                            continue
-                        self._assert_systemd_owner()
-                        return event.result
-
-            finally:
-                try:
-                    self._call(manager, "Unsubscribe")
-                finally:
-                    self._call(bus, "RemoveMatch", "s", (rule.serialise(),))
+        return self._job_and_wait(method="StopUnit", mode="replace", timeout=timeout)
 
     def read_properties(
         self,
