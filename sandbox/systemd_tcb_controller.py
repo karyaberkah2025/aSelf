@@ -15,6 +15,7 @@ import shutil
 import stat
 import subprocess
 import time
+import secrets
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
@@ -91,6 +92,11 @@ class TcbRunHandle:
     unit_result: str = ""
     oom_kill_count: int | None = None
     finalizer_kill_attributed: bool = False
+    start_intent_record_path: Path | None = None
+    controller_nonce: str = ""
+    start_intent_sha256: str = ""
+    systemd_job_result: str = ""
+    systemd_pin: object | None = None
 
 
 class SystemdTcbController:
@@ -499,6 +505,105 @@ class SystemdTcbController:
             os.close(dir_fd)
         return target
 
+    def _persist_start_intent(
+        self,
+        *,
+        run_id: str,
+        unit_name: str,
+        policy_digest: str,
+        payload_digest: str,
+        peer_pid: int,
+        peer_uid: int,
+        peer_gid: int,
+        backend_start_time: str,
+        backend_boot_id: str,
+    ) -> tuple[Path, str, str]:
+        """Durably reserve one single-use unit name before systemd side effects.
+
+        This intent is controller-owned provenance, not a signed enrollment.
+        An orphan without a matching completed enrollment remains quarantined.
+        """
+        unit = self._unit_name(run_id)
+        if type(unit_name) is not str or unit_name != unit:
+            raise TcbBlocked("start intent unit name does not match canonical run ID")
+        if type(policy_digest) is not str or not _SHA256_RE.fullmatch(policy_digest):
+            raise TcbBlocked("start intent policy digest is malformed")
+        if type(payload_digest) is not str or not _SHA256_RE.fullmatch(payload_digest):
+            raise TcbBlocked("start intent payload digest is malformed")
+        if type(peer_pid) is not int or peer_pid <= 0:
+            raise TcbBlocked("start intent backend PID is malformed")
+        for name, value in (("peer_uid", peer_uid), ("peer_gid", peer_gid)):
+            if type(value) is not int or value < 0:
+                raise TcbBlocked(f"start intent {name} is malformed")
+        if type(backend_start_time) is not str or not backend_start_time.isdecimal():
+            raise TcbBlocked("start intent backend start time is malformed")
+        if type(backend_boot_id) is not str or not backend_boot_id:
+            raise TcbBlocked("start intent backend boot identity is malformed")
+
+        nonce = secrets.token_hex(32)
+        target = self.state_dir / f"{run_id}.start-intent.json"
+        record = {
+            "schema": "frontier-tcb-start-intent-v1",
+            "sequence": 1,
+            "run_id": run_id,
+            "unit_name": unit,
+            "controller_nonce": nonce,
+            "boot_id": self._current_boot_id(),
+            "created_unix_ns": time.time_ns(),
+            "policy_digest": policy_digest,
+            "payload_digest": payload_digest,
+            "backend_owner": {
+                "pid": peer_pid,
+                "uid": peer_uid,
+                "gid": peer_gid,
+                "process_start_time": backend_start_time,
+                "boot_id": backend_boot_id,
+            },
+        }
+        payload = json.dumps(
+            record,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        digest = hashlib.sha256(payload).hexdigest()
+        flags = (
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(target, flags, 0o400)
+        try:
+            os.fchown(fd, self.tcb_uid, self.tcb_gid)
+            os.fchmod(fd, 0o400)
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write persisting TCB start intent")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        dir_fd = os.open(
+            self.state_dir,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            dir_st = os.fstat(dir_fd)
+            if (
+                not stat.S_ISDIR(dir_st.st_mode)
+                or dir_st.st_uid != self.tcb_uid
+                or stat.S_IMODE(dir_st.st_mode) != 0o700
+            ):
+                raise TcbBlocked("TCB start intent directory identity/mode changed")
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        return target, nonce, digest
+
     def _verify_enrollment_record(self, handle: TcbRunHandle) -> bool:
         try:
             fd = os.open(
@@ -581,6 +686,17 @@ class SystemdTcbController:
             payload = inspect_sealed_payload_fd(payload_fd, policy_manifest["payload_binding"])
         except (OSError, ValueError, TypeError) as exc:
             raise TcbBlocked(f"sealed payload verification failed: {exc}") from exc
+        start_intent_path, controller_nonce, start_intent_digest = self._persist_start_intent(
+            run_id=run_id,
+            unit_name=unit,
+            policy_digest=policy_digest,
+            payload_digest=payload["payload_digest"],
+            peer_pid=peer_pid,
+            peer_uid=peer_uid,
+            peer_gid=peer_gid,
+            backend_start_time=str(owner["process_start_time"]),
+            backend_boot_id=str(owner["boot_id"]),
+        )
         # Use a root-installed template unit, not StartTransientUnit.
         # systemd's StartTransientUnit polkit check does not reliably include
         # unit/verb details, so it cannot be narrowly authorized by our rule.
@@ -697,6 +813,9 @@ class SystemdTcbController:
                 closure_premise_verified=self._verify_worker_dac_containment(
                     parent_path, root_path, leaf_path
                 ),
+                start_intent_record_path=start_intent_path,
+                controller_nonce=controller_nonce,
+                start_intent_sha256=start_intent_digest,
             )
             if not handle.closure_premise_verified:
                 raise TcbBlocked(

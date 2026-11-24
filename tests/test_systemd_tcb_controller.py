@@ -464,3 +464,80 @@ def test_tcb_and_backend_default_resource_limits_are_aligned():
     assert tcb_limits.tasks_max == backend_limits.pids_max
     assert tcb_limits.memory_max_bytes == backend_limits.memory_max_bytes
     assert tcb_limits.cpu_quota_percent == 100
+
+
+def test_start_intent_is_durable_single_use_and_binds_backend(tmp_path):
+    import hashlib
+    import json
+    import stat
+
+    controller = object.__new__(SystemdTcbController)
+    controller.state_dir = tmp_path
+    controller.tcb_uid = os.getuid()
+    controller.tcb_gid = os.getgid()
+    controller._current_boot_id = lambda: "11111111-2222-3333-4444-555555555555"
+
+    run_id = "run-" + "a" * 24
+    policy_digest = "1" * 64
+    payload_digest = "2" * 64
+    path, nonce, digest = controller._persist_start_intent(
+        run_id=run_id,
+        unit_name=controller._unit_name(run_id),
+        policy_digest=policy_digest,
+        payload_digest=payload_digest,
+        peer_pid=123,
+        peer_uid=1001,
+        peer_gid=1001,
+        backend_start_time="456",
+        backend_boot_id="11111111-2222-3333-4444-555555555555",
+    )
+
+    raw = path.read_bytes()
+    record = json.loads(raw)
+    st = path.stat(follow_symlinks=False)
+    assert stat.S_ISREG(st.st_mode)
+    assert st.st_uid == controller.tcb_uid
+    assert stat.S_IMODE(st.st_mode) == 0o400
+    assert record["schema"] == "frontier-tcb-start-intent-v1"
+    assert record["sequence"] == 1
+    assert record["run_id"] == run_id
+    assert record["unit_name"] == controller._unit_name(run_id)
+    assert record["controller_nonce"] == nonce
+    assert len(nonce) == 64
+    assert record["policy_digest"] == policy_digest
+    assert record["payload_digest"] == payload_digest
+    assert record["backend_owner"]["pid"] == 123
+    assert hashlib.sha256(raw).hexdigest() == digest
+
+    with pytest.raises(FileExistsError):
+        controller._persist_start_intent(
+            run_id=run_id,
+            unit_name=controller._unit_name(run_id),
+            policy_digest=policy_digest,
+            payload_digest=payload_digest,
+            peer_pid=123,
+            peer_uid=1001,
+            peer_gid=1001,
+            backend_start_time="456",
+            backend_boot_id="11111111-2222-3333-4444-555555555555",
+        )
+
+
+def test_start_intent_rejects_mismatched_unit_name(tmp_path):
+    controller = object.__new__(SystemdTcbController)
+    controller.state_dir = tmp_path
+    controller.tcb_uid = os.getuid()
+    controller.tcb_gid = os.getgid()
+    controller._current_boot_id = lambda: "11111111-2222-3333-4444-555555555555"
+    with pytest.raises(Exception, match="canonical run ID"):
+        controller._persist_start_intent(
+            run_id="run-" + "a" * 24,
+            unit_name="attacker.service",
+            policy_digest="1" * 64,
+            payload_digest="2" * 64,
+            peer_pid=123,
+            peer_uid=1001,
+            peer_gid=1001,
+            backend_start_time="456",
+            backend_boot_id="11111111-2222-3333-4444-555555555555",
+        )
