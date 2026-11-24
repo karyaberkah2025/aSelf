@@ -1624,6 +1624,7 @@ class SystemdTcbController:
                 "run_start_intent": run_start_body,
                 "start_intent_sha256": handle.start_intent_sha256,
                 "controller_nonce": handle.controller_nonce,
+                "oom_kill_count_before": oom_before,
             },
             timeout_seconds=float(timeout_seconds),
         )
@@ -1651,11 +1652,7 @@ class SystemdTcbController:
         handle.n_restarts = StopRecoveryCoordinator._restart_count(
             result.post_properties.get("NRestarts")
         )
-        handle.pre_stop_n_restarts = (
-            handle.pre_stop_n_restarts
-            if handle.pre_stop_n_restarts is not None
-            else handle.n_restarts
-        )
+        handle.pre_stop_n_restarts = result.pre_stop_n_restarts
         handle.unit_result = str(result.post_properties.get("Result") or "")
 
         oom_after = self._read_oom_kill_count(handle)
