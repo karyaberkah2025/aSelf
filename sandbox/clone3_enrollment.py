@@ -18,7 +18,9 @@ import signal
 import stat
 from dataclasses import dataclass
 from typing import Mapping, Sequence
-\nfrom sandbox.fd_hygiene import close_fds, cmsg_cloexec_flag, extract_scm_rights_fds\n
+
+from sandbox.fd_hygiene import close_fds, cmsg_cloexec_flag, extract_scm_rights_fds
+
 
 _CLONE_PIDFD = 0x00001000
 _CLONE_INTO_CGROUP = 0x200000000
