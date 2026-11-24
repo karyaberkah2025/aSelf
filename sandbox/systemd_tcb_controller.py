@@ -1551,54 +1551,128 @@ class SystemdTcbController:
         handle = self._runs.get(identity.run_id)
         if handle is None or handle.identity != identity:
             raise TcbBlocked("run identity is not owned by this TCB process")
-        live_invocation = self._show(identity.unit_name, "InvocationID", check=False)
-        live_control_group = self._show(identity.unit_name, "ControlGroup", check=False)
-        if live_invocation != identity.invocation_id or live_control_group != identity.control_group:
-            raise TcbBlocked("systemd unit name was reused or InvocationID/ControlGroup changed")
-        if not handle.root_pin.matches_current_path():
+        if (
+            type(timeout_seconds) not in (int, float)
+            or timeout_seconds <= 0
+            or not float(timeout_seconds) < float("inf")
+        ):
+            raise ValueError("stop timeout must be finite and positive")
+
+        # The durable file and independent anchor must agree before any StopUnit.
+        _intent_record, run_start_body = self._verify_start_intent_for_identity(
+            identity, handle.start_intent_sha256, handle.controller_nonce
+        )
+        journal = self._stop_journal(identity.run_id)
+        head, entries = journal.verify()
+        if not entries or entries[0].event != "RUN_START_INTENT":
+            raise TcbBlocked("anchored RUN_START_INTENT is missing before StopUnit")
+        has_done = any(entry.event == "STOP_JOB_DONE" for entry in entries)
+        if not has_done and not handle.root_pin.matches_current_path():
             raise TcbBlocked("pinned unit cgroup root no longer matches its enrolled path")
-        # Re-check signed unit properties and live cgroup controls immediately
-        # before stopping. Drift is attested as incomplete, but the exact
-        # enrolled unit is still stopped to contain the worker.
-        try:
-            pre_stop_policy = self.verify_prelaunch_policy(handle)
-            if pre_stop_policy.get("verified") is not True:
+        if has_done:
+            root_path_state = self._cgroup_path_state(handle)
+            if root_path_state in {"other", "unknown"}:
+                raise TcbBlocked("recovered cgroup path identity is ambiguous after StopUnit")
+        else:
+            try:
+                pre_stop_policy = self.verify_prelaunch_policy(handle)
+                if pre_stop_policy.get("verified") is not True:
+                    handle.resource_policy_verified = False
+            except Exception:
                 handle.resource_policy_verified = False
-        except Exception:
-            handle.resource_policy_verified = False
-            handle.leaf_policy_verified = False
-        # Snapshot OOM attribution while the pinned cgroup root is still
-        # addressable. OOMPolicy=kill may have killed the worker before this
-        # finalizer; never credit that death to the TCB stop operation.
+                handle.leaf_policy_verified = False
+
+        if not handle.cgroup_proof_fds and handle.root_pin.matches_current_path():
+            self._pin_cgroup_proof_files(handle)
+        if not handle.cgroup_proof_fds:
+            raise TcbBlocked("pinned cgroup proof descriptors are unavailable")
+
         oom_before = self._read_oom_kill_count(handle)
         restart_before = self._show(identity.unit_name, "Restart", check=False)
-        if restart_before != "no":
+        if not has_done and restart_before != "no":
             handle.resource_policy_verified = False
-        # The TCB does not receive cgroupfs write authority. systemd's
-        # KillMode=control-group is the delegated whole-subtree termination
-        # primitive; the pinned root removal below is the kernel-backed proof.
-        self._run([self.systemctl, "stop", identity.unit_name], check=True, timeout=timeout_seconds + 5.0)
-        post_invocation = self._show(identity.unit_name, "InvocationID", check=False)
-        post_control_group = self._show(identity.unit_name, "ControlGroup", check=False)
-        if post_invocation != identity.invocation_id:
-            raise TcbBlocked("unit InvocationID is unavailable or changed during StopUnit")
-        if post_control_group != identity.control_group:
-            raise TcbBlocked("unit ControlGroup is unavailable or changed during StopUnit")
-        handle.post_invocation_id = post_invocation
-        handle.restart_policy = self._show(identity.unit_name, "Restart", check=False)
-        restarts_raw = self._show(identity.unit_name, "NRestarts", check=False)
-        handle.n_restarts = (
-            int(restarts_raw, 10) if restarts_raw.isdecimal() else None
+
+        try:
+            from sandbox.systemd_unit_pin import SystemdUnitPin
+        except Exception as exc:
+            raise TcbBlocked("real Jeepney/SystemdUnitPin is required for StopUnit") from exc
+
+        def unit_pin_factory(unit_name: str, *, timeout: float):
+            current = handle.systemd_pin
+            if current is not None and getattr(current, "_closed", False) is False:
+                return current
+            pending = self._pending_unit_pins.pop(identity.run_id, None)
+            if pending is not None and getattr(pending, "_closed", False) is False:
+                handle.systemd_pin = pending
+                return pending
+            pin = SystemdUnitPin(
+                unit_name, timeout=timeout, hold_ref=True
+            )
+            handle.systemd_pin = pin
+            return pin
+
+        coordinator = StopRecoveryCoordinator(
+            identity=identity,
+            journal=journal,
+            unit_pin_factory=unit_pin_factory,
+            cgroup_reader=lambda: self._read_cgroup_proof_snapshot(handle),
+            path_reader=lambda: self._cgroup_path_state(handle),
+            unit_is_loaded=SystemdUnitPin.is_loaded,
+            pre_stop_provenance={
+                "run_start_intent": run_start_body,
+                "start_intent_sha256": handle.start_intent_sha256,
+                "controller_nonce": handle.controller_nonce,
+            },
+            timeout_seconds=float(timeout_seconds),
         )
-        handle.unit_result = self._show(identity.unit_name, "Result", check=False)
+        try:
+            result = coordinator.execute()
+        except StopRecoveryBlocked as exc:
+            # Preserve the exact UnitPin on recoverable StopUnit timeouts and
+            # response loss. The anchored WAL remains the authoritative state.
+            if handle.systemd_pin is not None:
+                self._pending_unit_pins[identity.run_id] = handle.systemd_pin
+            raise TcbBlocked(f"StopUnit recovery is blocked: {exc}") from exc
+        except JournalIntegrityError as exc:
+            raise TcbBlocked(f"stop WAL verification failed: {exc}") from exc
+
+        handle.systemd_pin = result.unit_pin
+        handle.systemd_job_result = result.job_result
+        handle.termination_mode = result.mode
+        handle.stop_wal_sequence = result.wal_sequence
+        handle.stop_wal_digest = result.wal_digest
+        handle.post_invocation_id = str(result.post_properties.get("InvocationID") or "")
+        handle.post_control_group = str(result.post_properties.get("ControlGroup") or "")
+        handle.post_active_state = str(result.post_properties.get("ActiveState") or "")
+        handle.post_sub_state = str(result.post_properties.get("SubState") or "")
+        handle.restart_policy = str(result.post_properties.get("Restart") or "")
+        handle.n_restarts = StopRecoveryCoordinator._restart_count(
+            result.post_properties.get("NRestarts")
+        )
+        handle.pre_stop_n_restarts = (
+            handle.pre_stop_n_restarts
+            if handle.pre_stop_n_restarts is not None
+            else handle.n_restarts
+        )
+        handle.unit_result = str(result.post_properties.get("Result") or "")
+
         oom_after = self._read_oom_kill_count(handle)
-        known_oom_counts = [value for value in (oom_before, oom_after) if value is not None]
+        known_oom_counts = [
+            value for value in (oom_before, oom_after) if value is not None
+        ]
         handle.oom_kill_count = max(known_oom_counts) if known_oom_counts else None
         handle.finalizer_kill_attributed = (
             handle.oom_kill_count == 0
             and handle.unit_result == "signal"
         )
-        if handle.restart_policy != "no" or handle.n_restarts != 0:
+        if (
+            handle.restart_policy != "no"
+            or handle.n_restarts is None
+            or (
+                handle.pre_stop_n_restarts is not None
+                and handle.n_restarts != handle.pre_stop_n_restarts
+            )
+        ):
             handle.resource_policy_verified = False
 
     def observe_after_stop(self, identity: RunEnvelopeIdentity) -> RunEnvelopeObservation:
