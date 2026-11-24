@@ -4,7 +4,7 @@ Repository: `karyaberkah2025/aSelf` (private)
 Target branch: `security/sandbox-hardening-2026-11-25` (current review candidate)
 Integration source branch at audit: `integration/source-reconciliation-2026-11-23`
 Integration HEAD at audit: `53ae702cf2179561c49db736640b1ab5b8977dbb`
-Security branch HEAD before this documentation refresh: `1e76c03c704a1710432a8d0e9e2d294bfd4a2b1e`
+Security branch HEAD before final audit refresh: `c75d3ddcb76270a18f9d162769176b0519e45df6`
 Main HEAD at audit: `f1ee0fa975531f7044e6805f8c71c95ff5b88f8a`
 GitHub Actions: **NOT RUN**. No workflow dispatch or workflow execution was requested or started.
 
