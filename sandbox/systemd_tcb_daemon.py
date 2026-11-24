@@ -150,13 +150,8 @@ class SystemdTcbDaemon:
             conn, timeout_seconds=self.request_timeout_seconds
         )
         try:
-            if flags & getattr(socket, "MSG_CTRUNC", 0):
-                raise ValueError("request ancillary descriptor data was truncated")
-            for level, kind, data in ancillary:
-                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-                    values = array.array("i")
-                    values.frombytes(data[: len(data) - (len(data) % values.itemsize)])
-                    received_fds.extend(values.tolist())
+            if not packet:
+                return
             request = json.loads(packet.decode("utf-8", "strict"))
             op = request.get("op")
             if op == "ping":
