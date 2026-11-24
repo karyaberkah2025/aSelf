@@ -375,6 +375,52 @@ def evaluate_run_envelope(
 ) -> RunEnvelopeVerdict:
     """Evaluate closure criteria, but remain INCOMPLETE until TCB attestation is authenticated."""
     identity.validate()
+    stop_wal_verified = (
+        observation.stop_wal_verified is True
+        and observation.stop_job_done is True
+        and observation.post_stop_properties_verified is True
+        and observation.cgroup_snapshot_verified is True
+    )
+    direct_empty = (
+        observation.termination_mode == "DIRECT"
+        and observation.populated is False
+        and observation.process_enumeration_complete is True
+        and observation.process_set_empty is True
+        and observation.cgroup_snapshot_verified is True
+    )
+    verified_gc = (
+        observation.termination_mode == "VERIFIED_GC"
+        and observation.unit_gc_verified is True
+        and observation.cgroup_root_removed is True
+    )
+    # A blank InvocationID/ControlGroup after Stop is not itself proof. It is
+    # accepted only when the independent anchor verifies the prior immutable
+    # run identity, exact StopUnit JobRemoved(done), and stable post-stop
+    # properties, plus direct cgroup-empty evidence or exact Unit GC evidence.
+    invocation_after_stop_matches = (
+        observation.invocation_id_current == identity.invocation_id
+        or (
+            observation.invocation_id_current == ""
+            and stop_wal_verified
+            and (direct_empty or verified_gc)
+        )
+    )
+    control_group_after_stop_matches = (
+        observation.control_group_current == identity.control_group
+        or (
+            observation.control_group_current == ""
+            and stop_wal_verified
+            and (direct_empty or verified_gc)
+        )
+    )
+    root_cleanup_proven = (
+        observation.cgroup_root_removed is True
+        or direct_empty
+    )
+    subtree_cleanup_proven = (
+        observation.subtree_removal_evidence_verified is True
+        or direct_empty
+    )
     checks = {
         "unit_name_matches": observation.unit_name == identity.unit_name,
         "invocation_id_matches": observation.invocation_id == identity.invocation_id,
@@ -394,28 +440,31 @@ def evaluate_run_envelope(
         "tcb_authority_present": observation.tcb_authority_present is True,
         "unit_inactive": observation.active_state == "inactive",
         "unit_dead": observation.sub_state == "dead",
-        # cgroup.events: populated is recursive, but a final read may race
-        # systemd's removal of the unit cgroup. A pre-pinned root entry that is
-        # subsequently removed from the same pinned parent is also evidence:
-        # cgroup-v2 permits removal only after the cgroup has no live processes
-        # and no child cgroups. Never infer this from a fresh pathname ENOENT.
         "envelope_empty": (
             observation.populated is False
-            or (observation.populated is None and observation.cgroup_root_removed is True)
+            or (
+                observation.populated is None
+                and observation.cgroup_root_removed is True
+                and verified_gc
+            )
         ),
         "subtree_kill_requested": observation.subtree_kill_requested is True,
-        "cgroup_root_removed": observation.cgroup_root_removed is True,
+        "cgroup_cleanup_proven": root_cleanup_proven,
         "cgroup_root_identity_verified": observation.cgroup_root_identity_verified is True,
-        "subtree_removal_evidence_verified": (
-            observation.subtree_removal_evidence_verified is True
-        ),
+        "subtree_removal_evidence_verified": subtree_cleanup_proven,
         "process_enumeration_complete": observation.process_enumeration_complete is True,
         "process_set_empty": observation.process_set_empty is True,
         "resource_policy_verified": observation.resource_policy_verified is True,
         "confinement_policy_preserved": observation.confinement_policy_preserved is True,
         "observer_authoritative": observation.observer_authoritative is True,
         "dac_containment_verified": observation.dac_containment_verified is True,
-        "invocation_id_current_matches": observation.invocation_id_current == identity.invocation_id,
+        "stop_wal_verified": stop_wal_verified,
+        "stop_job_done": observation.stop_job_done is True,
+        "post_stop_properties_verified": observation.post_stop_properties_verified is True,
+        "cgroup_snapshot_verified": observation.cgroup_snapshot_verified is True,
+        "unit_gc_verified_or_direct_empty": (verified_gc or direct_empty),
+        "invocation_id_current_matches": invocation_after_stop_matches,
+        "control_group_current_matches": control_group_after_stop_matches,
         "restart_disabled": observation.restart_policy == "no",
         "restart_count_zero": observation.n_restarts == 0,
         "unit_result_recorded": bool(observation.unit_result),
