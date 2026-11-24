@@ -192,15 +192,129 @@ class StopRecoveryCoordinator:
             type(properties.get("Result")) is str and bool(properties.get("Result")),
         ))
 
+    def _stored_stop_and_properties(
+        self, entries: tuple[object, ...], n_restarts: int
+    ) -> tuple[dict[str, str], dict[str, object]]:
+        job_entries = [entry for entry in entries if entry.event == "STOP_JOB_DONE"]
+        property_entries = [entry for entry in entries if entry.event == "POST_STOP_PROPERTIES"]
+        if not job_entries or not property_entries:
+            raise StopRecoveryBlocked(
+                "anchored StopUnit completion or post-stop property snapshot is missing"
+            )
+        job_body = dict(job_entries[-1].body)
+        if (
+            type(job_body.get("sender")) is not str
+            or not job_body["sender"].startswith(":")
+            or type(job_body.get("job_path")) is not str
+            or _JOB_PATH_RE.fullmatch(job_body["job_path"]) is None
+            or job_body.get("unit_name") != self.identity.unit_name
+            or job_body.get("result") != "done"
+        ):
+            raise StopRecoveryBlocked("anchored StopUnit completion record is malformed")
+        property_body = dict(property_entries[-1].body)
+        properties = property_body.get("properties")
+        if (
+            property_body.get("job_path") != job_body["job_path"]
+            or property_body.get("stable") is not True
+            or property_body.get("pre_stop_n_restarts") != n_restarts
+            or not isinstance(properties, Mapping)
+            or not self._post_properties_are_stable(properties, n_restarts)
+        ):
+            raise StopRecoveryBlocked("anchored post-stop properties are incomplete or inconsistent")
+        return job_body, dict(properties)
+
+    def _verify_wal_identity(self, entries: tuple[object, ...]) -> int:
+        if not entries or entries[0].event != "RUN_START_INTENT":
+            raise StopRecoveryBlocked("anchored RUN_START_INTENT is missing")
+        expected_start = self.provenance.get("run_start_intent")
+        if not isinstance(expected_start, Mapping) or dict(entries[0].body) != dict(expected_start):
+            raise StopRecoveryBlocked("WAL RUN_START_INTENT does not match durable start intent")
+        stop_entries = entries[1:]
+        if not stop_entries or stop_entries[0].event != "STOP_INTENT":
+            raise StopRecoveryBlocked("anchored STOP_INTENT is missing")
+        stop_body = dict(stop_entries[0].body)
+        n_restarts = self._restart_count(stop_body.get("n_restarts"))
+        if n_restarts is None or stop_body != self._identity_body(n_restarts):
+            raise StopRecoveryBlocked("WAL STOP_INTENT does not bind the enrolled identity")
+        return n_restarts
+
     def execute(self) -> StopRecoveryResult:
         pin = None
-        head, entries = self.journal.verify()
-        had_prior_wal = any(entry.event in {
-            "STOP_INTENT", "STOP_RETRY_INTENT", "STOP_JOB_FAILED",
-            "STOP_JOB_DONE", "CLEANUP_VERIFIED", "UNIT_GC_VERIFIED",
-        } for entry in entries)
-        has_done = any(entry.event == "STOP_JOB_DONE" for entry in entries)
         try:
+            head, entries = self.journal.verify()
+            if not entries or entries[0].event != "RUN_START_INTENT":
+                raise StopRecoveryBlocked("anchored RUN_START_INTENT is missing")
+            expected_start = self.provenance.get("run_start_intent")
+            if not isinstance(expected_start, Mapping) or dict(entries[0].body) != dict(expected_start):
+                raise StopRecoveryBlocked("WAL RUN_START_INTENT does not match durable start intent")
+
+            has_done = any(entry.event == "STOP_JOB_DONE" for entry in entries)
+            has_post_properties = any(
+                entry.event == "POST_STOP_PROPERTIES" for entry in entries
+            )
+
+            # Recovery after a TCB restart may find that systemd already garbage
+            # collected the Unit object. Only an exact NoSuchUnit result, a
+            # previously anchored JobRemoved(done), a stable post-stop property
+            # snapshot, a missing cgroup path, and matching pinned parent identity
+            # permit this route. Timeout/AccessDenied/bus loss must never enter it.
+            if has_done:
+                try:
+                    loaded = self.unit_is_loaded(self.identity.unit_name)
+                except Exception as exc:
+                    raise StopRecoveryBlocked(
+                        "fresh Unit existence observation is unavailable"
+                    ) from exc
+                if loaded is False:
+                    n_restarts = self._verify_wal_identity(entries)
+                    job, after = self._stored_stop_and_properties(entries, n_restarts)
+                    snapshot = dict(self.cgroup_reader())
+                    path_state = self.path_reader()
+                    identity_ok = all((
+                        snapshot.get("root_dev") == self.identity.cgroup_dev,
+                        snapshot.get("root_ino") == self.identity.cgroup_ino,
+                        snapshot.get("parent_dev") == self.identity.parent_dev,
+                        snapshot.get("parent_ino") == self.identity.parent_ino,
+                    ))
+                    if (
+                        not identity_ok
+                        or snapshot.get("state") != "dead"
+                        or path_state != "absent"
+                    ):
+                        raise StopRecoveryBlocked(
+                            "NoSuchUnit is not accompanied by matching cgroup removal evidence"
+                        )
+                    latest = entries[-1].event
+                    if latest != "UNIT_GC_VERIFIED":
+                        if latest != "CLEANUP_VERIFIED":
+                            head = self.journal.append(
+                                "CLEANUP_VERIFIED",
+                                {
+                                    "mode": "VERIFIED_GC_RECOVERY",
+                                    "cgroup_state": "dead",
+                                    "path_state": "absent",
+                                    "root_dev": self.identity.cgroup_dev,
+                                    "root_ino": self.identity.cgroup_ino,
+                                    "job_path": job["job_path"],
+                                },
+                            )
+                            head, entries = self.journal.verify()
+                        head = self.journal.append(
+                            "UNIT_GC_VERIFIED",
+                            {
+                                "unit_name": self.identity.unit_name,
+                                "nosuchunit": True,
+                                "job_path": job["job_path"],
+                            },
+                        )
+                        head, _ = self.journal.verify()
+                    return StopRecoveryResult(
+                        "VERIFIED_GC", "done", after, snapshot,
+                        head.sequence, head.digest, None,
+                    )
+                if loaded is not True:
+                    raise StopRecoveryBlocked("Unit existence observation returned a non-boolean result")
+
             pin = self.unit_pin_factory(
                 self.identity.unit_name, timeout=self.timeout_seconds + 5.0
             )
@@ -215,20 +329,37 @@ class StopRecoveryCoordinator:
                 or before.get("ControlGroup") not in (self.identity.control_group, "")
             ):
                 raise StopRecoveryBlocked("recovered pinned InvocationID/ControlGroup mismatch")
-            head, entries, n_restarts = self._journal_state(before)
+
+            head, entries = self.journal.verify()
+            n_restarts = self._verify_wal_identity(entries)
+            had_prior_stop_wal = any(
+                entry.event in {
+                    "STOP_INTENT", "STOP_RETRY_INTENT", "STOP_JOB_FAILED",
+                    "STOP_JOB_DONE", "POST_STOP_PROPERTIES",
+                    "CLEANUP_VERIFIED", "UNIT_GC_VERIFIED",
+                }
+                for entry in entries
+            )
 
             if not has_done:
-                if had_prior_wal:
+                if had_prior_stop_wal:
                     head = self.journal.append(
                         "STOP_RETRY_INTENT",
-                        {"attempt_after_sequence": head.sequence, "reason": "recovery_or_retry"},
+                        {
+                            "attempt_after_sequence": head.sequence,
+                            "reason": "recovery_or_retry",
+                        },
                     )
                 try:
                     result = pin.stop_and_wait(timeout=self.timeout_seconds + 5.0)
                     if result != "done":
                         raise StopRecoveryBlocked(f"StopUnit result was not done: {result!r}")
                     job = self._validate_job_done(pin)
+                    head = self.journal.append("STOP_JOB_DONE", job)
+                    head, entries = self.journal.verify()
                 except Exception as exc:
+                    # Do not record a JobRemoved success for sender, job-path,
+                    # unit, result, timeout, permission, or bus errors.
                     try:
                         self.journal.append(
                             "STOP_JOB_FAILED",
@@ -236,24 +367,43 @@ class StopRecoveryCoordinator:
                         )
                     except JournalIntegrityError as wal_exc:
                         raise StopRecoveryBlocked(
-                            "StopUnit failed and WAL failure could not be anchored"
+                            "StopUnit failed and failure WAL could not be anchored"
                         ) from wal_exc
                     raise StopRecoveryBlocked(
                         "StopUnit completion was not positively observed"
                     ) from exc
-                head = self.journal.append("STOP_JOB_DONE", job)
-                head, entries = self.journal.verify()
             else:
                 job_entries = [entry for entry in entries if entry.event == "STOP_JOB_DONE"]
                 if not job_entries or job_entries[-1].body.get("result") != "done":
                     raise StopRecoveryBlocked("anchored StopUnit completion event is malformed")
                 job = dict(job_entries[-1].body)
 
+            # Snapshot Unit properties while the Unit.Ref is still held. The
+            # snapshot is a separate durable WAL event so a crash between
+            # JobRemoved and property capture remains recoverable but BLOCKED.
             after = self._read_properties(pin)
-            if not self._post_properties_are_stable(after, n_restarts):
-                raise StopRecoveryBlocked(
-                    "post-stop unit identity/state/restart counters are incomplete"
+            stable = self._post_properties_are_stable(after, n_restarts)
+            if has_post_properties:
+                _stored_job, stored_after = self._stored_stop_and_properties(entries, n_restarts)
+                if stored_after != after or not stable:
+                    raise StopRecoveryBlocked(
+                        "live post-stop properties differ from the anchored snapshot"
+                    )
+            else:
+                if not stable:
+                    raise StopRecoveryBlocked(
+                        "post-stop unit identity/state/restart counters are incomplete"
+                    )
+                head = self.journal.append(
+                    "POST_STOP_PROPERTIES",
+                    {
+                        "job_path": job["job_path"],
+                        "pre_stop_n_restarts": n_restarts,
+                        "stable": True,
+                        "properties": after,
+                    },
                 )
+                head, entries = self.journal.verify()
 
             deadline = self.clock() + self.timeout_seconds
             snapshot: Mapping[str, object] = {}
@@ -282,6 +432,7 @@ class StopRecoveryCoordinator:
                     path_state == "absent",
                 ))
                 if direct_empty:
+                    head, entries = self.journal.verify()
                     if entries[-1].event not in {"CLEANUP_VERIFIED", "UNIT_GC_VERIFIED"}:
                         head = self.journal.append(
                             "CLEANUP_VERIFIED",
@@ -311,7 +462,8 @@ class StopRecoveryCoordinator:
                         raise StopRecoveryBlocked(
                             "systemd Unit was not proven garbage-collected"
                         )
-                    if entries[-1].event not in {"CLEANUP_VERIFIED", "UNIT_GC_VERIFIED"}:
+                    head, entries = self.journal.verify()
+                    if entries[-1].event != "CLEANUP_VERIFIED" and entries[-1].event != "UNIT_GC_VERIFIED":
                         head = self.journal.append(
                             "CLEANUP_VERIFIED",
                             {
@@ -327,7 +479,11 @@ class StopRecoveryCoordinator:
                     if entries[-1].event != "UNIT_GC_VERIFIED":
                         head = self.journal.append(
                             "UNIT_GC_VERIFIED",
-                            {"unit_name": self.identity.unit_name, "nosuchunit": True},
+                            {
+                                "unit_name": self.identity.unit_name,
+                                "nosuchunit": True,
+                                "job_path": job["job_path"],
+                            },
                         )
                     return StopRecoveryResult(
                         "VERIFIED_GC", "done", after, snapshot,
