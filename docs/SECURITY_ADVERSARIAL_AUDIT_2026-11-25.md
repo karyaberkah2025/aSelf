@@ -73,7 +73,20 @@ The complete 44-file reconciliation candidate is now preserved in this repositor
 - The patch is now applied to the isolated security branch in concern-level commits; the original monolithic patch remains as provenance. The controller file was reconstructed against the frozen source base and then integrated with the UnitPin implementation. Manual socket/FD changes were layered separately.
 - The integration branch itself remains at `53ae702...`; the security branch is the complete review candidate. Do not confuse the two branches.
 
-## 5. Adjudication of Claude and Qwen
+## 5. Historical source and attack-reproduction references
+
+The previous work was checked in the old private repositories as read-only context. The old `aSELF-` RT90 branch is not the new `karyaberkah2025/aSelf` repository and is not the integration target.
+
+- Old RT90 source: `endoweers-dotcom/aSELF-`, branch `engineering/rt90-aeda-kill-closure-2026-11-22`, commit `46d70f2ecd70ca17333926235b58449089773fdc`.
+- RT2-02 sibling-cgroup migration reproduction: [Actions run 44784974364](https://github.com/endoweers-dotcom/aSELF-/actions/runs/44784974364).
+- RT-75 process-group escape reproduction: [Actions run 44999220852](https://github.com/endoweers-dotcom/dongOw/actions/runs/44999220852).
+- RT90 InvocationID-after-stop failure: [Actions run 45091386168](https://github.com/endoweers-dotcom/aSELF-/actions/runs/45091386168).
+- TCB hardening prototype and model-only/blocked matrix: [Actions run 45100918947](https://github.com/endoweers-dotcom/dongOw/actions/runs/45100918947).
+- Historical draft PRs: [dongOw PR #1](https://github.com/endoweers-dotcom/dongOw/pull/1) and [dongOw PR #2](https://github.com/endoweers-dotcom/dongOw/pull/2).
+
+These are historical attack reproductions and prior model/runtime evidence only. They are not evidence that the new security branch passes. The full owner-supplied reviewer texts are preserved at `review-artifacts/CLAUDE_QWEN_ADVERSARIAL_REVIEW_2026-11-25.md`; raw local test output is preserved at `review-artifacts/FRONTIER_SECURITY_EVIDENCE_2026-11-25.md`.
+
+## 6. Adjudication of Claude and Qwen
 
 | Finding | Disposition |
 |---|---|
@@ -95,7 +108,7 @@ The complete 44-file reconciliation candidate is now preserved in this repositor
 | Claude: orphan default kill | REJECTED as unsafe without proof of ownership. Quarantine is safer when the controller cannot prove it created the exact unit. |
 | Claude: run systemd probe before controller integration | PARTIAL ACCEPTANCE. Systemd behavior probes are valuable and should precede final lifecycle design, but the current probe is manually gated and forbids GitHub Actions. Run only in a disposable Ubuntu 24.04/systemd255 VM with explicit Owner approval. |
 
-## 6. Security findings still open
+## 7. Security findings still open
 
 ### P0 — before full qualification
 1. Qualify the now-integrated `SystemdUnitPin` StartUnit/StopUnit path on real systemd 255: fast exit, unit reuse/ABA, manager restart, lost reply, timeout, AccessDenied, and sender spoof controls.
@@ -113,7 +126,7 @@ The complete 44-file reconciliation candidate is now preserved in this repositor
 5. Add an external anti-rollback anchor if the threat model includes TCB UID or host-root state tampering.
 6. Enable repository branch protection and required reviews/status checks.
 
-## 7. Safe recovery policy
+## 8. Safe recovery policy
 
 Never kill an orphan solely because its name has the FRONTIER prefix. Never adopt it solely because a backend PID exists. The recovery decision must bind:
 - canonical run ID and single-use unit lease;
@@ -126,6 +139,6 @@ Never kill an orphan solely because its name has the FRONTIER prefix. Never adop
 
 If any required link is absent, stale, malformed, or unavailable, quarantine and retain evidence. A cleanup action is permitted only when the TCB proves the exact resource belongs to that run. Until a unit-observable controller nonce is implemented and tested, a missing or ambiguous nonce link must not be treated as proof; quarantine remains the safe default.
 
-## 8. Qualification status
+## 9. Qualification status
 
 **NOT READY for overall test / merge / production.** The security branch now contains the 44-path RT90 candidate and concern-level hardening commits, and the collection baseline is frozen at 502 node IDs. Local unit/contract evidence is materially stronger, but it does not prove systemd255 lifecycle behavior, AppArmor transition, polkit, cgroup delegation, migration denial, or full cleanup. Critical D-Bus tests are still skipped, Pyflakes is blocked, and the full strict runtime suite has not run. GitHub Actions remain intentionally unrun. Next step: run the guarded probe and full negative/positive control matrix only in a disposable Ubuntu 24.04/systemd255 VM after Owner authorization; then rerun RT-75 and RT2-02 against this exact branch.
