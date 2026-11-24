@@ -1,0 +1,110 @@
+# FRONTIER — Raw Local Security Evidence
+Date: 2026-11-25
+Branch under review: `security/sandbox-hardening-2026-11-25`
+Environment: Python 3.13.5, pytest 9.0.2, Linux x86_64
+GitHub Actions: NOT RUN
+
+## 1. Focused adversarial tests
+SHA-256: `41b6b87a4c971ebb0a77ac6de8ec980e92fa41dfe7e7022daa11fa5d05338a1e`
+
+```text
+.....s............ssssssssssssssssssss.................................. [ 35%]
+................................................s....................... [ 71%]
+.........................................................                [100%]
+=========================== short test summary info ============================
+SKIPPED [1] tests/test_systemd_tcb_controller.py:132: host does not expose the expected system.slice cgroup tree
+SKIPPED [1] tests/test_systemd_unit_pin.py:122: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:133: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:148: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:165: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:175: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:183: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:192: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:199: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:207: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:215: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:226: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:236: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:246: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:264: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:280: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:289: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:298: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:308: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:317: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:340: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_clone3_enrollment.py:107: native clone3 launcher was not compiled in this environment
+179 passed, 22 skipped in 1.12s
+```
+
+## 2. Broad suite excluding the JUnit verifier module
+SHA-256: `89c19f17eff10ee06d1858aa79f52c559ce39b2d25f4f1f3990fbe6db0770af6`
+
+```text
+........................................................................ [ 15%]
+........................................................................ [ 30%]
+..s..........................................................sssss.sssss [ 45%]
+........................................................................ [ 60%]
+...........................................s............................ [ 75%]
+..............ssssssssssssssssssss...................................... [ 91%]
+................................sss.......                               [100%]
+=========================== short test summary info ============================
+SKIPPED [1] tests/test_clone3_enrollment.py:107: native clone3 launcher was not compiled in this environment
+SKIPPED [3] tests/test_lifecycle_exit_signal.py:18: FRONTIER_CGROUP_PARENT is not set
+SKIPPED [2] tests/test_lifecycle_fd_pinning.py:20: FRONTIER_CGROUP_PARENT is not set
+SKIPPED [1] tests/test_lifecycle_full.py:120: full strict prerequisites unavailable: bubblewrap_binary_identity; bubblewrap; bubblewrap_required_options; cgroup_v2_delegation; readonly_bind_mount; network_namespace; pid_namespace_private_proc; bubblewrap_identity_stable
+SKIPPED [1] tests/test_lifecycle_primitive.py:64: FRONTIER_CGROUP_PARENT is not set
+SKIPPED [3] tests/test_lifecycle_resource_enforcement.py:18: FRONTIER_CGROUP_PARENT is not set
+SKIPPED [1] tests/test_systemd_tcb_controller.py:132: host does not expose the expected system.slice cgroup tree
+SKIPPED [1] tests/test_systemd_unit_pin.py:122: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:133: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:148: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:165: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:175: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:183: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:192: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:199: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:207: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:215: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:226: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:236: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:246: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:264: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:280: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:289: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:298: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:308: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:317: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_systemd_unit_pin.py:340: real Jeepney 0.9.0 from requirements-tcb-dbus.txt is unavailable; D-Bus cases NOT_RUN
+SKIPPED [1] tests/test_worker_seccomp_bpf.py:274: Bubblewrap is not installed
+SKIPPED [1] tests/test_worker_seccomp_bpf.py:367: CI trusted worker bootstrap installation is not present
+SKIPPED [1] tests/test_worker_seccomp_bpf.py:389: Bubblewrap or root-owned worker bootstrap is unavailable
+439 passed, 35 skipped in 5.01s
+```
+
+## 3. Test collection ratchet
+SHA-256: `5d28176b2ed84ccaec65dd9d2d55980256a803836af587716eeb2ba4e787fdac`
+
+```text
+COLLECTION_BASELINE=security-sandbox-hardening-2026-11-25-p3
+EXPECTED_NODE_IDS=502
+ACTUAL_NODE_IDS=502
+REMOVED_NODE_IDS=0
+ADDED_NODE_IDS=0
+COLLECTION_RATCHET_PASS
+```
+
+## 4. Independent Pyflakes gate
+SHA-256: `13476dc2de3ec70d06a5d7c6bc72803bb5356d173567b8542a9857520de0b0b3`
+
+```text
+PYFLAKES_GATE_BLOCKED: ModuleNotFoundError: No module named 'pyflakes'
+```
+
+## 5. Interpretation
+
+- These logs are local candidate evidence, not GitHub Actions results.
+- The broad suite explicitly excludes `tests/test_verify_lifecycle_junit.py`; it is not a full-suite pass.
+- The focused suite includes critical TCB/UnitPin tests, but the 20 real D-Bus tests remain NOT_RUN because hash-locked Jeepney 0.9.0 is unavailable.
+- The strict systemd255/cgroup/AppArmor/polkit VM profile remains NOT_RUN.
+- A skipped test is never counted as PASS.
