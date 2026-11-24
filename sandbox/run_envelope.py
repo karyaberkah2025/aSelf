@@ -270,11 +270,33 @@ class RunEnvelopeObservation:
     subtree_removal_evidence_verified: bool = False
     dac_containment_verified: bool = False
     invocation_id_current: str = ""
+    # PRESENT/EMPTY require a successful property read; UNIT_GONE is reserved
+    # for an explicit systemd NoSuchUnit/UnknownObject observation. UNAVAILABLE
+    # and UNRECORDED must never be downgraded into EXPECTED_ABSENT.
+    invocation_id_read_status: str = "UNRECORDED"
     restart_policy: str = ""
     n_restarts: int | None = None
     unit_result: str = ""
     oom_kill_count: int | None = None
     finalizer_kill_attributed: bool = False
+    control_group_current: str = ""
+    systemd_job_result: str = ""
+    systemd_job_path: str = ""
+    systemd_job_unit: str = ""
+    systemd_job_sender: str = ""
+    systemd_manager_owner: str = ""
+    cgroup_fd_state: str = ""
+    cgroup_path_state: str = ""
+    cgroup_procs_empty: bool | None = None
+    pids_current: int | None = None
+    cgroup_children_empty: bool | None = None
+    unit_loaded: bool | None = None
+    unit_name_single_use: bool = False
+    pre_stop_wal_sealed: bool = False
+    unit_gc_verified: bool = False
+    termination_mode: str = ""
+    unit_lease_sha256: str = ""
+    pre_stop_wal_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -285,6 +307,109 @@ class RunEnvelopeAttestationBundle:
     observation_signature: object
     public_key: bytes
     key_id: str
+
+
+def inspect_cgroup_children_empty(directory_fd: int) -> bool | None:
+    """Verify every descendant cgroup is process-empty through pinned FDs.
+
+    A delegated unit may legitimately retain an empty ``init`` child cgroup.
+    Requiring that no child directories exist would make DIRECT impossible for
+    the configured ``DelegateSubgroup=init`` template. Instead, recursively
+    inspect each child cgroup's ``cgroup.events``, ``cgroup.procs`` and
+    ``pids.current`` without following symlinks. Return True only when every
+    descendant is readable and empty; False for observed population/unsafe
+    entries; None when the proof is incomplete.
+    """
+    if type(directory_fd) is not int or directory_fd < 0:
+        raise ValueError("directory_fd must be a non-negative exact file descriptor")
+
+    directory_flags = (
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    read_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+    def read_child(fd: int, name: str, limit: int = 65536) -> bytes:
+        child_fd = os.open(name, read_flags, dir_fd=fd)
+        try:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(child_fd, min(4096, limit + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > limit:
+                    raise ValueError(f"cgroup control file exceeds bound: {name}")
+            return b"".join(chunks)
+        finally:
+            os.close(child_fd)
+
+    def inspect(fd: int, *, root: bool = False) -> bool | None:
+        try:
+            # The caller separately checks the pinned root's population and
+            # counters. This helper's contract is specifically about every
+            # descendant cgroup, so only child directories require their own
+            # cgroup control files here.
+            if not root:
+                events_raw = read_child(fd, "cgroup.events")
+                procs_raw = read_child(fd, "cgroup.procs")
+                pids_raw = read_child(fd, "pids.current")
+                events: dict[str, int] = {}
+                for line in events_raw.decode("ascii", "strict").splitlines():
+                    fields = line.split()
+                    if len(fields) != 2 or not fields[1].isdecimal():
+                        return None
+                    events[fields[0]] = int(fields[1], 10)
+                if "populated" not in events:
+                    return None
+                pids_text = pids_raw.decode("ascii", "strict").strip()
+                if not pids_text.isdecimal():
+                    return None
+                pids_current = int(pids_text, 10)
+                procs_text = procs_raw.decode("ascii", "strict").splitlines()
+                if any(not item.isdecimal() or int(item, 10) <= 0 for item in procs_text):
+                    return None
+                if events["populated"] != 0 or pids_current != 0 or procs_text:
+                    return False
+
+            for name in os.listdir(fd):
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    return False
+                if stat.S_ISDIR(st.st_mode):
+                    child_fd = os.open(name, directory_flags, dir_fd=fd)
+                    try:
+                        child_st = os.fstat(child_fd)
+                        if not stat.S_ISDIR(child_st.st_mode):
+                            return None
+                        child_result = inspect(child_fd)
+                    finally:
+                        os.close(child_fd)
+                    if child_result is not True:
+                        return child_result
+                elif not stat.S_ISREG(st.st_mode):
+                    return None
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            if exc.errno in (getattr(os, "ELOOP", 40), getattr(os, "ENOTDIR", 20)):
+                return False
+            return None
+        except (UnicodeError, ValueError):
+            return None
+
+    scan_fd = -1
+    try:
+        scan_fd = os.open(".", directory_flags, dir_fd=directory_fd)
+        return inspect(scan_fd, root=True)
+    except OSError:
+        return None
+    finally:
+        if scan_fd >= 0:
+            os.close(scan_fd)
 
 
 def classify_envelope_termination(
@@ -339,9 +464,11 @@ class RunEnvelopeController(Protocol):
     ) -> RunEnvelopeObservation:
         """Return fresh host-authoritative stop observations.
 
-        The observation's invocation_id must be taken from the authenticated
-        TCB enrollment/stop record captured immediately before StopUnit. Do not
-        substitute an empty or reset post-stop live InvocationID property.
+        The observation's invocation_id is the immutable value from the
+        authenticated TCB enrollment/stop record captured before StopUnit.
+        invocation_id_current is classified as MATCH, EXPECTED_ABSENT, or
+        MISMATCH. EXPECTED_ABSENT is accepted only with complete independent
+        pinned-cgroup closure evidence and the durable pre-stop record.
         """
 
     def attest_after_stop(
@@ -351,6 +478,78 @@ class RunEnvelopeController(Protocol):
     ) -> RunEnvelopeAttestationBundle:
         """Return Ed25519 enrollment and observation signatures plus public key."""
 
+
+
+def classify_invocation_id_state(
+    identity: RunEnvelopeIdentity,
+    observation: RunEnvelopeObservation,
+) -> str:
+    """Classify mutable post-stop InvocationID without treating absence as a match.
+
+    MATCH requires the exact enrolled value. EXPECTED_ABSENT requires a typed,
+    successful EMPTY read for DIRECT mode or an explicit UNIT_GONE result for
+    VERIFIED_GC, plus independent closure evidence. Transport, authorization,
+    timeout, and unclassified read failures are BLOCKED, never absence.
+    """
+    current = observation.invocation_id_current
+    read_status = observation.invocation_id_read_status
+    if current == identity.invocation_id:
+        return "MATCH"
+    if current not in (None, ""):
+        return "MISMATCH"
+    if read_status in ("UNAVAILABLE", "UNRECORDED"):
+        return "BLOCKED"
+    if read_status not in ("EMPTY", "UNIT_GONE"):
+        return "BLOCKED"
+
+    common_identity = (
+        observation.invocation_id == identity.invocation_id
+        and observation.unit_name == identity.unit_name
+        and observation.control_group == identity.control_group
+        and observation.cgroup_dev == identity.cgroup_dev
+        and observation.cgroup_ino == identity.cgroup_ino
+        and observation.cgroup_root_identity_verified is True
+        and observation.systemd_job_result == "done"
+        and observation.unit_name_single_use is True
+        and observation.pre_stop_wal_sealed is True
+        and type(observation.unit_lease_sha256) is str
+        and _SHA256_RE.fullmatch(observation.unit_lease_sha256) is not None
+        and type(observation.pre_stop_wal_sha256) is str
+        and _SHA256_RE.fullmatch(observation.pre_stop_wal_sha256) is not None
+    )
+    direct_empty = (
+        read_status == "EMPTY"
+        and observation.termination_mode == "DIRECT"
+        and observation.unit_loaded is True
+        and observation.unit_gc_verified is False
+        and observation.active_state == "inactive"
+        and observation.sub_state == "dead"
+        and observation.cgroup_fd_state == "empty"
+        and observation.cgroup_procs_empty is True
+        and observation.pids_current == 0
+        and observation.cgroup_children_empty is True
+        and observation.cgroup_path_state in ("same_ino", "absent")
+        and observation.control_group_current in (identity.control_group, "")
+        and observation.populated is False
+        and observation.process_enumeration_complete is True
+        and observation.process_set_empty is True
+        and observation.subtree_removal_evidence_verified is True
+    )
+    verified_gc = (
+        read_status == "UNIT_GONE"
+        and observation.termination_mode == "VERIFIED_GC"
+        and observation.unit_loaded is False
+        and observation.unit_gc_verified is True
+        and observation.control_group_current == ""
+        and observation.cgroup_fd_state == "dead"
+        and observation.cgroup_path_state == "absent"
+        and observation.cgroup_root_removed is True
+        and observation.populated is None
+        and observation.process_enumeration_complete is True
+        and observation.process_set_empty is True
+        and observation.subtree_removal_evidence_verified is True
+    )
+    return "EXPECTED_ABSENT" if common_identity and (direct_empty or verified_gc) else "MISMATCH"
 
 
 def evaluate_run_envelope(
@@ -387,20 +586,101 @@ def evaluate_run_envelope(
         "tcb_authority_present": observation.tcb_authority_present is True,
         "unit_inactive": observation.active_state == "inactive",
         "unit_dead": observation.sub_state == "dead",
-        # cgroup.events: populated is recursive, but a final read may race
-        # systemd's removal of the unit cgroup. A pre-pinned root entry that is
-        # subsequently removed from the same pinned parent is also evidence:
-        # cgroup-v2 permits removal only after the cgroup has no live processes
-        # and no child cgroups. Never infer this from a fresh pathname ENOENT.
+        # A pre-pinned root entry may be removed by systemd after a completed
+        # stop. Direct evidence and verified-GC evidence are separate proofs.
         "envelope_empty": (
             observation.populated is False
-            or (observation.populated is None and observation.cgroup_root_removed is True)
+            or (
+                observation.populated is None
+                and observation.cgroup_root_removed is True
+                and observation.termination_mode == "VERIFIED_GC"
+                and observation.unit_gc_verified is True
+            )
         ),
         "subtree_kill_requested": observation.subtree_kill_requested is True,
-        "cgroup_root_removed": observation.cgroup_root_removed is True,
         "cgroup_root_identity_verified": observation.cgroup_root_identity_verified is True,
+        "cgroup_path_identity_valid": observation.cgroup_path_state in ("absent", "same_ino"),
+        "unit_name_single_use": observation.unit_name_single_use is True,
+        "pre_stop_wal_sealed": observation.pre_stop_wal_sealed is True,
+        "unit_lease_digest_valid": (
+            type(observation.unit_lease_sha256) is str
+            and _SHA256_RE.fullmatch(observation.unit_lease_sha256) is not None
+        ),
+        "pre_stop_wal_digest_valid": (
+            type(observation.pre_stop_wal_sha256) is str
+            and _SHA256_RE.fullmatch(observation.pre_stop_wal_sha256) is not None
+        ),
+        "termination_mode_valid": (
+            observation.termination_mode == "DIRECT"
+            and observation.unit_loaded is True
+            and observation.unit_gc_verified is False
+            and classify_invocation_id_state(identity, observation) in ("MATCH", "EXPECTED_ABSENT")
+            and observation.cgroup_fd_state == "empty"
+            and observation.cgroup_procs_empty is True
+            and observation.pids_current == 0
+            and observation.cgroup_children_empty is True
+            and observation.cgroup_path_state in ("same_ino", "absent")
+            or observation.termination_mode == "VERIFIED_GC"
+            and observation.unit_loaded is False
+            and observation.unit_gc_verified is True
+            and observation.invocation_id_current == ""
+            and observation.control_group_current == ""
+            and observation.cgroup_fd_state == "dead"
+            and observation.cgroup_path_state == "absent"
+            and observation.systemd_job_result == "done"
+            and observation.cgroup_root_identity_verified is True
+            and observation.unit_name_single_use is True
+            and observation.pre_stop_wal_sealed is True
+        ),
+        "cgroup_fd_empty_or_dead": (
+            observation.cgroup_fd_state == "empty"
+            and observation.cgroup_procs_empty is True
+            and observation.pids_current == 0
+            or observation.cgroup_fd_state == "dead"
+            and observation.cgroup_path_state == "absent"
+            and observation.unit_loaded is False
+            and observation.unit_gc_verified is True
+            and observation.invocation_id_current == ""
+        ),
         "subtree_removal_evidence_verified": (
             observation.subtree_removal_evidence_verified is True
+        ),
+        "systemd_stop_job_done": observation.systemd_job_result == "done",
+        "systemd_stop_job_identity_authenticated": (
+            type(observation.systemd_job_path) is str
+            and re.fullmatch(
+                r"/org/freedesktop/systemd1/job/[0-9]+",
+                observation.systemd_job_path, re.ASCII,
+            ) is not None
+            and observation.systemd_job_unit == identity.unit_name
+            and type(observation.systemd_manager_owner) is str
+            and re.fullmatch(r":[0-9]+\.[0-9]+", observation.systemd_manager_owner, re.ASCII) is not None
+            and observation.systemd_job_sender == observation.systemd_manager_owner
+        ),
+        "unit_loaded_state_known": (
+            observation.unit_loaded is True
+            and observation.termination_mode == "DIRECT"
+            or observation.unit_loaded is False
+            and observation.unit_gc_verified is True
+            and observation.termination_mode == "VERIFIED_GC"
+        ),
+        "control_group_current_matches_or_cgroup_is_proven_empty": (
+            observation.control_group_current == identity.control_group
+            or (
+                observation.control_group_current == ""
+                and observation.termination_mode == "DIRECT"
+                and observation.cgroup_fd_state == "empty"
+                and observation.cgroup_procs_empty is True
+                and observation.pids_current == 0
+                and observation.cgroup_root_identity_verified is True
+            )
+            or (
+                observation.control_group_current == ""
+                and observation.termination_mode == "VERIFIED_GC"
+                and observation.unit_gc_verified is True
+                and observation.cgroup_fd_state == "dead"
+                and observation.cgroup_path_state == "absent"
+            )
         ),
         "process_enumeration_complete": observation.process_enumeration_complete is True,
         "process_set_empty": observation.process_set_empty is True,
@@ -408,7 +688,10 @@ def evaluate_run_envelope(
         "confinement_policy_preserved": observation.confinement_policy_preserved is True,
         "observer_authoritative": observation.observer_authoritative is True,
         "dac_containment_verified": observation.dac_containment_verified is True,
-        "invocation_id_current_matches": observation.invocation_id_current == identity.invocation_id,
+        "invocation_id_state_valid": (
+            classify_invocation_id_state(identity, observation)
+            in ("MATCH", "EXPECTED_ABSENT")
+        ),
         "restart_disabled": observation.restart_policy == "no",
         "restart_count_zero": observation.n_restarts == 0,
         "unit_result_recorded": bool(observation.unit_result),
