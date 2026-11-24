@@ -206,3 +206,38 @@ def test_tcb_client_closes_received_fd_for_negative_enrollment_response():
                 os.close(fd)
             except OSError:
                 pass
+
+
+@pytest.mark.skipif(not hasattr(socket, "SOCK_SEQPACKET"), reason="Linux AF_UNIX seqpacket required")
+def test_tcb_request_receive_has_a_finite_deadline():
+    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        with pytest.raises(socket.timeout):
+            systemd_tcb_daemon._receive_request_packet(
+                server, timeout_seconds=0.02
+            )
+        assert server.gettimeout() is None
+    finally:
+        server.close()
+        client.close()
+
+
+@pytest.mark.skipif(not hasattr(socket, "SOCK_SEQPACKET"), reason="Linux AF_UNIX seqpacket required")
+def test_tcb_request_receive_rejects_truncated_seqpacket_prefix():
+    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        client.send(b'{"op":"ping"}' + b" " * 256)
+        with pytest.raises(ValueError, match="packet.*truncated"):
+            systemd_tcb_daemon._receive_request_packet(
+                server, timeout_seconds=1.0, max_packet_bytes=32
+            )
+    finally:
+        server.close()
+        client.close()
+
+
+def test_tcb_request_timeout_configuration_is_bounded(monkeypatch):
+    monkeypatch.setattr(systemd_tcb_daemon, "SystemdTcbController", _FakeController)
+    for value in (0, -1, 60.1, float("inf"), True, "5"):
+        with pytest.raises(ValueError, match="request_timeout_seconds"):
+            systemd_tcb_daemon.SystemdTcbDaemon(_config(request_timeout_seconds=value))
