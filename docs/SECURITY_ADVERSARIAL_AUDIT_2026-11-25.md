@@ -4,7 +4,7 @@ Repository: `karyaberkah2025/aSelf` (private)
 Target branch: `security/sandbox-hardening-2026-11-25` (current review candidate)
 Integration source branch at audit: `integration/source-reconciliation-2026-11-23`
 Integration HEAD at audit: `53ae702cf2179561c49db736640b1ab5b8977dbb`
-Security branch HEAD before final audit refresh: `c75d3ddcb76270a18f9d162769176b0519e45df6`
+Security branch HEAD before final audit refresh: `a89e0ba7f14c71bd3d810dc2443ebe21ed9ad43b`
 Main HEAD at audit: `f1ee0fa975531f7044e6805f8c71c95ff5b88f8a`
 GitHub Actions: **NOT RUN**. No workflow dispatch or workflow execution was requested or started.
 
@@ -41,10 +41,10 @@ All 44 paths from the preserved candidate are present in the security branch tre
 - Environment: Python 3.13.5, pytest 9.0.2.
 - `python -m compileall -q -f ci sandbox tests`: PASS.
 - `ci/check_undefined_globals.py ci sandbox tests`: PASS (supplemental stdlib checker, not a Pyflakes replacement).
-- `ci/verify_test_collection.py`: PASS. Frozen baseline `security-sandbox-hardening-2026-11-25-p3`; **502 expected / 502 actual node IDs; 0 removed / 0 added**.
-- Focused adversarial group: **179 passed, 22 skipped** in 1.12s. Skips include the real Jeepney-dependent D-Bus cases and native clone3 unavailable in this host.
-- Broad suite excluding `tests/test_verify_lifecycle_junit.py`: **439 passed, 35 skipped** in 5.01s. This is explicitly a partial-suite result, not a full-suite green.
-- `tests/test_verify_lifecycle_junit.py` was split into two disjoint invocations: 27 passed / 1 deselected, then the final case 1 passed. Across the broad suite and this module, all 502 frozen node IDs were covered: **467 passed, 35 skipped, 0 failed** across separate invocations (not one monolithic run).
+- `ci/verify_test_collection.py`: PASS. Frozen baseline `security-sandbox-hardening-2026-11-25-p4`; **503 expected / 503 actual node IDs; 0 removed / 0 added**.
+- Focused adversarial group: **179 passed, 22 skipped** in the earlier focused P3 snapshot. After the P4 fail-closed change, the TCB controller module passed **18 passed, 1 skipped** in 0.20s.
+- Broad suite excluding `tests/test_verify_lifecycle_junit.py`: **440 passed, 35 skipped** in 6.78s. This is explicitly a partial-suite result, not a full-suite green.
+- `tests/test_verify_lifecycle_junit.py` was split into two disjoint invocations: 27 passed / 1 deselected, then the final case 1 passed. Across the broad suite and the split JUnit module, all 503 frozen node IDs were covered: **468 passed, 35 skipped, 0 failed** across disjoint invocations (not one monolithic run).
 - Pyflakes gate: **BLOCKED**, exit 2, `ModuleNotFoundError: No module named 'pyflakes'`. The package is hash-pinned but not present locally and network installation is unavailable.
 - The 35 broad-suite skips are not passes. They include 20 D-Bus/Jeepney tests, one controller test requiring system.slice, one native clone3 test, and strict-runtime tests requiring cgroup delegation, Bubblewrap, and trusted bootstrap.
 - No Ubuntu 24.04/systemd 255 disposable-VM run was performed.
@@ -53,8 +53,8 @@ All 44 paths from the preserved candidate are present in the security branch tre
 
 Raw evidence:
 - Focused pytest log SHA-256 `41b6b87a4c971ebb0a77ac6de8ec980e92fa41dfe7e7022daa11fa5d05338a1e`.
-- Broad suite excluding JUnit verifier SHA-256 `89c19f17eff10ee06d1858aa79f52c559ce39b2d25f4f1f3990fbe6db0770af6`.
-- Collection ratchet log SHA-256 `5d28176b2ed84ccaec65dd9d2d55980256a803836af587716eeb2ba4e787fdac`.
+- Broad suite excluding JUnit verifier P4 SHA-256 `d10b1842692f3960b8cb56a857ac51704b3c628061e9cafaf3f2c36d29d72a94`.
+- Collection ratchet P4 log SHA-256 `5f47dba00b843c5efb5ff18d411047a263ef32b5fd0e43ef1e7a0a100b2f3db0`.
 - Pyflakes blocked log SHA-256 `13476dc2de3ec70d06a5d7c6bc72803bb5356d173567b8542a9857520de0b0b3`.
 
 ## 4. RT90 source reconciliation and patch provenance
@@ -93,8 +93,8 @@ These are historical attack reproductions and prior model/runtime evidence only.
 | Q-701 broken AST/bytecode snippet | ACCEPTED correction. The proposed module-wide AST assignment subtraction is unsound. The stdlib symtable checker is supplemental; independent Pyflakes with F821/F823 canaries remains required. |
 | Q-101 aggregate test counts do not prove node-ID continuity | ACCEPTED. Freeze exact node-ID sets and assert no missing/changed/skipped required case before qualification. |
 | Q-905 patch base mismatch | CONFIRMED and RESOLVED FOR THIS BRANCH. The earlier patch did not apply cleanly to the newer integration HEAD. The 44-file candidate was reconstructed against its frozen source base and then applied concern-by-concern to this isolated security branch. Do not replay it blindly on integration. |
-| Q-1001 fast exit before Unit.Ref | OPEN / VM REQUIRED. Subscribe to StartUnit before the side effect and keep the supervisor unit alive through enrollment, but verify object retention, CollectMode, and InvocationID behavior on systemd 255. |
-| Q-1002 JobRemoved sender spoofing | FIXED IN SECURITY BRANCH CODE. UnitPin pins the systemd unique sender and correlates exact job path/unit/result; the RT90 controller now uses it for StartUnit and StopUnit. Real D-Bus/systemd255 tests remain NOT_RUN. |
+| Q-1001 fast exit before Unit.Ref | PARTIAL / VM REQUIRED. The security-branch controller now subscribes to StartUnit before the side effect and holds a stable supervisor unit through enrollment. Verify object retention, CollectMode, and InvocationID behavior on systemd 255, including a failed/fast-exit unit. |
+| Q-201 missing D-Bus properties / false absence | FIXED IN P4. The controller now requires the complete systemd property snapshot; missing InvocationID/ControlGroup keys are BLOCKED, not coerced to empty. A closed proof FD (`EBADF`) is UNKNOWN, not cgroup-dead evidence. Exact NoSuchUnit remains required for VERIFIED_GC. |\n| Q-1002 JobRemoved sender spoofing | FIXED IN SECURITY BRANCH CODE. UnitPin pins the systemd unique sender and correlates exact job path/unit/result; the RT90 controller now uses it for StartUnit and StopUnit. Real D-Bus/systemd255 tests remain NOT_RUN. |
 | Q-1003 JobRemoved before method reply | FIXED IN SECURITY BRANCH CODE. UnitPin buffers pre-reply signals with a bounded queue and fails closed on overflow; controller wiring is present. Real D-Bus timing qualification remains OPEN. |
 | Q-1004 zombie accounting | Qwen's specific premise is rejected. Kernel cgroup-v2 documentation states zombies do not appear in `cgroup.procs`; `cgroup.events:populated` represents live processes. Do not add a false gate based on zombie presence in `cgroup.procs`. |
 | Q-1005 cgroup.kill race | Qwen's proposed repeated-write loop is not the right fix. Kernel `cgroup.kill` is designed to handle concurrent forks/migrations; it is unsupported for threaded cgroups. The code must continue requiring a `domain` cgroup and must test this on the target kernel. |
@@ -119,12 +119,12 @@ These are historical attack reproductions and prior model/runtime evidence only.
 6. Run the full target profile on a disposable Ubuntu 24.04/systemd255 VM with real Jeepney 0.9.0, system D-Bus, cgroup v2 delegation, Bubblewrap, AppArmor, and native clone3. Critical skips must be zero.
 
 ### P1 — defense-in-depth
-1. Add deterministic symlink/directory swap-between-check-and-delete tests for `OwnedPath` cleanup.
+1. Add deterministic symlink/directory swap-between-check-and-delete tests for `OwnedPath` cleanup. Current descriptor-relative cleanup is stronger, but the adversarial interleaving test is still missing.
 2. Audit ACLs, supplementary groups, capabilities, open cgroup FDs, SCM_RIGHTS, and all exec pass-FD lists; DAC mode-bit scans alone are not enough to prove migration denial.
-3. Prove polkit allow/deny matrix for exact UID, GID, canonical unit, verb, Ref/Unref, rules.d precedence, and systemd restart.
+3. Prove polkit allow/deny matrix for exact UID, GID, canonical unit, verb, Ref/Unref, rules.d precedence, and systemd restart. The current rule keys on the `frontier-tcb` account name; numeric UID binding/immutability must be established by installation policy and adversarial tests.
 4. Validate dependency provenance: wheel hash lock, pip report, RECORD verification, import shadowing, pyc behavior, and isolated interpreter.
 5. Add an external anti-rollback anchor if the threat model includes TCB UID or host-root state tampering.
-6. Enable repository branch protection and required reviews/status checks.
+6. Enable repository branch protection and required reviews/status checks. GitHub reports `main.protected=false`.\n7. Add a bounded per-peer admission/rate policy for the serial TCB Unix-socket server; the receive timeout bounds a single stalled client but does not itself prevent a compromised authorized backend from repeatedly occupying the server.
 
 ## 8. Safe recovery policy
 
@@ -141,4 +141,4 @@ If any required link is absent, stale, malformed, or unavailable, quarantine and
 
 ## 9. Qualification status
 
-**NOT READY for overall test / merge / production.** The security branch now contains the 44-path RT90 candidate and concern-level hardening commits, and the collection baseline is frozen at 502 node IDs. Local unit/contract evidence is materially stronger, but it does not prove systemd255 lifecycle behavior, AppArmor transition, polkit, cgroup delegation, migration denial, or full cleanup. Critical D-Bus tests are still skipped, Pyflakes is blocked, and the full strict runtime suite has not run. GitHub Actions remain intentionally unrun. Next step: run the guarded probe and full negative/positive control matrix only in a disposable Ubuntu 24.04/systemd255 VM after Owner authorization; then rerun RT-75 and RT2-02 against this exact branch.
+**NOT READY for overall test / merge / production.** The security branch now contains the 44-path RT90 candidate and concern-level hardening commits, and the collection baseline is frozen at 503 node IDs. Local unit/contract evidence is materially stronger, but it does not prove systemd255 lifecycle behavior, AppArmor transition, polkit, cgroup delegation, migration denial, or full cleanup. Critical D-Bus tests are still skipped, Pyflakes is blocked, and the full strict runtime suite has not run. GitHub Actions remain intentionally unrun. Next step: run the guarded probe and full negative/positive control matrix only in a disposable Ubuntu 24.04/systemd255 VM after Owner authorization; then rerun RT-75 and RT2-02 against this exact branch.
