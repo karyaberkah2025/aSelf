@@ -40,3 +40,25 @@ Base Git tree SHA: `a0e4f08c8b51c5d1967f660abc7fe658e3a2f522`
 ## Current branch write boundary
 
 The planned commit adds only these two review documents. It does not modify source code, workflows, `main`, or protected legacy repositories. No GitHub Actions are started. The source patch must be applied and tested as a separate engineering step after review and proof gaps are addressed.
+
+
+## Concern-level commits now present on the review branch
+
+Current review branch HEAD: bdb02a12589da90d9abbf9a6f24bd2939c897cc3  
+Current tree: 1b14b8bca2b299b24cd8a7afb7a1fbd155d20c47
+
+| Commit | Changed paths | Evidence |
+|---|---|---|
+| 2cb4837758485c705219ffd81f0d93ca4e12e690 | sandbox/systemd_tcb_client.py, tests/test_systemd_tcb_daemon.py | Five descriptor-receipt adversarial cases; included in related local test group. |
+| 44d8acb7fb1ee08ca8eec9d817f442f762952494 | sandbox/systemd_job_events.py, sandbox/systemd_unit_pin.py, tests/test_systemd_job_events.py | Pure signal-validation tests; real Jeepney not available locally. |
+| bdb02a12589da90d9abbf9a6f24bd2939c897cc3 | tests/test_systemd_unit_pin.py | Fake API synchronized with strict signal contract; 15 cases remain individually collected and skipped without Jeepney. |
+
+## Latest local validation qualification
+
+- Related targeted modules: 59 passed, 15 skipped, 0 failed.
+- compileall: PASS on local candidate.
+- Full local candidate suite: one completed run 467 passed, 30 skipped (plugin autoload disabled); a later repeat timed out. This is not proof for the exact remote branch tree.
+- Jeepney 0.9.0 D-Bus tests: NOT_RUN locally.
+- Pyflakes gate: BLOCKED, dependency not installed and package index unavailable.
+- Ubuntu 24.04/systemd255 runtime: NOT_RUN.
+- The old 36-file patch SHA e928093d... remains a local artifact based on the pre-register tree. It was not committed as a monolith and was not uploaded to the repository.

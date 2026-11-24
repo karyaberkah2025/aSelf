@@ -67,3 +67,33 @@ Raw logs and local artifact hashes are indexed in `REVIEW_ARTIFACT_INDEX_2026-11
 ## Qualification decision
 
 Phase 11.1 remains **PARTIAL / BLOCKED**. This register is a record of evidence and open work, not approval to merge, deploy, or claim production readiness.
+
+
+## Engineering addendum — concern-level commits (24 November 2026)
+
+The following changes are committed on this review branch. They are source changes, not workflow runs and not runtime qualification.
+
+| Commit | Scope | Status |
+|---|---|---|
+| 2cb4837758485c705219ffd81f0d93ca4e12e690 | TCB client SCM_RIGHTS receipt: MSG_CMSG_CLOEXEC, exactly one FD, explicit non-inheritable state, close descriptors on rejected response paths; five adversarial cases added. | COMMITTED; targeted local tests PASS |
+| 44d8acb7fb1ee08ca8eec9d817f442f762952494 | Strict JobRemoved parser, bounded fail-closed signal queue, unique systemd owner, unit/job/result correlation. | COMMITTED; pure helper tests PASS; Jeepney integration NOT_RUN |
+| bdb02a12589da90d9abbf9a6f24bd2939c897cc3 | UnitPin fake tests aligned with changed API; D-Bus cases remain visible when Jeepney is absent. | COMMITTED; Jeepney integration NOT_RUN |
+
+The related local candidate test run completed with 59 passed, 15 skipped, 0 failed. The 15 skips are Jeepney-dependent D-Bus integration tests; they are NOT_RUN, not PASS. One full local candidate run completed 467 passed, 30 skipped with plugin autoload disabled; a later repeat timed out. The full-suite results are not attributed to the exact remote branch tree because the local candidate contains additional uncommitted changes.
+
+### Updated dispositions
+
+| Finding | Updated disposition |
+|---|---|
+| C-02 / Q-1002 | PARTIALLY PATCHED and committed for stop-job flow; start-job flow is not yet wired into the active controller. |
+| Q-1003 | PARTIALLY PATCHED: bounded queue preserves signals before StopUnit reply; overflow fails closed rather than evicting. |
+| Q-1006 | PARTIALLY PATCHED: response FD receipt is CLOEXEC and exact-cardinality, with leak-safe failure handling. Full launcher/worker/IPC inventory remains open. |
+| Q-1001 / C-01 | OPEN. Active controller still starts via systemctl before durable start intent and before Unit object pinning. |
+| Q-1008 / Q-1009 | OPEN. Recovery lacks complete pre-start intent/nonce chain; journal tail truncation needs an external high-water anchor. |
+| Q-1010 | OPEN / UNKNOWN: branch protection for main was not verified because private API endpoints returned 403. |
+
+The Q-1004/Q-1005 correction is recorded in docs/RESEARCH_ADJUDICATION_2026-11-24.md: kernel documentation states zombie-only cgroups are considered empty for removal and cgroup.kill handles concurrent fork/migration races, but cgroup.kill is unsupported for threaded cgroups and unavailable on the hierarchy root.
+
+## Current branch boundary
+
+Review branch HEAD after these commits: bdb02a12589da90d9abbf9a6f24bd2939c897cc3. Main remains at f1ee0fa975531f7044e6805f8c71c95ff5b88f8a. No Actions, merge, deployment or old-repository writes were performed.
