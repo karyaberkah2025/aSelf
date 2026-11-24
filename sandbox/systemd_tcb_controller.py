@@ -1666,11 +1666,10 @@ class SystemdTcbController:
         handle.pre_stop_n_restarts = result.pre_stop_n_restarts
         handle.unit_result = str(result.post_properties.get("Result") or "")
 
-        oom_after = self._read_oom_kill_count(handle)
-        known_oom_counts = [
-            value for value in (oom_before, oom_after) if value is not None
-        ]
-        handle.oom_kill_count = max(known_oom_counts) if known_oom_counts else None
+        observed_oom = result.cgroup_snapshot.get("oom_kill_count")
+        handle.oom_kill_count = (
+            observed_oom if type(observed_oom) is int and observed_oom >= 0 else None
+        )
         handle.finalizer_kill_attributed = (
             handle.oom_kill_count == 0
             and handle.unit_result == "signal"
@@ -1944,23 +1943,50 @@ class SystemdTcbController:
         )
 
     def close_run(self, handle: TcbRunHandle) -> None:
-        if handle.leaf_fd >= 0:
-            os.close(handle.leaf_fd)
-            handle.leaf_fd = -1
-        handle.root_pin.close()
-        handle.parent_pin.close()
-        self._runs.pop(handle.identity.run_id, None)
+        run_id = handle.identity.run_id
+        try:
+            self._close_cgroup_proof_files(handle)
+        finally:
+            if handle.leaf_fd >= 0:
+                try:
+                    os.close(handle.leaf_fd)
+                except OSError:
+                    pass
+                handle.leaf_fd = -1
+            try:
+                handle.root_pin.close()
+            finally:
+                handle.parent_pin.close()
+            self._runs.pop(run_id, None)
+            self._pending_unit_pins.pop(run_id, None)
+            if handle.systemd_pin is not None:
+                try:
+                    handle.systemd_pin.close()
+                finally:
+                    handle.systemd_pin = None
 
     def close(self) -> None:
         """Close daemon-local descriptors without terminating enrolled runs.
 
         A TCB daemon restart must not be interpreted as worker cancellation.
-        Durable signed enrollment records and systemd-owned units survive this
-        process; the next daemon instance authenticates each owner and adopts
-        live runs or stops only owners proven dead.
+        Durable signed enrollment records, the external WAL anchor, and
+        systemd-owned units survive this process; the next daemon instance
+        authenticates every start-intent/enrollment/WAL chain before adoption
+        or stop recovery.
         """
         for handle in list(self._runs.values()):
-            self.close_run(handle)
+            try:
+                self.close_run(handle)
+            except Exception:
+                # Continue closing other process-local resources. The durable
+                # WAL remains authoritative across this daemon shutdown.
+                pass
+        for unit_pin in list(self._pending_unit_pins.values()):
+            try:
+                unit_pin.close()
+            except Exception:
+                pass
+        self._pending_unit_pins.clear()
         for name in ("launcher_fd", "private_key_fd"):
             fd = getattr(self, name, -1)
             if type(fd) is int and fd >= 0:
