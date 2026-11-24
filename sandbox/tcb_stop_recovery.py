@@ -177,10 +177,10 @@ class StopRecoveryCoordinator:
             "result": result,
         }
 
+    @staticmethod
     def _post_properties_are_stable(
-        self, properties: Mapping[str, object], n_restarts: int
+        identity: object, properties: Mapping[str, object], n_restarts: int
     ) -> bool:
-        identity = self.identity
         invocation = properties.get("InvocationID")
         control_group = properties.get("ControlGroup")
         return all((
@@ -189,7 +189,7 @@ class StopRecoveryCoordinator:
             properties.get("ActiveState") == "inactive",
             properties.get("SubState") == "dead",
             properties.get("Restart") == "no",
-            self._restart_count(properties.get("NRestarts")) == n_restarts,
+            StopRecoveryCoordinator._restart_count(properties.get("NRestarts")) == n_restarts,
             type(properties.get("Result")) is str and bool(properties.get("Result")),
         ))
 
@@ -219,7 +219,7 @@ class StopRecoveryCoordinator:
             or property_body.get("stable") is not True
             or property_body.get("pre_stop_n_restarts") != n_restarts
             or not isinstance(properties, Mapping)
-            or not self._post_properties_are_stable(properties, n_restarts)
+            or not self._post_properties_are_stable(self.identity, properties, n_restarts)
         ):
             raise StopRecoveryBlocked("anchored post-stop properties are incomplete or inconsistent")
         return job_body, dict(properties)
