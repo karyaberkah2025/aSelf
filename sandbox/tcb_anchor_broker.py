@@ -1,0 +1,381 @@
+"""Root-owned monotonic WAL anchor broker for the FRONTIER TCB.
+
+This service stores only per-run high-water sequence/digest pairs. It does not
+interpret workload state and does not authorize a StopUnit. Its trust purpose
+is narrower: a process running as the TCB UID cannot roll back or truncate the
+WAL head stored in this root-owned directory.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+import re
+import socket
+import stat
+import struct
+import sys
+from pathlib import Path
+from typing import Any
+
+_RUN_ID_RE = re.compile(r"run-[0-9a-f]{24}\Z", re.ASCII)
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+_ZERO = "0" * 64
+_SCHEMA = "frontier-monotonic-anchor-v1"
+_MAX_PACKET = 4096
+
+
+class AnchorBrokerError(RuntimeError):
+    pass
+
+
+def _canonical(value: dict[str, Any]) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8", "strict")
+
+
+class AnchorStore:
+    """Atomic root-owned anchor store. Locking is serialized across processes."""
+
+    def __init__(
+        self,
+        state_dir: str | os.PathLike[str],
+        *,
+        owner_uid: int = 0,
+        owner_gid: int = 0,
+    ) -> None:
+        self.state_dir = os.fspath(state_dir)
+        self.owner_uid = owner_uid
+        self.owner_gid = owner_gid
+        if type(owner_uid) is not int or owner_uid < 0 or type(owner_gid) is not int or owner_gid < 0:
+            raise ValueError("anchor directory owner IDs are invalid")
+        self._verify_directory()
+
+    def _verify_directory(self) -> None:
+        fd = os.open(
+            self.state_dir,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISDIR(st.st_mode)
+                or st.st_uid != self.owner_uid
+                or st.st_gid != self.owner_gid
+                or stat.S_IMODE(st.st_mode) != 0o700
+            ):
+                raise AnchorBrokerError("anchor state directory owner/mode is not trusted")
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _validate_run_id(run_id: object) -> str:
+        if type(run_id) is not str or _RUN_ID_RE.fullmatch(run_id) is None:
+            raise ValueError("run_id is malformed")
+        return run_id
+
+    @staticmethod
+    def _validate_head(sequence: object, digest: object) -> tuple[int, str]:
+        if type(sequence) is not int or sequence < 0:
+            raise ValueError("anchor sequence must be a non-negative exact integer")
+        if type(digest) is not str or _SHA256_RE.fullmatch(digest) is None:
+            raise ValueError("anchor digest must be lowercase SHA-256 hex")
+        if sequence == 0 and digest != _ZERO:
+            raise ValueError("empty anchor must use the zero digest")
+        return sequence, digest
+
+    def _open_dir(self) -> int:
+        fd = os.open(
+            self.state_dir,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISDIR(st.st_mode)
+            or st.st_uid != self.owner_uid
+            or st.st_gid != self.owner_gid
+            or stat.S_IMODE(st.st_mode) != 0o700
+        ):
+            os.close(fd)
+            raise AnchorBrokerError("anchor state directory changed after startup")
+        return fd
+
+    def _read_unlocked(self, dir_fd: int, run_id: str) -> tuple[int, str]:
+        name = run_id + ".json"
+        try:
+            fd = os.open(
+                name,
+                os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=dir_fd,
+            )
+        except FileNotFoundError:
+            return 0, _ZERO
+        except OSError as exc:
+            raise AnchorBrokerError("anchor record cannot be opened safely") from exc
+        try:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_uid != self.owner_uid
+                or st.st_gid != self.owner_gid
+                or stat.S_IMODE(st.st_mode) != 0o600
+                or st.st_nlink != 1
+                or st.st_size <= 0
+                or st.st_size > 1024
+            ):
+                raise AnchorBrokerError("anchor record metadata is not trusted")
+            raw = os.pread(fd, st.st_size, 0)
+            if len(raw) != st.st_size:
+                raise AnchorBrokerError("anchor record read was incomplete")
+        finally:
+            os.close(fd)
+        try:
+            record = json.loads(raw.decode("utf-8", "strict"))
+            if type(record) is not dict or set(record) != {
+                "schema", "run_id", "sequence", "digest"
+            }:
+                raise ValueError("unexpected anchor record shape")
+            if record["schema"] != _SCHEMA or record["run_id"] != run_id:
+                raise ValueError("anchor identity mismatch")
+            return self._validate_head(record["sequence"], record["digest"])
+        except (UnicodeError, ValueError, TypeError, KeyError) as exc:
+            raise AnchorBrokerError("anchor record is malformed or tampered") from exc
+
+    def read_head(self, run_id: str) -> dict[str, object]:
+        run_id = self._validate_run_id(run_id)
+        dir_fd = self._open_dir()
+        try:
+            return self._read_unlocked(dir_fd, run_id)
+        finally:
+            os.close(dir_fd)
+
+    def compare_and_swap(
+        self,
+        run_id: str,
+        expected_sequence: int,
+        expected_digest: str,
+        replacement_sequence: int,
+        replacement_digest: str,
+    ) -> bool:
+        run_id = self._validate_run_id(run_id)
+        expected = self._validate_head(expected_sequence, expected_digest)
+        replacement = self._validate_head(replacement_sequence, replacement_digest)
+        if replacement[0] != expected[0] + 1:
+            raise ValueError("anchor replacement must advance exactly one sequence")
+        dir_fd = self._open_dir()
+        lock_fd = -1
+        temp_name = None
+        try:
+            lock_fd = os.open(
+                ".anchor.lock",
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=dir_fd,
+            )
+            lock_st = os.fstat(lock_fd)
+            if (
+                not stat.S_ISREG(lock_st.st_mode)
+                or lock_st.st_uid != self.owner_uid
+                or lock_st.st_gid != self.owner_gid
+                or stat.S_IMODE(lock_st.st_mode) != 0o600
+                or lock_st.st_nlink != 1
+            ):
+                raise AnchorBrokerError("anchor lock metadata is not trusted")
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            current = self._read_unlocked(dir_fd, run_id)
+            if current != expected:
+                return False
+
+            record = {
+                "schema": _SCHEMA,
+                "run_id": run_id,
+                "sequence": replacement[0],
+                "digest": replacement[1],
+            }
+            payload = _canonical(record)
+            temp_name = f".{run_id}.{os.getpid()}.{os.urandom(8).hex()}.tmp"
+            fd = os.open(
+                temp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=dir_fd,
+            )
+            try:
+                os.fchown(fd, self.owner_uid, self.owner_gid)
+                os.fchmod(fd, 0o600)
+                view = memoryview(payload)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write to anchor record")
+                    view = view[written:]
+                os.fsync(fd)
+                st = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or st.st_uid != self.owner_uid
+                    or st.st_gid != self.owner_gid
+                    or stat.S_IMODE(st.st_mode) != 0o600
+                    or st.st_nlink != 1
+                ):
+                    raise AnchorBrokerError("new anchor record metadata is not trusted")
+            finally:
+                os.close(fd)
+            os.rename(temp_name, run_id + ".json", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            temp_name = None
+            os.fsync(dir_fd)
+            return True
+        except OSError as exc:
+            raise AnchorBrokerError("could not atomically update anchor head") from exc
+        finally:
+            if temp_name is not None:
+                try:
+                    os.unlink(temp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            if lock_fd >= 0:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+            os.close(dir_fd)
+
+
+class AnchorBroker:
+    def __init__(self, config: dict[str, Any], *, store: AnchorStore | None = None) -> None:
+        self.socket_path = Path(config.get("socket_path", "/run/frontier-wal-anchor/anchor.sock"))
+        self.tcb_uid = config.get("tcb_uid")
+        self.tcb_gid = config.get("tcb_gid")
+        self.timeout_seconds = config.get("request_timeout_seconds", 2.0)
+        if type(self.tcb_uid) is not int or self.tcb_uid <= 0:
+            raise ValueError("tcb_uid must be a positive exact integer")
+        if type(self.tcb_gid) is not int or self.tcb_gid <= 0:
+            raise ValueError("tcb_gid must be a positive exact integer")
+        if type(self.timeout_seconds) not in (int, float) or not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0 or self.timeout_seconds > 10:
+            raise ValueError("request_timeout_seconds must be in (0, 10]")
+        state_dir = config.get("state_dir", "/var/lib/frontier-wal-anchor")
+        self.store = store or AnchorStore(state_dir)
+
+    def _dispatch(self, request: object) -> dict[str, object]:
+        if type(request) is not dict:
+            raise ValueError("request must be a JSON object")
+        op = request.get("op")
+        run_id = AnchorStore._validate_run_id(request.get("run_id"))
+        if op == "read" and set(request) == {"op", "run_id"}:
+            sequence, digest = self.store.read_head(run_id).values() if isinstance(self.store.read_head(run_id), dict) else (0, _ZERO)
+            return {"ok": True, "sequence": sequence, "digest": digest}
+        if op == "cas" and set(request) == {"op", "run_id", "expected", "replacement"}:
+            expected = request["expected"]
+            replacement = request["replacement"]
+            if type(expected) is not dict or set(expected) != {"sequence", "digest"}:
+                raise ValueError("expected anchor head is malformed")
+            if type(replacement) is not dict or set(replacement) != {"sequence", "digest"}:
+                raise ValueError("replacement anchor head is malformed")
+            advanced = self.store.compare_and_swap(
+                run_id,
+                expected["sequence"], expected["digest"],
+                replacement["sequence"], replacement["digest"],
+            )
+            return {"ok": True, "advanced": advanced}
+        raise ValueError("unknown or malformed anchor operation")
+
+    def _handle(self, conn: socket.socket) -> None:
+        raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _pid, peer_uid, peer_gid = struct.unpack("3i", raw)
+        if peer_uid != self.tcb_uid or peer_gid != self.tcb_gid:
+            conn.send(_canonical({"ok": False, "error": "UNAUTHORIZED_PEER"}))
+            return
+        conn.settimeout(float(self.timeout_seconds))
+        packet = conn.recv(_MAX_PACKET + 1)
+        if not packet or len(packet) > _MAX_PACKET:
+            conn.send(_canonical({"ok": False, "error": "INVALID_PACKET_SIZE"}))
+            return
+        try:
+            request = json.loads(packet.decode("utf-8", "strict"))
+            response = self._dispatch(request)
+        except Exception as exc:
+            response = {
+                "ok": False,
+                "error": "ANCHOR_REQUEST_REJECTED",
+                "detail": type(exc).__name__,
+            }
+        conn.send(_canonical(response))
+
+    def serve_forever(self) -> None:
+        if os.geteuid() != 0:
+            raise RuntimeError("WAL anchor broker must run as root")
+        self.socket_path.parent.mkdir(mode=0o710, parents=True, exist_ok=True)
+        parent_fd = os.open(
+            self.socket_path.parent,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            parent_st = os.fstat(parent_fd)
+            if not stat.S_ISDIR(parent_st.st_mode) or parent_st.st_uid != 0:
+                raise RuntimeError("anchor socket directory must be root-owned")
+            os.fchown(parent_fd, 0, self.tcb_gid)
+            os.fchmod(parent_fd, 0o710)
+        finally:
+            os.close(parent_fd)
+
+        try:
+            socket_st = self.socket_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISSOCK(socket_st.st_mode) or socket_st.st_uid != 0:
+                raise RuntimeError("refusing to replace non-owned anchor socket path")
+            self.socket_path.unlink()
+
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | getattr(socket, "SOCK_CLOEXEC", 0))
+        server.bind(str(self.socket_path))
+        os.chown(self.socket_path, 0, self.tcb_gid)
+        os.chmod(self.socket_path, 0o660)
+        server.listen(16)
+        try:
+            while True:
+                conn, _ = server.accept()
+                with conn:
+                    try:
+                        self._handle(conn)
+                    except (OSError, ValueError):
+                        pass
+        finally:
+            server.close()
+            try:
+                self.socket_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _read_config(path: Path) -> dict[str, Any]:
+    fd = os.open(
+        path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) not in (0o400, 0o600):
+            raise RuntimeError("anchor broker config must be root-owned regular mode 0400/0600")
+        raw = os.read(fd, 65536)
+        if os.read(fd, 1):
+            raise RuntimeError("anchor broker config exceeds 64 KiB")
+        return json.loads(raw.decode("utf-8", "strict"))
+    finally:
+        os.close(fd)
+
+
+def main() -> int:
+    path = Path(os.environ.get("FRONTIER_WAL_ANCHOR_CONFIG", "/etc/frontier-wal-anchor/config.json"))
+    AnchorBroker(_read_config(path)).serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
