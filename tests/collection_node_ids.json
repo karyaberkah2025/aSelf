@@ -1,8 +1,8 @@
 {
   "schema": "FRONTIER-PYTEST-NODEIDS-1",
-  "baseline_label": "review-branch-candidate-nodeid-freeze-2026-11-24-p2",
-  "source_base_commit": "c24966d4d9ede9fdf9840c67d6eeac375e0011c6",
-  "count": 499,
+  "baseline_label": "security-sandbox-hardening-2026-11-25-p3",
+  "source_base_commit": "ac7a4d2202220f30c59e0fce0e1df6877610148a",
+  "count": 502,
   "nodeids": [
     "tests/test_aeda_aggregate.py::AggregatorTests::test_arch_drift_rejected",
     "tests/test_aeda_aggregate.py::AggregatorTests::test_conditional_is_candidate_only",
@@ -360,6 +360,9 @@
     "tests/test_systemd_tcb_daemon.py::test_tcb_rejects_colliding_or_malformed_worker_identity[changes1-identities must be distinct]",
     "tests/test_systemd_tcb_daemon.py::test_tcb_rejects_colliding_or_malformed_worker_identity[changes2-worker_uid must be a positive exact integer]",
     "tests/test_systemd_tcb_daemon.py::test_tcb_rejects_colliding_or_malformed_worker_identity[changes3-backend_uid must be a positive exact integer]",
+    "tests/test_systemd_tcb_daemon.py::test_tcb_request_receive_has_a_finite_deadline",
+    "tests/test_systemd_tcb_daemon.py::test_tcb_request_receive_rejects_truncated_seqpacket_prefix",
+    "tests/test_systemd_tcb_daemon.py::test_tcb_request_timeout_configuration_is_bounded",
     "tests/test_systemd_tcb_startup_recovery.py::test_backend_tcb_config_rejects_non_root_style_permissions",
     "tests/test_systemd_tcb_startup_recovery.py::test_execution_backend_blocks_environment_trust_anchor_override",
     "tests/test_systemd_tcb_startup_recovery.py::test_execution_backend_reads_root_owned_tcb_config_not_environment",
