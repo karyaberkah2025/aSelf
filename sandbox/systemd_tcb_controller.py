@@ -838,7 +838,10 @@ class SystemdTcbController:
             procs_raw = read("cgroup.procs")
             pids_raw = read("pids.current")
         except OSError as exc:
-            if exc.errno in (errno.ENOENT, errno.ENODEV, errno.ESTALE, errno.EBADF):
+            # EBADF is a local descriptor/programming failure, not evidence that
+            # systemd removed the cgroup. Only filesystem/object-gone errors may
+            # enter the later independently verified GC path.
+            if exc.errno in (errno.ENOENT, errno.ENODEV, errno.ESTALE):
                 return "dead", None, None, None
             return "unknown", None, None, None
         try:
@@ -2219,14 +2222,14 @@ class SystemdTcbController:
         if not isinstance(post_control_group, str) or post_control_group not in (identity.control_group, ""):
             raise TcbBlocked("post-stop ControlGroup changed to a different cgroup")
         handle.post_invocation_id = post_invocation
-        handle.restart_policy = str(post.get("Restart", ""))
+        handle.restart_policy = str(post["Restart"])
         n_restarts_value = post.get("NRestarts")
         handle.n_restarts = (
             int(n_restarts_value)
             if isinstance(n_restarts_value, (int, str)) and str(n_restarts_value).isdecimal()
             else None
         )
-        handle.unit_result = str(post.get("Result", ""))
+        handle.unit_result = str(post["Result"])
         oom_after = self._read_oom_kill_count(handle)
         if handle.oom_kill_count is not None and oom_after is not None:
             handle.oom_kill_count = max(handle.oom_kill_count, oom_after)
@@ -2278,14 +2281,23 @@ class SystemdTcbController:
             handle.root_pin.fd, handle.cgroup_proof_fds
         )
         post = handle.post_properties
-        unit_active = str(post.get("ActiveState", ""))
-        unit_sub = str(post.get("SubState", ""))
-        invocation_current = str(post.get("InvocationID", ""))
+        required_properties = {
+            "ActiveState", "SubState", "InvocationID", "ControlGroup",
+            "Restart", "NRestarts", "Result",
+        }
+        if not isinstance(post, Mapping) or not required_properties.issubset(post):
+            missing = sorted(required_properties - set(post)) if isinstance(post, Mapping) else sorted(required_properties)
+            raise TcbBlocked(
+                f"post-stop systemd property snapshot is incomplete: missing={missing}"
+            )
+        unit_active = str(post["ActiveState"])
+        unit_sub = str(post["SubState"])
+        invocation_current = str(post["InvocationID"])
         invocation_read_status = ("PRESENT" if invocation_current else "EMPTY")
-        control_group_current = str(post.get("ControlGroup", ""))
+        control_group_current = str(post["ControlGroup"])
         restart_policy = str(post.get("Restart", ""))
         try:
-            n_restarts = int(str(post.get("NRestarts", "")), 10)
+            n_restarts = int(str(post["NRestarts"]), 10)
         except ValueError:
             n_restarts = None
         unit_result = str(post.get("Result", ""))
