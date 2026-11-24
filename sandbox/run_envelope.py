@@ -275,6 +275,13 @@ class RunEnvelopeObservation:
     unit_result: str = ""
     oom_kill_count: int | None = None
     finalizer_kill_attributed: bool = False
+    control_group_current: str = ""
+    stop_wal_verified: bool = False
+    stop_job_done: bool = False
+    post_stop_properties_verified: bool = False
+    cgroup_snapshot_verified: bool = False
+    unit_gc_verified: bool = False
+    termination_mode: str = ""
 
 
 @dataclass(frozen=True)
