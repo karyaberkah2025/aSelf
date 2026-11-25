@@ -94,6 +94,7 @@ def test_startup_recovery_quarantines_missing_enrollment_record_without_stopping
         "run_id": run_id,
         "unit_name": unit,
         "status": "QUARANTINED_NO_ENROLLMENT",
+        "reason": "matching cgroup exists without controller start-intent",
     }]
     assert calls == []
     assert root.is_dir()
@@ -114,6 +115,7 @@ def test_startup_recovery_blocks_control_group_mismatch_without_stopping(tmp_pat
         "run_id": run_id,
         "unit_name": unit,
         "status": "QUARANTINED_NO_ENROLLMENT",
+        "reason": "matching cgroup exists without controller start-intent",
     }]
     assert calls == []
     assert root.is_dir()
