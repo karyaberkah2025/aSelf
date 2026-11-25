@@ -25,6 +25,7 @@ _WAL_NAME_RE = re.compile(
     re.ASCII,
 )
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+_BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\Z", re.ASCII)
 _ZERO_SHA256 = "0" * 64
 _SCHEMA = "frontier-tcb-stop-wal-v1"
 _MAX_RECORD_BYTES = 32768
@@ -548,6 +549,17 @@ class StopRecoveryJournal:
             if len(stop_intents) != 1:
                 raise JournalIntegrityError("STOP_JOB_DONE exists without one anchored STOP_INTENT")
             stop = stop_intents[0].body
+            # Start and Stop jobs belong to one systemd manager lifetime.
+            # A different unique D-Bus sender means systemd was restarted or
+            # the Stop evidence came from another manager owner; do not merge
+            # both events into one invocation proof.
+            if (
+                len(start_jobs) != 1
+                or stop_jobs[0].body.get("sender") != start_jobs[0].body.get("sender")
+            ):
+                raise JournalIntegrityError(
+                    "Stop job sender differs from the anchored StartUnit systemd owner"
+                )
             if post_properties:
                 post = post_properties[0].body
                 if (
