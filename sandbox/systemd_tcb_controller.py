@@ -825,12 +825,19 @@ class SystemdTcbController:
     @staticmethod
     def _close_cgroup_proof_files(handle: TcbRunHandle) -> tuple[str, ...]:
         """Invalidate and attempt every pinned proof FD exactly once."""
-        descriptors = tuple(handle.cgroup_proof_fds.values())
-        handle.cgroup_proof_fds.clear()
+        proof_fds = getattr(handle, "cgroup_proof_fds", None)
+        if not isinstance(proof_fds, dict):
+            return ("cgroup proof descriptor registry is malformed",)
+        descriptors = tuple(proof_fds.values())
+        proof_fds.clear()
         errors: list[str] = []
         attempted: set[int] = set()
         for descriptor in descriptors:
-            fd = descriptor[0]
+            try:
+                fd = descriptor[0]
+            except (IndexError, KeyError, TypeError) as exc:
+                errors.append(f"malformed proof-FD registry entry: {type(exc).__name__}")
+                continue
             if type(fd) is not int or fd < 0 or fd in attempted:
                 continue
             attempted.add(fd)
