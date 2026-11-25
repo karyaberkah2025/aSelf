@@ -1253,6 +1253,10 @@ class SystemdTcbController:
                 systemd_job_result="done",
                 systemd_pin=unit_pin,
             )
+            # Register the exact signed identity before any further fallible
+            # admission checks. A failure below can then use the anchored Stop
+            # coordinator rather than a direct, unjournaled compensating stop.
+            self._runs[run_id] = handle
             if not handle.closure_premise_verified:
                 raise TcbBlocked(
                     "worker DAC containment closure premise could not be verified"
@@ -1261,53 +1265,53 @@ class SystemdTcbController:
             self._verify_start_intent_for_identity(
                 identity, handle.start_intent_sha256, handle.controller_nonce
             )
-            self._runs[run_id] = handle
             return handle
         except Exception:
-            # A failed enrollment after StartUnit is ambiguous until the exact
-            # stop job and cgroup removal are proven. Never fall back to a
-            # blind systemctl stop; retain the live Unit.Ref for daemon-local
-            # recovery if the pinned StopUnit cannot be completed.
-            if unit_pin is not None:
-                try:
-                    stop_result = unit_pin.stop_and_wait(timeout=15.0)
-                    if stop_result != "done":
-                        raise TcbBlocked("compensating StopUnit did not report done")
-                    stop_properties = unit_pin.read_properties(
-                        ("ActiveState", "SubState")
-                    )
-                    path_removed = False
-                    if parent_pin is not None and root_path is not None:
-                        try:
-                            os.stat(
-                                root_path.name, dir_fd=parent_pin.fd,
-                                follow_symlinks=False,
-                            )
-                        except FileNotFoundError:
-                            path_removed = True
-                        except OSError:
-                            path_removed = False
-                    if (
-                        stop_properties.get("ActiveState") == "inactive"
-                        and stop_properties.get("SubState") == "dead"
-                        and path_removed
-                    ):
-                        unit_pin.close()
-                    else:
-                        self._pending_unit_pins[run_id] = unit_pin
-                except Exception:
-                    self._pending_unit_pins[run_id] = unit_pin
+            # If a complete signed identity exists, compensate only through the
+            # same anchored Stop WAL used by normal finalization. This writes
+            # STOP_INTENT before StopUnit, validates JobRemoved, captures the
+            # post-stop snapshot and requires cgroup/Unit-GC cleanup proof.
+            # Never issue a direct StopUnit here.
+            keep_handle = False
             if handle is not None:
-                self._close_cgroup_proof_files(handle)
-            if leaf_fd >= 0:
+                self._runs[run_id] = handle
                 try:
-                    os.close(leaf_fd)
-                except OSError:
-                    pass
-            if root_pin is not None:
-                root_pin.close()
-            if parent_pin is not None:
-                parent_pin.close()
+                    self.stop_exact_invocation(handle.identity, 15.0)
+                    self.close_run(handle)
+                    handle = None
+                    root_pin = None
+                    parent_pin = None
+                    leaf_fd = -1
+                    unit_pin = None
+                except Exception:
+                    # The WAL or one of the cleanup proofs is incomplete.
+                    # Retain the identity-bearing handle and exact UnitPin for
+                    # same-daemon retry; startup recovery will verify the
+                    # durable enrollment and anchored WAL after daemon restart.
+                    keep_handle = True
+                    if handle.systemd_pin is not None and not getattr(
+                        handle.systemd_pin, "_closed", False
+                    ):
+                        self._pending_unit_pins[run_id] = handle.systemd_pin
+            elif unit_pin is not None and not getattr(unit_pin, "_closed", False):
+                # Start may have taken effect, but no signed cgroup identity
+                # exists yet. The only safe action is to retain the Unit.Ref
+                # and quarantine the durable start intent. A later recovery
+                # pass must not kill/adopt from the unit name alone.
+                self._pending_unit_pins[run_id] = unit_pin
+
+            if not keep_handle:
+                if handle is not None:
+                    self._close_cgroup_proof_files(handle)
+                if leaf_fd >= 0:
+                    try:
+                        os.close(leaf_fd)
+                    except OSError:
+                        pass
+                if root_pin is not None:
+                    root_pin.close()
+                if parent_pin is not None:
+                    parent_pin.close()
             raise
 
     def recover_startup_orphans(self, *, timeout_seconds: float = 10.0) -> list[dict[str, str]]:
