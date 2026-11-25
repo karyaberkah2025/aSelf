@@ -435,6 +435,31 @@ def main() -> int:
         encoding="utf-8",
     )
     print("STRICT_LIFECYCLE_STATUS=PASS")
+
+    # Keep full-suite cgroup tests inside this delegated unit. Running them
+    # after systemd-run exits removes the delegated controllers and creates
+    # false failures unrelated to sandbox behavior.
+    artifacts_dir = REPO_ROOT / "artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    full_junit = artifacts_dir / "junit.xml"
+    full_log = artifacts_dir / "pytest-full.log"
+    full_command = [
+        sys.executable, "-m", "pytest", "-q", "-rs",
+        f"--junitxml={full_junit}",
+    ]
+    full_rc = _run_logged(full_command, full_log)
+    if full_rc != 0:
+        (evidence_dir / "github_actions_full_pytest_status.txt").write_text(
+            f"FULL_PYTEST_STATUS=FAIL\nexit_code={full_rc}\n",
+            encoding="utf-8",
+        )
+        return full_rc
+    (evidence_dir / "github_actions_full_pytest_status.txt").write_text(
+        "FULL_PYTEST_STATUS=PASS\n"
+        "Execution context: same transient delegated systemd service as strict lifecycle\n",
+        encoding="utf-8",
+    )
+    print("FULL_PYTEST_STATUS=PASS")
     return 0
 
 
