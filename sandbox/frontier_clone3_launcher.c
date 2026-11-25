@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/capability.h>
 #include <linux/sched.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -96,6 +97,39 @@ static void child_fail(int error_fd, int error_code) {
  * attempt a privilege transition after clone3, and it must never carry host
  * supplementary groups into the execution boundary.
  */
+static int validate_no_capability_authority(void) {
+    struct __user_cap_header_struct header = {
+        .version = _LINUX_CAPABILITY_VERSION_3,
+        .pid = 0
+    };
+    struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3];
+    memset(data, 0, sizeof(data));
+
+    if (syscall(SYS_capget, &header, data) < 0) return errno;
+    for (size_t i = 0; i < _LINUX_CAPABILITY_U32S_3; i++) {
+        if (data[i].effective != 0 ||
+            data[i].permitted != 0 ||
+            data[i].inheritable != 0) return EPERM;
+    }
+
+    int no_new_privileges = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+    if (no_new_privileges < 0) return errno;
+    if (no_new_privileges != 1) return EPERM;
+
+    for (int capability = 0; capability <= CAP_LAST_CAP; capability++) {
+        int bounding = prctl(PR_CAPBSET_READ, capability, 0, 0, 0);
+        if (bounding < 0) return errno;
+        if (bounding != 0) return EPERM;
+
+        int ambient = prctl(
+            PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, capability, 0, 0
+        );
+        if (ambient < 0) return errno;
+        if (ambient != 0) return EPERM;
+    }
+    return 0;
+}
+
 static int validate_runtime_identity(uid_t target_uid, gid_t target_gid) {
     uid_t real_uid, effective_uid, saved_uid;
     gid_t real_gid, effective_gid, saved_gid;
@@ -111,6 +145,9 @@ static int validate_runtime_identity(uid_t target_uid, gid_t target_gid) {
     int supplementary_count = getgroups(0, NULL);
     if (supplementary_count < 0) return errno;
     if (supplementary_count != 0) return EPERM;
+
+    int capability_error = validate_no_capability_authority();
+    if (capability_error != 0) return capability_error;
     return 0;
 }
 
