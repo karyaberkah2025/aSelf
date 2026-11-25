@@ -562,9 +562,13 @@ class StopRecoveryJournal:
                 )
             if post_properties:
                 post = post_properties[0].body
+                properties = post.get("properties")
                 if (
                     post.get("job_path") != stop_jobs[0].body.get("job_path")
                     or post.get("pre_stop_n_restarts") != stop.get("n_restarts")
+                    or type(properties) is not dict
+                    or properties.get("InvocationID") not in ("", stop.get("invocation_id"))
+                    or properties.get("ControlGroup") not in ("", stop.get("control_group"))
                 ):
                     raise JournalIntegrityError(
                         "POST_STOP_PROPERTIES does not match the anchored Stop job/STOP_INTENT"
