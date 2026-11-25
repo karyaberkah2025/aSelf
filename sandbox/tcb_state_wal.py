@@ -107,6 +107,261 @@ class StopRecoveryJournal:
         self.anchor = anchor
 
     @staticmethod
+    def _nonnegative_int(value: object) -> bool:
+        return type(value) is int and value >= 0
+
+    @staticmethod
+    def _job_path(value: object) -> bool:
+        return (
+            type(value) is str
+            and re.fullmatch(r"/org/freedesktop/systemd1/job/[1-9][0-9]*", value) is not None
+        )
+
+    @classmethod
+    def _validate_event_body(
+        cls,
+        event: str,
+        body: Mapping[str, Any],
+        *,
+        run_id: str,
+        previous_sequence: int,
+    ) -> None:
+        """Validate event schema on both append and replay.
+
+        Hash integrity alone proves that bytes are unchanged; it does not prove
+        that an event carries the fields needed by the recovery state machine.
+        This validator therefore applies the same strict shape/type checks at
+        write time and during WAL replay.
+        """
+        if type(body) is not dict:
+            raise JournalIntegrityError("WAL event body must be an exact JSON object")
+        unit_name = f"frontier-run@{run_id}.service"
+
+        if event == "RUN_START_INTENT":
+            required = {
+                "schema", "run_id", "unit_name", "start_intent_sha256",
+                "controller_nonce", "boot_id", "policy_digest",
+                "payload_digest", "backend_owner",
+            }
+            owner_keys = {
+                "pid", "uid", "gid", "process_start_time", "boot_id"
+            }
+            owner = body.get("backend_owner")
+            if (
+                set(body) != required
+                or body.get("schema") != "frontier-tcb-run-start-intent-v1"
+                or body.get("run_id") != run_id
+                or body.get("unit_name") != unit_name
+                or type(body.get("start_intent_sha256")) is not str
+                or _SHA256_RE.fullmatch(body["start_intent_sha256"]) is None
+                or type(body.get("controller_nonce")) is not str
+                or _SHA256_RE.fullmatch(body["controller_nonce"]) is None
+                or type(body.get("boot_id")) is not str
+                or type(body.get("policy_digest")) is not str
+                or _SHA256_RE.fullmatch(body["policy_digest"]) is None
+                or type(body.get("payload_digest")) is not str
+                or _SHA256_RE.fullmatch(body["payload_digest"]) is None
+                or type(owner) is not dict
+                or set(owner) != owner_keys
+                or type(owner.get("pid")) is not int or owner["pid"] <= 0
+                or not cls._nonnegative_int(owner.get("uid"))
+                or not cls._nonnegative_int(owner.get("gid"))
+                or type(owner.get("process_start_time")) is not str
+                or not owner["process_start_time"].isascii()
+                or not owner["process_start_time"].isdecimal()
+                or type(owner.get("boot_id")) is not str
+                or not owner["boot_id"]
+            ):
+                raise JournalIntegrityError("RUN_START_INTENT body is incomplete or non-canonical")
+            return
+
+        if event == "START_JOB_DONE":
+            if (
+                set(body) != {"sender", "job_path", "unit_name", "result"}
+                or type(body.get("sender")) is not str
+                or re.fullmatch(r":[0-9]+\.[0-9]+", body["sender"]) is None
+                or not cls._job_path(body.get("job_path"))
+                or body.get("unit_name") != unit_name
+                or body.get("result") != "done"
+            ):
+                raise JournalIntegrityError("START_JOB_DONE is not bound to canonical systemd job evidence")
+            return
+
+        if event == "STOP_INTENT":
+            required = {
+                "run_id", "unit_name", "invocation_id", "control_group",
+                "cgroup_dev", "cgroup_ino", "parent_path", "parent_dev",
+                "parent_ino", "policy_digest", "payload_digest",
+                "enrollment_record_digest", "n_restarts", "run_start_intent",
+                "start_intent_sha256", "controller_nonce",
+                "oom_kill_count_before",
+            }
+            start_body = body.get("run_start_intent")
+            oom_before = body.get("oom_kill_count_before")
+            if (
+                set(body) != required
+                or body.get("run_id") != run_id
+                or body.get("unit_name") != unit_name
+                or type(body.get("invocation_id")) is not str
+                or re.fullmatch(r"[0-9a-f]{32}", body["invocation_id"]) is None
+                or body.get("control_group") != f"/system.slice/{unit_name}"
+                or body.get("parent_path") != "/system.slice"
+                or not cls._nonnegative_int(body.get("cgroup_dev"))
+                or not cls._nonnegative_int(body.get("cgroup_ino"))
+                or not cls._nonnegative_int(body.get("parent_dev"))
+                or not cls._nonnegative_int(body.get("parent_ino"))
+                or not cls._nonnegative_int(body.get("n_restarts"))
+                or type(body.get("policy_digest")) is not str
+                or _SHA256_RE.fullmatch(body["policy_digest"]) is None
+                or type(body.get("payload_digest")) is not str
+                or _SHA256_RE.fullmatch(body["payload_digest"]) is None
+                or type(body.get("enrollment_record_digest")) is not str
+                or _SHA256_RE.fullmatch(body["enrollment_record_digest"]) is None
+                or type(body.get("start_intent_sha256")) is not str
+                or _SHA256_RE.fullmatch(body["start_intent_sha256"]) is None
+                or type(body.get("controller_nonce")) is not str
+                or _SHA256_RE.fullmatch(body["controller_nonce"]) is None
+                or (oom_before is not None and not cls._nonnegative_int(oom_before))
+                or type(start_body) is not dict
+                or start_body.get("schema") != "frontier-tcb-run-start-intent-v1"
+                or start_body.get("run_id") != run_id
+                or start_body.get("unit_name") != unit_name
+                or start_body.get("start_intent_sha256") != body.get("start_intent_sha256")
+                or start_body.get("controller_nonce") != body.get("controller_nonce")
+                or start_body.get("policy_digest") != body.get("policy_digest")
+                or start_body.get("payload_digest") != body.get("payload_digest")
+            ):
+                raise JournalIntegrityError("STOP_INTENT does not bind the canonical enrolled identity and start intent")
+            return
+
+        if event == "STOP_RETRY_INTENT":
+            if (
+                set(body) != {"attempt_after_sequence", "reason"}
+                or type(body.get("attempt_after_sequence")) is not int
+                or body["attempt_after_sequence"] != previous_sequence
+                or body.get("reason") != "recovery_or_retry"
+            ):
+                raise JournalIntegrityError("STOP_RETRY_INTENT sequence/reason is malformed")
+            return
+
+        if event == "STOP_JOB_FAILED":
+            if (
+                set(body) != {"error_type", "error"}
+                or type(body.get("error_type")) is not str
+                or not body["error_type"]
+                or len(body["error_type"]) > 128
+                or type(body.get("error")) is not str
+                or len(body["error"]) > 512
+            ):
+                raise JournalIntegrityError("STOP_JOB_FAILED diagnostic body is malformed")
+            return
+
+        if event == "STOP_JOB_DONE":
+            if (
+                set(body) != {"sender", "job_path", "unit_name", "result"}
+                or type(body.get("sender")) is not str
+                or re.fullmatch(r":[0-9]+\.[0-9]+", body["sender"]) is None
+                or not cls._job_path(body.get("job_path"))
+                or body.get("unit_name") != unit_name
+                or body.get("result") != "done"
+            ):
+                raise JournalIntegrityError("STOP_JOB_DONE is not bound to canonical systemd job evidence")
+            return
+
+        if event == "POST_STOP_PROPERTIES":
+            properties = body.get("properties")
+            restart_count = (
+                properties.get("NRestarts") if type(properties) is dict else None
+            )
+            restart_count_ok = (
+                cls._nonnegative_int(restart_count)
+                or (
+                    type(restart_count) is str
+                    and restart_count.isascii()
+                    and restart_count.isdecimal()
+                )
+            )
+            if (
+                set(body) != {"job_path", "pre_stop_n_restarts", "stable", "properties"}
+                or not cls._job_path(body.get("job_path"))
+                or not cls._nonnegative_int(body.get("pre_stop_n_restarts"))
+                or body.get("stable") is not True
+                or type(properties) is not dict
+                or set(properties) != {
+                    "InvocationID", "ControlGroup", "ActiveState", "SubState",
+                    "Restart", "NRestarts", "Result",
+                }
+                or type(properties.get("InvocationID")) is not str
+                or properties["InvocationID"] not in ("",)
+                   and re.fullmatch(r"[0-9a-f]{32}", properties["InvocationID"]) is None
+                or type(properties.get("ControlGroup")) is not str
+                or properties["ControlGroup"] not in ("", f"/system.slice/{unit_name}")
+                or properties.get("ActiveState") != "inactive"
+                or properties.get("SubState") != "dead"
+                or properties.get("Restart") != "no"
+                or not restart_count_ok
+                or restart_count != body.get("pre_stop_n_restarts")
+                or type(properties.get("Result")) is not str
+                or not properties["Result"]
+            ):
+                raise JournalIntegrityError("POST_STOP_PROPERTIES snapshot is incomplete or unstable")
+            return
+
+        if event == "CLEANUP_VERIFIED":
+            mode = body.get("mode")
+            common = {
+                "root_dev", "root_ino", "parent_dev", "parent_ino",
+                "job_path", "oom_kill_count",
+            }
+            if (
+                type(mode) is not str
+                or not cls._nonnegative_int(body.get("root_dev"))
+                or not cls._nonnegative_int(body.get("root_ino"))
+                or not cls._nonnegative_int(body.get("parent_dev"))
+                or not cls._nonnegative_int(body.get("parent_ino"))
+                or not cls._job_path(body.get("job_path"))
+                or not cls._nonnegative_int(body.get("oom_kill_count"))
+            ):
+                raise JournalIntegrityError("CLEANUP_VERIFIED identity/counter fields are malformed")
+            if mode in {"DIRECT", "DIRECT_GC_RECOVERY"}:
+                expected = common | {
+                    "mode", "cgroup_state", "path_state", "populated",
+                    "procs_empty", "pids_current",
+                }
+                if (
+                    set(body) != expected
+                    or body.get("cgroup_state") != "empty"
+                    or body.get("path_state") not in {"same", "absent"}
+                    or body.get("populated") != 0
+                    or body.get("procs_empty") is not True
+                    or body.get("pids_current") != 0
+                ):
+                    raise JournalIntegrityError("CLEANUP_VERIFIED direct-empty evidence is malformed")
+            elif mode == "VERIFIED_GC":
+                expected = common | {"mode", "cgroup_state", "path_state"}
+                if (
+                    set(body) != expected
+                    or body.get("cgroup_state") != "dead"
+                    or body.get("path_state") != "absent"
+                ):
+                    raise JournalIntegrityError("CLEANUP_VERIFIED Unit-GC evidence is malformed")
+            else:
+                raise JournalIntegrityError("CLEANUP_VERIFIED mode is unknown")
+            return
+
+        if event == "UNIT_GC_VERIFIED":
+            if (
+                set(body) != {"unit_name", "nosuchunit", "job_path"}
+                or body.get("unit_name") != unit_name
+                or body.get("nosuchunit") is not True
+                or not cls._job_path(body.get("job_path"))
+            ):
+                raise JournalIntegrityError("UNIT_GC_VERIFIED evidence is malformed")
+            return
+
+        raise JournalIntegrityError(f"unknown WAL event type: {event!r}")
+
+    @staticmethod
     def canonical_bytes(value: Mapping[str, Any]) -> bytes:
         try:
             return json.dumps(
@@ -192,6 +447,12 @@ class StopRecoveryJournal:
                 raise ValueError("previous digest is invalid")
             if type(record["body"]) is not dict:
                 raise ValueError("body is invalid")
+            self._validate_event_body(
+                record["event"],
+                record["body"],
+                run_id=self.run_id,
+                previous_sequence=sequence - 1,
+            )
             if sequence == 1:
                 body = record["body"]
                 if (
@@ -302,6 +563,12 @@ class StopRecoveryJournal:
             raise JournalIntegrityError("START_JOB_DONE is not bound to canonical systemd job evidence")
         head, entries = self.verify()
         previous_event = entries[-1].event if entries else None
+        self._validate_event_body(
+            event,
+            dict(body),
+            run_id=self.run_id,
+            previous_sequence=head.sequence,
+        )
         if event not in self._ALLOWED_NEXT.get(previous_event, set()):
             raise JournalIntegrityError(
                 f"illegal WAL transition {previous_event!r} -> {event!r}"
