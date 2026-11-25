@@ -158,6 +158,18 @@ profile frontier-ci-bwrap-worker flags=(attach_disconnected.path=/dev,mediate_de
     owner /proc/[0-9]*/status r,
     owner /proc/[0-9]*/cgroup r,
     owner /proc/[0-9]*/mountinfo r,
+    # Bubblewrap's PID-namespace UID/GID mapping evidence is exposed through
+    # procfs disconnected dentries on some kernels. Permit reads only for the
+    # process-owned mapping files; retain no write permission in the worker.
+    owner /proc/[0-9]*/uid_map r,
+    owner /proc/[0-9]*/gid_map r,
+    owner /proc/[0-9]*/setgroups r,
+    owner /proc/proc/[0-9]*/uid_map r,
+    owner /proc/proc/[0-9]*/gid_map r,
+    owner /proc/proc/[0-9]*/setgroups r,
+    /proc/self/uid_map r,
+    /proc/self/gid_map r,
+    /proc/self/setgroups r,
     # The trusted bootstrap enumerates its own proc fd directory to close
     # inherited descriptors before entering payload code.
     owner /proc/[0-9]*/fd/ r,
