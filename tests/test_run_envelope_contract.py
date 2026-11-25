@@ -308,3 +308,37 @@ def test_direct_empty_does_not_require_systemd_unit_gc():
     verdict = evaluate_run_envelope(item, direct)
     assert "cgroup_cleanup_proven" not in verdict.reasons
     assert "unit_gc_verified_or_direct_empty" not in verdict.reasons
+
+
+def test_cgroup_directory_pin_close_error_cannot_double_close_reused_fd(
+    tmp_path, monkeypatch
+):
+    import sandbox.run_envelope as run_envelope
+
+    target = tmp_path / "cgroup"
+    target.mkdir()
+    pin = CgroupDirectoryPin.open(target)
+    released_fd = pin.fd
+    real_close = os.close
+    raised = False
+
+    def close_then_report_error(fd):
+        nonlocal raised
+        real_close(fd)
+        if fd == released_fd and not raised:
+            raised = True
+            raise OSError("simulated late close error")
+
+    monkeypatch.setattr(run_envelope.os, "close", close_then_report_error)
+    with pytest.raises(OSError, match="late close error"):
+        pin.close()
+
+    assert pin._closed is True
+    assert pin.fd == -1
+    replacement_fd = os.open("/dev/null", os.O_RDONLY)
+    try:
+        # Repeated close is a no-op and must not close the newly reused number.
+        pin.close()
+        assert os.fstat(replacement_fd).st_mode != 0
+    finally:
+        real_close(replacement_fd)
