@@ -451,3 +451,23 @@ def test_stop_job_from_different_systemd_bus_owner_is_rejected(tmp_path):
     ):
         j.append("STOP_JOB_DONE", job)
     assert j.verify()[0].sequence == 3
+
+
+@pytest.mark.parametrize(
+    ("property_name", "replacement"),
+    [
+        ("InvocationID", "c" * 32),
+        ("ControlGroup", "/system.slice/frontier-run@run-" + "c" * 24 + ".service"),
+    ],
+)
+def test_post_stop_properties_must_match_enrolled_invocation(
+    tmp_path, property_name, replacement
+):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    malformed = post_stop_body(j)
+    malformed["properties"][property_name] = replacement
+    with pytest.raises(JournalIntegrityError, match="does not match"):
+        j.append("POST_STOP_PROPERTIES", malformed)
+    assert j.verify()[0].sequence == 4
