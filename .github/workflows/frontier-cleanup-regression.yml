@@ -136,18 +136,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
+          root_junit="${RUNNER_TEMP}/frontier-root-cleanup-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.xml"
+          rm -f "${root_junit}"
           sudo -H env "PATH=${PATH}" "PYTHONPATH=${GITHUB_WORKSPACE}" "PYTHONDONTWRITEBYTECODE=1" \
             "$(command -v python)" -B -m pytest -p no:cacheprovider --assert=plain -q -rs \
-              --junitxml=artifacts/root-only-cleanup.junit.xml \
+              --junitxml="${root_junit}" \
               tests/test_tcb_runtime_probe_cleanup.py::test_cleanup_refuses_parent_owner_change_when_root_can_chown
-          if find ci sandbox tests -type f -path '*/__pycache__/*' -uid 0 -print -quit | grep -q .; then
-            echo "ROOT_TEST_WORKSPACE_OWNERSHIP=FAIL"
-            exit 1
-          fi
-          printf 'ROOT_TEST_WORKSPACE_OWNERSHIP=PASS\\n'
-          python - <<'PY'
+          python - "${root_junit}" <<'PY'
+          import sys
           import xml.etree.ElementTree as ET
-          root = ET.parse("artifacts/root-only-cleanup.junit.xml").getroot()
+          root = ET.parse(sys.argv[1]).getroot()
           suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
           assert sum(int(s.get("tests", "0")) for s in suites) == 1, "expected exactly one root-only test"
           assert sum(int(s.get("failures", "0")) for s in suites) == 0, "root-only test failed"
@@ -155,6 +153,13 @@ jobs:
           assert sum(int(s.get("skipped", "0")) for s in suites) == 0, "root-only test skipped"
           print("ROOT_ONLY_CLEANUP_JUNIT=PASS")
           PY
+          install -m 0644 "${root_junit}" artifacts/root-only-cleanup.junit.xml
+          rm -f "${root_junit}"
+          if find . -path './.git' -prune -o -uid 0 -print -quit | grep -q .; then
+            echo "ROOT_TEST_WORKSPACE_OWNERSHIP=FAIL"
+            exit 1
+          fi
+          printf 'ROOT_TEST_WORKSPACE_OWNERSHIP=PASS\\n'
 
       - name: Test worker PID namespace and pidfd identity resolver
         run: |

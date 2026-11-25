@@ -296,19 +296,38 @@ def test_cleanup_refuses_parent_owner_change_when_root_can_chown(tmp_path: Path)
 
     owned = tmp_path / "owned"
     owned.mkdir()
+    sentinel = owned / "must-survive.txt"
+    sentinel.write_text("preserve-on-parent-owner-drift", encoding="utf-8")
     registry = {}
     _register_owned_path(owned, registry)
     parent = tmp_path
     before = os.stat(parent, follow_symlinks=False)
     try:
         os.chown(parent, 65534, before.st_gid)
+        changed = os.stat(parent, follow_symlinks=False)
+        assert changed.st_uid == 65534, "root ownership mutation did not take effect"
+        assert changed.st_gid == before.st_gid
+        assert (changed.st_dev, changed.st_ino) == (before.st_dev, before.st_ino)
+
         errors: list[str] = []
         _remove_owned_path(owned, registry, errors)
-        assert owned.is_dir()
+
+        after_refusal = os.stat(parent, follow_symlinks=False)
+        assert after_refusal.st_uid == 65534
+        assert owned.is_dir(), "cleanup removed the path after parent-owner drift"
+        assert sentinel.read_text(encoding="utf-8") == "preserve-on-parent-owner-drift"
+        assert owned in registry, "refused cleanup discarded the pinned ownership record"
         assert errors and "parent directory identity/permissions changed" in errors[0]
     finally:
-        os.chown(parent, before.st_uid, before.st_gid)
-        # The refused entry remains registered with open descriptors; close them.
-        entry = registry.pop(owned, None)
-        if entry is not None:
-            entry.close()
+        try:
+            os.chown(parent, before.st_uid, before.st_gid)
+            restored = os.stat(parent, follow_symlinks=False)
+            assert restored.st_uid == before.st_uid, "parent UID restoration did not read back"
+            assert restored.st_gid == before.st_gid, "parent GID restoration did not read back"
+            assert (restored.st_dev, restored.st_ino) == (before.st_dev, before.st_ino)
+        finally:
+            # The refused entry retains open descriptors; close them even if
+            # owner restoration itself fails.
+            entry = registry.pop(owned, None)
+            if entry is not None:
+                entry.close()
