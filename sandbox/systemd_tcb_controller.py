@@ -1346,20 +1346,77 @@ class SystemdTcbController:
                 systemd_roots[match.group(1)] = path
 
         enrollment_ids: set[str] = set()
+        start_intent_ids: set[str] = set()
         for path in sorted(self.state_dir.iterdir()):
-            match = re.fullmatch(
+            enrollment_match = re.fullmatch(
                 r"(run-[0-9a-f]{24})\.enrollment\.json", path.name, re.ASCII
             )
-            if match is not None:
-                enrollment_ids.add(match.group(1))
+            if enrollment_match is not None:
+                enrollment_ids.add(enrollment_match.group(1))
+            start_intent_match = re.fullmatch(
+                r"(run-[0-9a-f]{24})\.start-intent\.json", path.name, re.ASCII
+            )
+            if start_intent_match is not None:
+                start_intent_ids.add(start_intent_match.group(1))
 
-        # A unit-shaped cgroup without its immutable signed enrollment cannot
-        # be attributed safely to this controller. Never stop or adopt it.
-        for run_id in sorted(set(systemd_roots) - enrollment_ids):
+        # Reconcile the union of three independent inventories. A durable
+        # start intent without an enrollment can represent a crash before
+        # enrollment, after StartUnit, or after a fast-exit/GC race. A matching
+        # unit-shaped cgroup without a start intent may be foreign. Neither is
+        # safe to adopt or stop from a name prefix, so record it explicitly as
+        # quarantined instead of silently omitting it from recovery.
+        un_enrolled_ids = (
+            set(systemd_roots) | start_intent_ids
+        ) - enrollment_ids
+        for run_id in sorted(un_enrolled_ids):
+            unit_name = self._unit_name(run_id)
+            cgroup_present = run_id in systemd_roots
+            if run_id not in start_intent_ids:
+                recovered.append({
+                    "run_id": run_id,
+                    "unit_name": unit_name,
+                    "status": "QUARANTINED_NO_ENROLLMENT",
+                    "reason": "matching cgroup exists without controller start-intent",
+                })
+                continue
+
+            try:
+                intent_record, intent_digest = self._read_start_intent_record(run_id)
+                journal = self._stop_journal(run_id)
+                _head, wal_entries = journal.verify()
+                expected_start = self._run_start_intent_body(
+                    intent_record, intent_digest
+                )
+                if (
+                    not wal_entries
+                    or wal_entries[0].event != "RUN_START_INTENT"
+                    or dict(wal_entries[0].body) != expected_start
+                ):
+                    raise TcbBlocked(
+                        "anchored RUN_START_INTENT does not match the durable start-intent file"
+                    )
+                start_job_done = any(
+                    entry.event == "START_JOB_DONE" for entry in wal_entries
+                )
+                if start_job_done and cgroup_present:
+                    status = "QUARANTINED_START_JOB_NO_ENROLLMENT"
+                    reason = "StartUnit completion is anchored but signed enrollment is absent"
+                elif start_job_done:
+                    status = "QUARANTINED_START_JOB_NO_CGROUP"
+                    reason = "StartUnit completion is anchored but cgroup/enrollment evidence is absent"
+                else:
+                    status = "QUARANTINED_START_INTENT_NO_ENROLLMENT"
+                    reason = "start side-effect outcome is ambiguous; no Stop/NoSuchUnit inference"
+            except Exception as exc:
+                status = "QUARANTINED_UNTRUSTED_START_CHAIN"
+                reason = f"{type(exc).__name__}: {str(exc)[:200]}"
+
             recovered.append({
                 "run_id": run_id,
-                "unit_name": systemd_roots[run_id].name,
-                "status": "QUARANTINED_NO_ENROLLMENT",
+                "unit_name": unit_name,
+                "status": status,
+                "reason": reason,
+                "systemd_cgroup_present": "true" if cgroup_present else "false",
             })
 
         for run_id in sorted(enrollment_ids):
