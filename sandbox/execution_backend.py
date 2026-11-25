@@ -1931,6 +1931,9 @@ class SandboxExecutionBackend:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
         fd = os.open(path, flags, mode)
         try:
+            # os.open(mode=...) is filtered by the caller's umask. Enforce the
+            # requested worker-readable, non-writable mode on the opened inode.
+            os.fchmod(fd, mode)
             view = memoryview(data)
             while view:
                 written = os.write(fd, view)

@@ -10,6 +10,7 @@ import json
 import os
 import selectors
 import select
+import stat
 import subprocess
 import sys
 import time
@@ -152,6 +153,19 @@ def test_full_sandbox_lifecycle_via_bubblewrap():
             pytest.skip(f"trusted worker seccomp/bootstrap inputs are unavailable: {exc}")
         cgroup_leaf = backend.cgroup.create(run_id, backend.limits)
         workspace = backend._prepare_lifecycle_workspace(run_id)
+        workspace_file_modes = {
+            path.name: stat.S_IMODE(path.stat().st_mode)
+            for path in workspace.iterdir()
+            if path.is_file() and not path.is_symlink()
+        }
+        assert stat.S_IMODE(workspace.stat().st_mode) == 0o555
+        assert workspace_file_modes and all(
+            mode == 0o444 for mode in workspace_file_modes.values()
+        ), workspace_file_modes
+        print("WORKSPACE_PERMISSION_EVIDENCE=PASS", {
+            "directory_mode": oct(stat.S_IMODE(workspace.stat().st_mode)),
+            "file_modes": {name: oct(mode) for name, mode in workspace_file_modes.items()},
+        }, flush=True)
         seccomp_fd, _digest, _rules = build_bwrap_filter_fd()
         status_r, status_w = os.pipe()
         os.set_blocking(status_r, False)
