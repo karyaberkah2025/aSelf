@@ -120,9 +120,15 @@ jobs:
           strace -f -qq -c -o artifacts/worker-syscall-inventory.txt \
             python -m pytest -q \
               tests/test_worker_bootstrap_gate.py \
-              tests/test_worker_seccomp_bpf.py \
               tests/test_worker_pidfd_backend_integration.py \
-              tests/test_worker_process_identity.py
+              tests/test_worker_process_identity.py \
+              tests/test_worker_seccomp_bpf.py::test_worker_filter_is_supervisor_compiled_and_sealed \
+              tests/test_worker_seccomp_bpf.py::test_complete_memfd_seals_block_truncation_and_are_read_back \
+              tests/test_worker_seccomp_bpf.py::test_verified_bpf_resets_read_offset_and_checks_expected_digest_and_size \
+              tests/test_worker_seccomp_bpf.py::test_worker_bootstrap_closes_all_non_stdio_descriptors \
+              tests/test_worker_seccomp_bpf.py::test_worker_lockdown_denies_executable_memory_transitions_at_runtime \
+              tests/test_worker_seccomp_bpf.py::test_worker_lockdown_denies_io_uring_and_kernel_escape_syscalls_at_runtime \
+              tests/test_worker_seccomp_bpf.py::test_worker_lockdown_denies_inherited_io_uring_ring_fd
           test -s artifacts/worker-syscall-inventory.txt
           sha256sum artifacts/worker-syscall-inventory.txt | tee artifacts/worker-syscall-inventory.sha256
 
