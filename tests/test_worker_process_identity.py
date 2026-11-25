@@ -81,7 +81,7 @@ def _open(proc, cgroup_root, leaf, fd, status_pid=4000, target_pid=4321):
 
 
 def test_resolves_bwrap_status_init_to_unique_direct_worker_child(tmp_path):
-    proc, cgroup_root, leaf, fd = _fixture(worker_nspid="4321 2")
+    proc, cgroup_root, leaf, fd = _fixture(tmp_path, worker_nspid="4321 2")
     try:
         result_fd, identity = _open(proc, cgroup_root, leaf, fd)
         assert result_fd == fd
@@ -97,7 +97,7 @@ def test_resolves_bwrap_status_init_to_unique_direct_worker_child(tmp_path):
 
 
 def test_accepts_status_pid_when_it_is_already_the_worker(tmp_path):
-    proc, cgroup_root, leaf, fd = _fixture(worker_nspid="4321 3")
+    proc, cgroup_root, leaf, fd = _fixture(tmp_path, worker_nspid="4321 3")
     try:
         _result_fd, identity = _open(
             proc, cgroup_root, leaf, fd, status_pid=4321, target_pid=4321
@@ -110,7 +110,7 @@ def test_accepts_status_pid_when_it_is_already_the_worker(tmp_path):
 
 
 def test_does_not_assume_a_fixed_inner_worker_pid(tmp_path):
-    proc, cgroup_root, leaf, fd = _fixture(worker_nspid="4321 7")
+    proc, cgroup_root, leaf, fd = _fixture(tmp_path, worker_nspid="4321 7")
     try:
         _result_fd, identity = _open(proc, cgroup_root, leaf, fd)
         assert identity["nspid"] == [4321, 7]
@@ -119,7 +119,7 @@ def test_does_not_assume_a_fixed_inner_worker_pid(tmp_path):
 
 
 def test_rejects_ambiguous_multiple_direct_children(tmp_path):
-    proc, cgroup_root, leaf, fd = _fixture()
+    proc, cgroup_root, leaf, fd = _fixture(tmp_path)
     namespace = proc / "4321" / "ns" / "pid"
     _write_process(
         proc, 4322, parent=4000, nspid="4322 3", cgroup="/frontier/run-1",
@@ -135,7 +135,7 @@ def test_rejects_ambiguous_multiple_direct_children(tmp_path):
 
 
 def test_rejects_worker_outside_exact_run_cgroup(tmp_path):
-    proc, cgroup_root, leaf, fd = _fixture(worker_cgroup="/frontier/other-run")
+    proc, cgroup_root, leaf, fd = _fixture(tmp_path, worker_cgroup="/frontier/other-run")
     (leaf / "cgroup.procs").write_text("100\n4000\n", encoding="ascii")
     try:
         with pytest.raises(WorkerIdentityError, match="exactly one direct application child"):
@@ -145,7 +145,7 @@ def test_rejects_worker_outside_exact_run_cgroup(tmp_path):
 
 
 def test_rejects_worker_in_another_pid_namespace(tmp_path):
-    proc, cgroup_root, leaf, fd = _fixture()
+    proc, cgroup_root, leaf, fd = _fixture(tmp_path)
     other_namespace = tmp_path / "pidns-other"
     other_namespace.write_text("other namespace", encoding="ascii")
     worker_ns = proc / "4321" / "ns" / "pid"
@@ -159,7 +159,7 @@ def test_rejects_worker_in_another_pid_namespace(tmp_path):
 
 
 def test_rejects_worker_missing_from_cgroup_procs(tmp_path):
-    proc, cgroup_root, leaf, fd = _fixture()
+    proc, cgroup_root, leaf, fd = _fixture(tmp_path)
     (leaf / "cgroup.procs").write_text("100\n4000\n", encoding="ascii")
     try:
         with pytest.raises(WorkerIdentityError, match="exactly one direct application child"):
@@ -169,7 +169,7 @@ def test_rejects_worker_missing_from_cgroup_procs(tmp_path):
 
 
 def test_rejects_pidfd_for_different_process(tmp_path):
-    proc, cgroup_root, leaf, fd = _fixture()
+    proc, cgroup_root, leaf, fd = _fixture(tmp_path)
     try:
         with pytest.raises(WorkerIdentityError, match="does not identify"):
             _open(proc, cgroup_root, leaf, fd, target_pid=4000)
@@ -178,7 +178,7 @@ def test_rejects_pidfd_for_different_process(tmp_path):
 
 
 def test_rejects_pid_reuse_during_open(tmp_path):
-    proc, cgroup_root, leaf, fd = _fixture()
+    proc, cgroup_root, leaf, fd = _fixture(tmp_path)
 
     def racing_pidfd_open(pid, flags):
         stat_path = proc / str(pid) / "stat"
