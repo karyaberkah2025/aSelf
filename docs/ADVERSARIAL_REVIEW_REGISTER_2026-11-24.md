@@ -204,3 +204,10 @@ The same commit updates WAL and stop-recovery test fixtures for the new transiti
 Commit f49491dce7bcd9e7aa81f6b1278ed3417a6921ed (see source history) also corrected cgroup proof FD handling: EBADF and ESTALE now produce UNKNOWN rather than DEAD. A closed local descriptor is not kernel evidence that the cgroup was removed. The adversarial regression test is committed but NOT_RUN.
 
 Remaining: StartUnit timeout/lost reply still leaves only RUN_START_INTENT and is quarantined; failed-enrollment compensation still uses a direct UnitPin stop outside the anchored STOP WAL. Do not mark these paths closed.
+
+
+## Final observation binds StartUnit event — 25 November 2026
+
+Commit 755d46e766c844c4a955e9ed324188f90353597a updates SystemdTcbController.observe_after_stop(): final stop-WAL verification now requires exactly one START_JOB_DONE record for the enrolled unit, in addition to STOP_INTENT, STOP_JOB_DONE, POST_STOP_PROPERTIES and CLEANUP_VERIFIED. The minimum WAL sequence is now six records for the direct-cleanup lifecycle (RUN_START_INTENT, START_JOB_DONE, STOP_INTENT, STOP_JOB_DONE, POST_STOP_PROPERTIES, CLEANUP_VERIFIED). This prevents a final observation from being treated as complete when StartUnit completion was never durably recorded. Tests remain NOT_RUN.
+
+Current integration branch head at this update: 755d46e766c844c4a955e9ed324188f90353597a. No Actions were run.
