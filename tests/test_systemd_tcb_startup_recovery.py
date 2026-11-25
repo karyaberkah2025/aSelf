@@ -4,9 +4,12 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+import hashlib
+import json
 import pytest
 
 from sandbox.systemd_tcb_controller import SystemdTcbController, TcbBlocked
+from sandbox.tcb_state_wal import JournalHead, StopRecoveryJournal
 from sandbox.execution_backend import SandboxExecutionBackend
 from sandbox.systemd_tcb_client import SystemdTcbClient
 
@@ -361,3 +364,148 @@ def test_tcb_daemon_close_preserves_active_systemd_run_for_next_adoption():
         os.fstat(launcher_fd)
     with pytest.raises(OSError):
         os.fstat(private_key_fd)
+
+
+class _MemoryAnchor:
+    def __init__(self):
+        self.heads = {}
+
+    def read_head(self, run_id):
+        return self.heads.get(run_id, JournalHead())
+
+    def compare_and_swap(self, run_id, expected, replacement):
+        if self.read_head(run_id) != expected:
+            return False
+        if replacement.sequence != expected.sequence + 1:
+            return False
+        self.heads[run_id] = replacement
+        return True
+
+
+def _write_unenrolled_start_intent(controller, *, start_job_done, cgroup_present):
+    run_id = "run-" + "e" * 24
+    unit = controller._unit_name(run_id)
+    record = {
+        "schema": "frontier-tcb-start-intent-v1",
+        "sequence": 1,
+        "run_id": run_id,
+        "unit_name": unit,
+        "controller_nonce": "9" * 64,
+        "boot_id": "11111111-2222-3333-4444-555555555555",
+        "created_unix_ns": 1,
+        "policy_digest": "a" * 64,
+        "payload_digest": "b" * 64,
+        "backend_owner": {
+            "pid": 123,
+            "uid": 1001,
+            "gid": 1001,
+            "process_start_time": "456",
+            "boot_id": "11111111-2222-3333-4444-555555555555",
+        },
+    }
+    payload = StopRecoveryJournal.canonical_bytes(record)
+    path = controller.state_dir / f"{run_id}.start-intent.json"
+    fd = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+        0o400,
+    )
+    try:
+        os.write(fd, payload)
+        os.fchmod(fd, 0o400)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    digest = hashlib.sha256(payload).hexdigest()
+    journal = StopRecoveryJournal(
+        controller.state_dir,
+        run_id,
+        uid=controller.tcb_uid,
+        gid=controller.tcb_gid,
+        anchor=controller.wal_anchor,
+    )
+    journal.append(
+        "RUN_START_INTENT",
+        controller._run_start_intent_body(record, digest),
+    )
+    if start_job_done:
+        journal.append("START_JOB_DONE", {
+            "sender": ":1.42",
+            "job_path": "/org/freedesktop/systemd1/job/42",
+            "unit_name": unit,
+            "result": "done",
+        })
+    if cgroup_present:
+        root = controller.cgroup_root / "system.slice" / unit
+        root.mkdir()
+    return run_id, unit
+
+
+def _un_enrolled_recovery_controller(tmp_path):
+    system_slice = tmp_path / "system.slice"
+    system_slice.mkdir()
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    controller = object.__new__(SystemdTcbController)
+    controller.cgroup_root = tmp_path
+    controller.state_dir = state
+    controller.tcb_uid = os.getuid()
+    controller.tcb_gid = os.getgid()
+    controller.wal_anchor = _MemoryAnchor()
+    controller._runs = {}
+    controller._pending_unit_pins = {}
+    return controller
+
+
+def test_startup_recovery_inventories_start_intent_without_cgroup_or_enrollment(tmp_path):
+    controller = _un_enrolled_recovery_controller(tmp_path)
+    run_id, unit = _write_unenrolled_start_intent(
+        controller, start_job_done=False, cgroup_present=False
+    )
+
+    result = controller.recover_startup_orphans(timeout_seconds=0.2)
+
+    assert result == [{
+        "run_id": run_id,
+        "unit_name": unit,
+        "status": "QUARANTINED_START_INTENT_NO_ENROLLMENT",
+        "reason": "start side-effect outcome is ambiguous; no Stop/NoSuchUnit inference",
+        "systemd_cgroup_present": "false",
+    }]
+
+
+def test_startup_recovery_quarantines_anchored_start_without_enrollment_and_never_stops(tmp_path):
+    controller = _un_enrolled_recovery_controller(tmp_path)
+    run_id, unit = _write_unenrolled_start_intent(
+        controller, start_job_done=True, cgroup_present=True
+    )
+    calls = []
+    controller._run = lambda argv, **kwargs: calls.append(tuple(argv))
+
+    result = controller.recover_startup_orphans(timeout_seconds=0.2)
+
+    assert result == [{
+        "run_id": run_id,
+        "unit_name": unit,
+        "status": "QUARANTINED_START_JOB_NO_ENROLLMENT",
+        "reason": "StartUnit completion is anchored but signed enrollment is absent",
+        "systemd_cgroup_present": "true",
+    }]
+    assert calls == []
+    assert (controller.cgroup_root / "system.slice" / unit).is_dir()
+
+
+def test_startup_recovery_quarantines_start_intent_with_unverifiable_anchor(tmp_path):
+    controller = _un_enrolled_recovery_controller(tmp_path)
+    run_id, unit = _write_unenrolled_start_intent(
+        controller, start_job_done=True, cgroup_present=False
+    )
+    controller.wal_anchor = None
+
+    result = controller.recover_startup_orphans(timeout_seconds=0.2)
+
+    assert result[0]["run_id"] == run_id
+    assert result[0]["unit_name"] == unit
+    assert result[0]["status"] == "QUARANTINED_UNTRUSTED_START_CHAIN"
+    assert "anchor" in result[0]["reason"].lower()
+
