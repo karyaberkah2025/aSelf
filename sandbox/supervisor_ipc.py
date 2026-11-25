@@ -48,6 +48,7 @@ _EXECUTION_STATUSES = {
     "CLEANUP_FAILED",
     "TIMED_OUT",
     "OUTPUT_LIMIT_EXCEEDED",
+    "ISOLATION_EVIDENCE_FAILED",
     "EXITED",
 }
 
@@ -188,6 +189,7 @@ def _validate_containment(
             "EXITED",
             "TIMED_OUT",
             "OUTPUT_LIMIT_EXCEEDED",
+            "ISOLATION_EVIDENCE_FAILED",
         }:
             raise ValueError(
                 "execution status conflicts with successful containment"

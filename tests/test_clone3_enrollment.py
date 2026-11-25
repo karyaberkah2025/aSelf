@@ -100,7 +100,7 @@ def test_clone3_rejects_domain_invalid_target(tmp_path):
     finally:
         os.close(fd)
 
-def test_native_launcher_fails_closed_when_kernel_rejects_non_cgroup_fd(tmp_path):
+def test_native_launcher_fails_closed_before_unsafe_clone3_enrollment(tmp_path):
     launcher = Path(".venv/bin/frontier-clone3-launcher").resolve()
     if not launcher.is_file():
         pytest.skip("native clone3 launcher was not compiled in this environment")
@@ -131,6 +131,9 @@ def test_native_launcher_fails_closed_when_kernel_rejects_non_cgroup_fd(tmp_path
         ({"cgroup_fd": 4, "executable_fd": 5, "keep_fds": (4,)}, "must not include cgroup"),
         ({"cgroup_fd": 4, "executable_fd": 5, "keep_fds": (5,)}, "must not include cgroup"),
         ({"cgroup_fd": 4, "executable_fd": 5, "keep_fds": (3,)}, "FD 3 is reserved"),
+        ({"cgroup_fd": 0, "executable_fd": 5, "keep_fds": ()}, "FD >= 4"),
+        ({"cgroup_fd": 4, "executable_fd": 2, "keep_fds": ()}, "FD >= 4"),
+        ({"cgroup_fd": 4, "executable_fd": 5, "keep_fds": (1,)}, "FDs >= 4"),
         ({"cgroup_fd": 4, "executable_fd": 5, "keep_fds": (8, 8)}, "duplicate descriptors"),
         ({"cgroup_fd": True, "executable_fd": 5, "keep_fds": ()}, "exact FDs"),
         ({"cgroup_fd": 4, "executable_fd": 5, "launcher_fd": 4, "keep_fds": ()}, "must be distinct"),

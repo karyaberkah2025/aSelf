@@ -580,6 +580,40 @@ class LinuxOSEvidenceCollector:
     """Collect raw OS observations while the sandbox child is still running."""
 
     NAMESPACE_NAMES = ("user", "mnt", "pid", "net", "ipc", "uts")
+    CAPABILITY_STATUS_FIELDS = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+
+    @staticmethod
+    def _credential_boundary(status: dict[str, str]) -> dict[str, Any]:
+        """Parse worker group/capability state; missing or malformed evidence fails closed."""
+        raw_groups = status.get("Groups")
+        group_tokens = raw_groups.split() if isinstance(raw_groups, str) else []
+        groups_valid = (
+            isinstance(raw_groups, str)
+            and all(token.isascii() and token.isdecimal() for token in group_tokens)
+        )
+        group_ids = [int(token, 10) for token in group_tokens] if groups_valid else None
+
+        capability_sets: dict[str, int | None] = {}
+        capability_fields_valid = True
+        for field in LinuxOSEvidenceCollector.CAPABILITY_STATUS_FIELDS:
+            raw_value = status.get(field)
+            if not isinstance(raw_value, str) or re.fullmatch(r"[0-9a-fA-F]+", raw_value) is None:
+                capability_sets[field] = None
+                capability_fields_valid = False
+            else:
+                capability_sets[field] = int(raw_value, 16)
+
+        return {
+            "supplementary_groups": group_ids,
+            "supplementary_groups_valid": groups_valid,
+            "no_supplementary_groups": groups_valid and group_ids == [],
+            "capability_sets": capability_sets,
+            "capability_sets_valid": capability_fields_valid,
+            "all_capabilities_dropped": (
+                capability_fields_valid
+                and all(value == 0 for value in capability_sets.values())
+            ),
+        }
 
     @staticmethod
     def _status(pid: int) -> dict[str, str]:
@@ -733,6 +767,7 @@ class LinuxOSEvidenceCollector:
             "pids.max": (cgroup_leaf / "pids.max").read_text().strip(),
             "cpu.max": (cgroup_leaf / "cpu.max").read_text().strip(),
         }
+        credential_boundary = self._credential_boundary(status)
         uid_fields = status.get("Uid", "").split()
         gid_fields = status.get("Gid", "").split()
         uid_dropped = (
@@ -755,7 +790,8 @@ class LinuxOSEvidenceCollector:
                 status.get("Seccomp_filters", "0").isdigit()
                 and int(status["Seccomp_filters"]) >= 2
             ),
-            "all_capabilities_dropped": int(status.get("CapEff", "-1"), 16) == 0,
+            "no_supplementary_groups": credential_boundary["no_supplementary_groups"],
+            "all_capabilities_dropped": credential_boundary["all_capabilities_dropped"],
             "workspace_mount_readonly": mount_ro,
             "only_loopback_interface": interfaces == ["lo"],
             "no_default_network_route": no_default_route,
@@ -778,6 +814,8 @@ class LinuxOSEvidenceCollector:
             "seccomp_mode": status.get("Seccomp"),
             "seccomp_filters": status.get("Seccomp_filters"),
             "cap_eff": status.get("CapEff"),
+            "capability_sets": credential_boundary["capability_sets"],
+            "supplementary_groups": credential_boundary["supplementary_groups"],
             "namespace_links": namespaces,
             "host_namespace_links": host_namespaces,
             "namespace_isolation_checks": ns_isolated,
@@ -799,6 +837,72 @@ class LinuxOSEvidenceCollector:
                 "this_record_is_not_an_independent_os_isolation_certificate",
             ],
         }
+
+
+_WORKER_EVIDENCE_CHECKS = frozenset({
+    "all_required_namespaces_distinct",
+    "worker_uid_non_root",
+    "worker_gid_non_root",
+    "no_new_privs",
+    "seccomp_filter_active",
+    "seccomp_filter_layers_at_least_two",
+    "no_supplementary_groups",
+    "all_capabilities_dropped",
+    "workspace_mount_readonly",
+    "only_loopback_interface",
+    "no_default_network_route",
+    "process_in_run_cgroup",
+    "memory_limit_matches",
+    "pids_limit_matches",
+    "cpu_limit_matches",
+})
+
+
+def _worker_os_evidence_complete(evidence: dict[str, Any] | None) -> bool:
+    """Require the complete host-observed worker boundary, including credentials."""
+    if type(evidence) is not dict:
+        return False
+    if evidence.get("collection_status") != "OBSERVATIONS_COMPLETE":
+        return False
+    checks = evidence.get("checks")
+    if (
+        type(checks) is not dict
+        or set(checks) != _WORKER_EVIDENCE_CHECKS
+        or any(value is not True for value in checks.values())
+    ):
+        return False
+    if evidence.get("supplementary_groups") != []:
+        return False
+    capabilities = evidence.get("capability_sets")
+    if (
+        type(capabilities) is not dict
+        or set(capabilities) != set(LinuxOSEvidenceCollector.CAPABILITY_STATUS_FIELDS)
+        or any(type(value) is not int or value != 0 for value in capabilities.values())
+    ):
+        return False
+    return True
+
+
+def _derive_isolation_status(
+    *,
+    tcb_active: bool,
+    tcb_verdict_status: str | None,
+    tcb_verdict_code: str | None,
+    evidence: dict[str, Any] | None,
+) -> str:
+    """Do not let a TCB verdict override missing/incomplete worker OS evidence."""
+    evidence_ok = _worker_os_evidence_complete(evidence)
+    if tcb_active:
+        if tcb_verdict_status != "VERIFIED":
+            return "TCB_INCOMPLETE:" + str(tcb_verdict_code or "NO_VERDICT")
+        if not evidence_ok:
+            return "TCB_INCOMPLETE:OS_EVIDENCE_INCOMPLETE"
+        return "VERIFIED"
+    return (
+        "OBSERVATIONS_COMPLETE_UNAUTHENTICATED"
+        if evidence_ok
+        else "NOT_ATTESTED"
+    )
 
 
 class SandboxExecutionBackend:
@@ -2480,6 +2584,7 @@ class SandboxExecutionBackend:
         output_limit_exceeded = False
         os_evidence_id: str | None = None
         collected_evidence: dict[str, Any] | None = None
+        evidence_policy_violation: str | None = None
         policy_manifest: dict[str, Any] | None = None
         policy_digest: str | None = None
         exit_code = 125
@@ -2870,8 +2975,16 @@ class SandboxExecutionBackend:
             child_pid: int | None = None
             evidence_attempted = False
             open_streams = {"stdout", "stderr", "status"}
+            evidence_deadline = time.monotonic() + min(
+                2.0, self.limits.wall_time_seconds
+            )
 
             while open_streams or not self._pidfd_is_readable(process_pidfd):
+                if not evidence_attempted and time.monotonic() >= evidence_deadline:
+                    evidence_policy_violation = (
+                        "trusted worker identity observation missed its admission deadline"
+                    )
+                    break
                 if time.monotonic() - started > self.limits.wall_time_seconds:
                     timed_out = True
                     break
@@ -2930,19 +3043,33 @@ class SandboxExecutionBackend:
                                     "sandbox-os-evidence",
                                     canonicalize_to_bytes(collected_evidence),
                                 )
+                                if not _worker_os_evidence_complete(collected_evidence):
+                                    evidence_policy_violation = (
+                                        "worker OS evidence is incomplete or violates "
+                                        "the credential/confinement contract"
+                                    )
+                                    break
                             except Exception as exc:
                                 collected_evidence = {
                                     "collection_status": "COLLECTION_FAILED",
                                     "reason": f"{type(exc).__name__}: {exc}",
                                     "trust_status": "UNAUTHENTICATED",
                                 }
-                if timed_out or output_limit_exceeded:
+                                evidence_policy_violation = (
+                                    "worker OS evidence collection failed"
+                                )
+                                break
+                if timed_out or output_limit_exceeded or evidence_policy_violation:
                     break
                 if self._pidfd_is_readable(process_pidfd) and not selector.get_map():
                     break
 
             selector.close()
             selector = None
+            if not evidence_attempted and evidence_policy_violation is None:
+                evidence_policy_violation = (
+                    "trusted worker identity observation was not received"
+                )
 
             # One finalizer owns resource sampling, cgroup.kill, populated=0
             # verification, conditional cgroup removal, descriptor closure and workspace handling.
@@ -2973,6 +3100,8 @@ class SandboxExecutionBackend:
                 execution_status = "TIMED_OUT"
             elif output_limit_exceeded:
                 execution_status = "OUTPUT_LIMIT_EXCEEDED"
+            elif evidence_policy_violation is not None:
+                execution_status = "ISOLATION_EVIDENCE_FAILED"
             else:
                 execution_status = "EXITED"
 
@@ -3009,30 +3138,19 @@ class SandboxExecutionBackend:
                 "verification-result", canonicalize_to_bytes(verification)
             )
 
-            evidence_ok = bool(
-                collected_evidence
-                and collected_evidence.get("collection_status")
-                == "OBSERVATIONS_COMPLETE"
-            )
+            evidence_ok = _worker_os_evidence_complete(collected_evidence)
             tcb_attestation_artifact_id = None
             if cleanup_evidence.get("tcb_attestation") is not None:
                 tcb_attestation_artifact_id = self.store.put(
                     "tcb-attestation-evidence",
                     canonicalize_to_bytes(cleanup_evidence["tcb_attestation"]),
                 )
-            if tcb_run is not None:
-                isolation_status = (
-                    "VERIFIED"
-                    if cleanup_evidence.get("tcb_verdict_status") == "VERIFIED"
-                    else "TCB_INCOMPLETE:"
-                    + str(cleanup_evidence.get("tcb_verdict_code") or "NO_VERDICT")
-                )
-            else:
-                isolation_status = (
-                    "OBSERVATIONS_COMPLETE_UNAUTHENTICATED"
-                    if evidence_ok
-                    else "NOT_ATTESTED"
-                )
+            isolation_status = _derive_isolation_status(
+                tcb_active=tcb_run is not None,
+                tcb_verdict_status=cleanup_evidence.get("tcb_verdict_status"),
+                tcb_verdict_code=cleanup_evidence.get("tcb_verdict_code"),
+                evidence=collected_evidence,
+            )
             return SandboxRunResult(
                 run_id=run_id,
                 execution_status=execution_status,

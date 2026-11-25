@@ -5,12 +5,13 @@
  * execveat; it never returns to CPython. The parent sends the enrolled pidfd
  * to the TCB over an already-connected Unix SOCK_SEQPACKET socket.
  *
- * Build with: cc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -o frontier-clone3-launcher frontier_clone3_launcher.c
+ * Build with: python -m ci.build_clone3_launcher
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/capability.h>
 #include <linux/sched.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -90,6 +92,110 @@ static void child_fail(int error_fd, int error_code) {
     _exit(126);
 }
 
+/*
+ * The launcher must inherit an already-confined service identity. It must not
+ * attempt a privilege transition after clone3, and it must never carry host
+ * supplementary groups into the execution boundary.
+ */
+static int validate_no_capability_authority(void) {
+    struct __user_cap_header_struct header = {
+        .version = _LINUX_CAPABILITY_VERSION_3,
+        .pid = 0
+    };
+    struct __user_cap_data_struct data[_LINUX_CAPABILITY_U32S_3];
+    memset(data, 0, sizeof(data));
+
+    if (syscall(SYS_capget, &header, data) < 0) return errno;
+    for (size_t i = 0; i < _LINUX_CAPABILITY_U32S_3; i++) {
+        if (data[i].effective != 0 ||
+            data[i].permitted != 0 ||
+            data[i].inheritable != 0) return EPERM;
+    }
+
+    int no_new_privileges = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+    if (no_new_privileges < 0) return errno;
+    if (no_new_privileges != 1) return EPERM;
+
+    for (int capability = 0; capability <= CAP_LAST_CAP; capability++) {
+        int bounding = prctl(PR_CAPBSET_READ, capability, 0, 0, 0);
+        if (bounding < 0) return errno;
+        if (bounding != 0) return EPERM;
+
+        int ambient = prctl(
+            PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, capability, 0, 0
+        );
+        if (ambient < 0) return errno;
+        if (ambient != 0) return EPERM;
+    }
+    return 0;
+}
+
+static int validate_runtime_identity(uid_t target_uid, gid_t target_gid) {
+    uid_t real_uid, effective_uid, saved_uid;
+    gid_t real_gid, effective_gid, saved_gid;
+
+    if (getresuid(&real_uid, &effective_uid, &saved_uid) < 0) return errno;
+    if (getresgid(&real_gid, &effective_gid, &saved_gid) < 0) return errno;
+
+    if (real_uid == 0 || real_uid != effective_uid || real_uid != saved_uid ||
+        real_uid != target_uid) return EPERM;
+    if (real_gid == 0 || real_gid != effective_gid || real_gid != saved_gid ||
+        real_gid != target_gid) return EPERM;
+
+    int supplementary_count = getgroups(0, NULL);
+    if (supplementary_count < 0) return errno;
+    if (supplementary_count != 0) return EPERM;
+
+    int capability_error = validate_no_capability_authority();
+    if (capability_error != 0) return capability_error;
+    return 0;
+}
+
+/* Validate every descriptor role before clone3 can create a process. */
+static int validate_fd_roles(
+    int cgroup_fd, int exec_fd, int notify_fd, int error_fd,
+    const int *keep, size_t keep_count
+) {
+    struct stat st;
+    int flags;
+
+    if (cgroup_fd < 4 || exec_fd < 4 || notify_fd < 4 || error_fd < 4)
+        return EINVAL;
+
+    if (fstat(cgroup_fd, &st) < 0 || !S_ISDIR(st.st_mode)) return EBADF;
+    flags = fcntl(cgroup_fd, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) != O_RDONLY) return EBADF;
+
+    if (fstat(exec_fd, &st) < 0 || !S_ISREG(st.st_mode)) return EBADF;
+    flags = fcntl(exec_fd, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) != O_RDONLY) return EBADF;
+
+    int socket_type = 0;
+    socklen_t socket_type_len = sizeof(socket_type);
+    if (getsockopt(notify_fd, SOL_SOCKET, SO_TYPE,
+                   &socket_type, &socket_type_len) < 0 ||
+        socket_type != SOCK_SEQPACKET) return ENOTSOCK;
+#ifdef SO_DOMAIN
+    int socket_domain = 0;
+    socklen_t socket_domain_len = sizeof(socket_domain);
+    if (getsockopt(notify_fd, SOL_SOCKET, SO_DOMAIN,
+                   &socket_domain, &socket_domain_len) < 0 ||
+        socket_domain != AF_UNIX) return EAFNOSUPPORT;
+#endif
+    struct sockaddr_storage peer_address;
+    socklen_t peer_address_len = sizeof(peer_address);
+    if (getpeername(notify_fd, (struct sockaddr *)&peer_address,
+                    &peer_address_len) < 0) return ENOTCONN;
+
+    if (fstat(error_fd, &st) < 0 || !S_ISFIFO(st.st_mode)) return EBADF;
+    flags = fcntl(error_fd, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) != O_WRONLY) return EBADF;
+    for (size_t i = 0; i < keep_count; i++) {
+        if (keep[i] < 4 || fcntl(keep[i], F_GETFD) < 0) return EBADF;
+    }
+    return 0;
+}
+
 static void close_unlisted(const int *keep, size_t keep_count) {
     /* close_range is used in intervals so the allowlist remains open. */
     int sorted[130];
@@ -160,12 +266,12 @@ int main(int argc, char **argv) {
         i += 2;
     }
     if (i >= argc || strcmp(argv[i], "--") != 0 || i + 1 >= argc ||
-        cgroup_fd < 0 || exec_fd < 0 || notify_fd < 0 ||
+        cgroup_fd < 0 || exec_fd < 0 || notify_fd < 0 || error_fd < 0 ||
         target_uid == (uid_t)-1 || target_gid == (gid_t)-1) return 64;
     char **child_argv = &argv[i + 1];
 
     /* Every descriptor role must be unambiguous. FD 3 is reserved for the
-     * pinned executable in the worker and cannot be a keep-fd. */
+     * pinned executable in the worker; every passed descriptor is >= 4. */
     int fixed_fds[] = { cgroup_fd, exec_fd, notify_fd, error_fd };
     for (size_t a = 0; a < sizeof(fixed_fds) / sizeof(fixed_fds[0]); a++) {
         for (size_t b = a + 1; b < sizeof(fixed_fds) / sizeof(fixed_fds[0]); b++) {
@@ -173,13 +279,25 @@ int main(int argc, char **argv) {
         }
     }
     for (size_t a = 0; a < keep_count; a++) {
-        if (keep[a] == 3) return 64;
+        if (keep[a] < 4) return 64;
         for (size_t b = 0; b < sizeof(fixed_fds) / sizeof(fixed_fds[0]); b++) {
             if (keep[a] == fixed_fds[b]) return 64;
         }
         for (size_t b = a + 1; b < keep_count; b++) {
             if (keep[a] == keep[b]) return 64;
         }
+    }
+
+    int fd_error = validate_fd_roles(
+        cgroup_fd, exec_fd, notify_fd, error_fd, keep, keep_count
+    );
+    if (fd_error != 0) return 64;
+
+    int identity_error = validate_runtime_identity(target_uid, target_gid);
+    if (identity_error != 0) {
+        ssize_t written = write(error_fd, &identity_error, sizeof(identity_error));
+        if (written != (ssize_t)sizeof(identity_error)) return 74;
+        return 65;
     }
 
     int pidfd = -1;
@@ -198,18 +316,11 @@ int main(int argc, char **argv) {
         return 70;
     }
     if (child == 0) {
-        /* No Python, allocation, logging, or nonessential runtime after clone3. */
-        uid_t real_uid, effective_uid, saved_uid;
-        gid_t real_gid, effective_gid, saved_gid;
-        if (getresuid(&real_uid, &effective_uid, &saved_uid) < 0) child_fail(error_fd, errno);
-        if (getresgid(&real_gid, &effective_gid, &saved_gid) < 0) child_fail(error_fd, errno);
-        if (target_gid != real_gid || target_gid != effective_gid || target_gid != saved_gid) {
-            if (setgroups(0, NULL) < 0) child_fail(error_fd, errno);
-            if (setresgid(target_gid, target_gid, target_gid) < 0) child_fail(error_fd, errno);
-        }
-        if (target_uid != real_uid || target_uid != effective_uid || target_uid != saved_uid) {
-            if (setresuid(target_uid, target_uid, target_uid) < 0) child_fail(error_fd, errno);
-        }
+        /* No Python, allocation, logging, or nonessential runtime after clone3.
+         * Recheck the inherited identity before any descriptor reaches execveat. */
+        int child_identity_error = validate_runtime_identity(target_uid, target_gid);
+        if (child_identity_error != 0) child_fail(error_fd, child_identity_error);
+
         /* The trusted helper installs NNP/seccomp before the untrusted payload.
          * Do not set NNP here: doing so could prevent the trusted Bubblewrap
          * bootstrap from establishing its user namespace on supported hosts. */
