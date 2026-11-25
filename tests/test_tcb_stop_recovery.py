@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from sandbox.tcb_state_wal import JournalHead, JournalIntegrityError, StopRecoveryJournal
+from sandbox.tcb_state_wal import JournalHead, StopRecoveryJournal
 from sandbox.tcb_stop_recovery import StopRecoveryBlocked, StopRecoveryCoordinator
 
 
