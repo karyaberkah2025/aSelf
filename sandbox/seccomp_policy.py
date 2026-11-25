@@ -30,7 +30,8 @@ BASE_DENY_SYSCALLS = (
     # New mount API syscalls must not bypass the legacy mount/umount filter.
     "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount",
     "mount_setattr", "fspick",
-    "ptrace", "process_vm_readv", "process_vm_writev", "pidfd_getfd",
+    "ptrace", "process_vm_readv", "process_vm_writev",
+    "pidfd_open", "pidfd_getfd", "pidfd_send_signal",
     "bpf", "perf_event_open", "keyctl", "add_key", "request_key",
     "open_by_handle_at", "name_to_handle_at", "userfaultfd",
     "io_uring_setup", "io_uring_enter", "io_uring_register",
@@ -49,7 +50,8 @@ REQUIRED_BASE_DENY_SYSCALLS = frozenset({
     "socket", "connect", "mount", "umount2", "pivot_root", "chroot",
     "setns", "unshare", "open_tree", "move_mount", "fsopen", "fsconfig",
     "fsmount", "mount_setattr", "fspick", "ptrace",
-    "process_vm_readv", "process_vm_writev", "pidfd_getfd",
+    "process_vm_readv", "process_vm_writev",
+    "pidfd_open", "pidfd_getfd", "pidfd_send_signal",
     # io_uring must be mandatory: seccomp cannot mediate operations submitted
     # through an already-created ring as ordinary syscalls.
     "io_uring_setup", "io_uring_enter", "io_uring_register",

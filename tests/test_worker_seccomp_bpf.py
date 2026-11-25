@@ -800,6 +800,8 @@ from sandbox.seccomp_policy import install_worker_lockdown
 installed = set(install_worker_lockdown())
 required = {
     "io_uring_setup", "io_uring_enter", "io_uring_register",
+    "pidfd_open", "pidfd_getfd", "pidfd_send_signal",
+    "ptrace", "process_vm_readv", "process_vm_writev",
     "unshare", "setns",
     "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount",
     "mount_setattr", "fspick",
