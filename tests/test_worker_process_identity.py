@@ -46,7 +46,7 @@ def _fixture(
     (proc / "self").mkdir(parents=True)
     (proc / "self" / "fdinfo").mkdir()
     (proc / "self" / "status").write_text(
-        "Name:\tpytest\nNSpid:\t9000 3000\n",
+        f"Name:\tpytest\nNSpid:\t9000 {os.getpid()}\n",
         encoding="ascii",
     )
     cgroup_root = tmp_path / "sys" / "fs" / "cgroup"
