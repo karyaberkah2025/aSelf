@@ -1314,6 +1314,30 @@ class SystemdTcbController:
                     parent_pin.close()
             raise
 
+    def _verify_pending_handle_start_chain(
+        self, handle: TcbRunHandle
+    ) -> tuple[StopRecoveryJournal, tuple[object, ...]]:
+        """Revalidate durable start attribution before reusing an in-memory handle."""
+        identity = handle.identity
+        _intent_record, start_body = self._verify_start_intent_for_identity(
+            identity, handle.start_intent_sha256, handle.controller_nonce
+        )
+        journal = self._stop_journal(identity.run_id)
+        _head, entries = journal.verify()
+        start_jobs = [entry for entry in entries if entry.event == "START_JOB_DONE"]
+        if (
+            not entries
+            or entries[0].event != "RUN_START_INTENT"
+            or dict(entries[0].body) != start_body
+            or len(start_jobs) != 1
+            or start_jobs[0].body.get("unit_name") != identity.unit_name
+            or start_jobs[0].body.get("result") != "done"
+        ):
+            raise TcbBlocked(
+                "in-memory pending handle is not bound to the anchored start-intent/StartUnit chain"
+            )
+        return journal, entries
+
     def recover_startup_orphans(self, *, timeout_seconds: float = 10.0) -> list[dict[str, str]]:
         """Recover only runs whose full start-intent/enrollment/WAL chain verifies.
 
@@ -1437,7 +1461,16 @@ class SystemdTcbController:
             existing_handle = self._runs.get(run_id)
             if existing_handle is not None:
                 try:
-                    if self._backend_owner_is_live(existing_handle.identity):
+                    _journal, existing_entries = self._verify_pending_handle_start_chain(
+                        existing_handle
+                    )
+                    stop_intent_pending = any(
+                        entry.event == "STOP_INTENT" for entry in existing_entries
+                    )
+                    if (
+                        not stop_intent_pending
+                        and self._backend_owner_is_live(existing_handle.identity)
+                    ):
                         recovered.append({
                             "run_id": run_id,
                             "unit_name": unit_name,
