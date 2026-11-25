@@ -16,7 +16,6 @@ import socket
 import stat
 import select
 import struct
-import sys
 from pathlib import Path
 from typing import Any
 

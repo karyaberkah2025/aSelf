@@ -30,9 +30,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from engine.artifact_store import canonicalize_to_bytes, parse_json_strict
+from engine.artifact_store import canonicalize_to_bytes
 from sandbox.seccomp_policy import (
-    SeccompUnavailable,
     build_bwrap_filter_fd,
     build_worker_filter_fd,
     verify_sealed_bpf_fd,
@@ -2311,11 +2310,9 @@ class SandboxExecutionBackend:
                 # a descendant may have created a new session, so the result
                 # remains unverified and its cgroup/workspace stay quarantined.
                 process_group = getattr(process, "pid", None)
-                group_signal_sent = False
                 if type(process_group) is int and process_group > 0:
                     try:
                         os.killpg(process_group, signal.SIGKILL)
-                        group_signal_sent = True
                     except Exception:
                         pass
                 # Signal the enrolled leader by pidfd as a separate best-effort
@@ -2324,7 +2321,6 @@ class SandboxExecutionBackend:
                 if process_pidfd is not None and hasattr(signal, "pidfd_send_signal"):
                     try:
                         signal.pidfd_send_signal(process_pidfd, signal.SIGKILL, None, 0)
-                        group_signal_sent = True
                     except Exception:
                         pass
 

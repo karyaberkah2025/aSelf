@@ -15,7 +15,6 @@ def test_probe_refuses_without_both_disposable_vm_confirmations(monkeypatch, cap
 def test_pip_report_must_match_hash_pinned_jeepney_wheel(tmp_path):
     import json
     import pytest
-    from pathlib import Path
     from ci.systemd_invocation_lifetime_probe import _verify_pip_report
 
     lock = tmp_path / "requirements-tcb-dbus.txt"

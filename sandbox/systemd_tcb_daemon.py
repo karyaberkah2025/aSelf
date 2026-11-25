@@ -8,7 +8,6 @@ import os
 import socket
 import stat
 import struct
-import sys
 from dataclasses import asdict
 from pathlib import Path
 

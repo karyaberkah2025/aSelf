@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import time
@@ -20,7 +19,6 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
 
-from cryptography.hazmat.primitives import serialization
 
 from sandbox.run_envelope import (
     CgroupDirectoryPin,

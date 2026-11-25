@@ -5,7 +5,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import hashlib
-import json
 import pytest
 
 from sandbox.systemd_tcb_controller import SystemdTcbController, TcbBlocked
@@ -205,7 +204,6 @@ def test_backend_tcb_config_rejects_non_root_style_permissions(tmp_path):
 
 def test_tcb_backend_owner_liveness_is_pid_starttime_and_boot_bound():
     from dataclasses import replace
-    from pathlib import Path
 
     controller = object.__new__(SystemdTcbController)
     run_id = "run-" + "a" * 24

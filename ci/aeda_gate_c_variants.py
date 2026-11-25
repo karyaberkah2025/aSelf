@@ -409,7 +409,7 @@ def run(aeda_report: Path, out: Path) -> dict[str, Any]:
         after = _profile_modes()
         temporary_left = [
             name for name in after
-            if name.startswith(f"frontier-aeda-") and token in name
+            if name.startswith("frontier-aeda-") and token in name
         ]
         production_after = {name: after.get(name) for name in PRODUCTION_PROFILES}
         production_before = {name: before.get(name) for name in PRODUCTION_PROFILES}

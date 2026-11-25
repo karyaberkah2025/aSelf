@@ -1,7 +1,6 @@
 """Trusted pre-exec shim: join a delegated cgroup before starting Bubblewrap."""
 from __future__ import annotations
 
-import errno
 import fcntl
 import hashlib
 import json

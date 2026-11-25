@@ -92,7 +92,6 @@ class TestSandboxCleanupContract(unittest.TestCase):
 
     def test_pidfd_readiness_does_not_reap_process_before_sealing(self):
         import os
-        import select
         import sys
         import time
 

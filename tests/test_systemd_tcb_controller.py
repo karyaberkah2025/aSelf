@@ -165,7 +165,6 @@ def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
 
 
 def test_run_template_pins_one_shot_control_group_lifecycle():
-    from pathlib import Path
 
     unit = (Path(__file__).resolve().parents[1] / "systemd/frontier-run@.service").read_text(
         encoding="utf-8"
