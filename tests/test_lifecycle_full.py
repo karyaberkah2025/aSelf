@@ -251,7 +251,22 @@ def test_full_sandbox_lifecycle_via_bubblewrap():
         assert runtime_identity["sha256"] == interpreter_hash, runtime_identity
         assert runtime_identity["st_dev"] == interpreter_stat.st_dev, runtime_identity
         assert runtime_identity["st_ino"] == interpreter_stat.st_ino, runtime_identity
-        assert runtime_identity["sys_version"] == sys.version, runtime_identity
+        pinned_runtime_version = subprocess.run(
+            [
+                str(interpreter_path), "-I", "-S", "-B", "-c",
+                "import sys; print(sys.version)",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=True,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C.UTF-8"},
+        ).stdout.strip()
+        assert runtime_identity["sys_version"] == pinned_runtime_version, runtime_identity
         print("RUNTIME_INTERPRETER_ATTESTATION=PASS", runtime_identity, flush=True)
         ready_fields = dict(
             field.split("=", 1)

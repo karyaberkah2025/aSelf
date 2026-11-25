@@ -75,6 +75,12 @@ jobs:
           installed_sha="$(sudo sha256sum /usr/libexec/frontier/worker_bootstrap.py | cut -d ' ' -f 1)"
           test "${source_sha}" = "${installed_sha}"
           test "$(sudo stat -c '%u:%g:%a' /usr/libexec/frontier/worker_bootstrap.py)" = "0:0:555"
+          sudo install -D -o root -g root -m 0555 \
+            sandbox/cgroup_exec.py /usr/libexec/frontier/cgroup_exec.py
+          helper_source_sha="$(sha256sum sandbox/cgroup_exec.py | cut -d ' ' -f 1)"
+          helper_installed_sha="$(sudo sha256sum /usr/libexec/frontier/cgroup_exec.py | cut -d ' ' -f 1)"
+          test "${helper_source_sha}" = "${helper_installed_sha}"
+          test "$(sudo stat -c '%u:%g:%a' /usr/libexec/frontier/cgroup_exec.py)" = "0:0:555"
           sudo apparmor_parser -r -W policy/frontier-ci-userns.apparmor
           sudo grep -Fx 'frontier-ci-bwrap (enforce)' /sys/kernel/security/apparmor/profiles
           bwrap --version
