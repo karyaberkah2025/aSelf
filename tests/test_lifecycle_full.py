@@ -219,6 +219,17 @@ def test_full_sandbox_lifecycle_via_bubblewrap():
                 status_records.append(json.loads(raw_line.decode("utf-8", "strict")))
             except (UnicodeError, ValueError) as exc:
                 raise AssertionError(f"malformed Bubblewrap JSON status line: {raw_line!r}") from exc
+        print("BWRAP_STARTUP_STDOUT=" + repr(stdout), flush=True)
+        print("BWRAP_STARTUP_STDERR=" + repr(stderr), flush=True)
+        exit_records = [
+            item for item in status_records
+            if isinstance(item, dict) and type(item.get("exit-code")) is int
+        ]
+        assert not exit_records, (
+            "Bubblewrap command exited before supervisor admission: "
+            f"exit_records={exit_records!r}; stdout={stdout!r}; "
+            f"stderr={stderr.decode('utf-8', 'replace')!r}; status={status_bytes!r}"
+        )
         child_records = [
             item for item in status_records
             if isinstance(item, dict) and type(item.get("child-pid")) is int
