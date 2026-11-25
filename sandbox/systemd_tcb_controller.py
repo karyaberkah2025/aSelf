@@ -2349,27 +2349,57 @@ class SystemdTcbController:
         )
 
     def close_run(self, handle: TcbRunHandle) -> None:
+        """Attempt every daemon-local close exactly once, then report failures.
+
+        A close failure for one descriptor must never skip release of the
+        remaining cgroup pins or the systemd Unit reference. CgroupDirectoryPin
+        invalidates its local FD before close(2); this method follows the same
+        ownership rule for the leaf and proof descriptors.
+        """
         run_id = handle.identity.run_id
+        errors: list[str] = []
+
         try:
             self._close_cgroup_proof_files(handle)
-        finally:
-            if handle.leaf_fd >= 0:
-                try:
-                    os.close(handle.leaf_fd)
-                except OSError:
-                    pass
-                handle.leaf_fd = -1
+        except Exception as exc:
+            errors.append(f"cgroup proof files: {type(exc).__name__}: {exc}")
+
+        leaf_fd = handle.leaf_fd
+        handle.leaf_fd = -1
+        if type(leaf_fd) is int and leaf_fd >= 0:
             try:
-                handle.root_pin.close()
-            finally:
-                handle.parent_pin.close()
-            self._runs.pop(run_id, None)
-            self._pending_unit_pins.pop(run_id, None)
-            if handle.systemd_pin is not None:
-                try:
-                    handle.systemd_pin.close()
-                finally:
-                    handle.systemd_pin = None
+                os.close(leaf_fd)
+            except OSError as exc:
+                errors.append(f"leaf fd: {type(exc).__name__}: {exc}")
+
+        for label, pin in (
+            ("cgroup root", handle.root_pin),
+            ("cgroup parent", handle.parent_pin),
+        ):
+            try:
+                pin.close()
+            except Exception as exc:
+                errors.append(f"{label}: {type(exc).__name__}: {exc}")
+
+        # Remove the run handle only after every resource has had a close
+        # attempt. The UnitPin is separately retained when close did not
+        # establish that its connection was closed.
+        self._runs.pop(run_id, None)
+        unit_pin = handle.systemd_pin
+        if unit_pin is not None:
+            try:
+                unit_pin.close()
+            except Exception as exc:
+                errors.append(f"systemd UnitPin: {type(exc).__name__}: {exc}")
+            if getattr(unit_pin, "_closed", None) is False:
+                self._pending_unit_pins[run_id] = unit_pin
+            else:
+                if self._pending_unit_pins.get(run_id) is unit_pin:
+                    self._pending_unit_pins.pop(run_id, None)
+            handle.systemd_pin = None
+
+        if errors:
+            raise RuntimeError("run resource cleanup was incomplete: " + "; ".join(errors))
 
     def close(self) -> None:
         """Close daemon-local descriptors without terminating enrolled runs.
