@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from ci.tcb_runtime_deployment_probe import account_remove, _register_owned_path, _remove_owned_path, _termination_mode_is_closed
+from ci.tcb_runtime_deployment_probe import _register_owned_path, _remove_owned_path, _termination_mode_is_closed
 
 
 def test_cleanup_never_removes_a_path_not_created_by_the_probe(tmp_path: Path):

@@ -196,8 +196,6 @@ def test_host_cgroup_tree_proves_worker_cannot_write_outside_envelope():
 
 
 def test_worker_dac_closure_premise_rejects_writable_sibling_cgroup(tmp_path):
-    from pathlib import Path
-
     cgroup_root = tmp_path / "cgroup"
     parent = cgroup_root / "system.slice"
     root = parent / ("frontier-run@run-" + "a" * 24 + ".service")
