@@ -281,6 +281,12 @@ class StopRecoveryJournal:
                     and restart_count.isdecimal()
                 )
             )
+            normalized_restart_count = (
+                int(restart_count, 10)
+                if type(restart_count) is str and restart_count.isascii()
+                   and restart_count.isdecimal()
+                else restart_count
+            )
             if (
                 set(body) != {"job_path", "pre_stop_n_restarts", "stable", "properties"}
                 or not cls._job_path(body.get("job_path"))
@@ -300,7 +306,7 @@ class StopRecoveryJournal:
                 or properties.get("SubState") != "dead"
                 or properties.get("Restart") != "no"
                 or not restart_count_ok
-                or restart_count != body.get("pre_stop_n_restarts")
+                or normalized_restart_count != body.get("pre_stop_n_restarts")
                 or type(properties.get("Result")) is not str
                 or not properties["Result"]
             ):
@@ -332,8 +338,10 @@ class StopRecoveryJournal:
                     set(body) != expected
                     or body.get("cgroup_state") != "empty"
                     or body.get("path_state") not in {"same", "absent"}
+                    or type(body.get("populated")) is not int
                     or body.get("populated") != 0
                     or body.get("procs_empty") is not True
+                    or type(body.get("pids_current")) is not int
                     or body.get("pids_current") != 0
                 ):
                     raise JournalIntegrityError("CLEANUP_VERIFIED direct-empty evidence is malformed")
