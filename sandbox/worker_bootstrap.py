@@ -76,6 +76,15 @@ def _install_worker_filter_from_fd(
     if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, None, 0, 0) != 0:
         err = ctypes.get_errno()
         raise OSError(err, "PR_SET_NO_NEW_PRIVS failed")
+    PR_GET_NO_NEW_PRIVS = 39
+    actual_no_new_privs = libc.prctl(PR_GET_NO_NEW_PRIVS, 0, None, 0, 0)
+    if actual_no_new_privs != 1:
+        err = ctypes.get_errno()
+        raise OSError(
+            err or 1,
+            f"PR_GET_NO_NEW_PRIVS mismatch before filter: expected=1 actual={actual_no_new_privs}",
+        )
+
     buffer = ctypes.create_string_buffer(bytes(raw))
     program = _SockFprog(count, ctypes.cast(buffer, ctypes.c_void_p))
     if libc.prctl(
@@ -88,26 +97,22 @@ def _install_worker_filter_from_fd(
         err = ctypes.get_errno()
         raise OSError(err, "PR_SET_SECCOMP failed to install supervisor BPF")
 
-    # Read back kernel state; never rely solely on the return code or on a
-    # supervisor-side declaration. The worker payload is evaluated only after
-    # both no_new_privs and filter mode are observed in this process.
-    PR_GET_SECCOMP = 21
-    PR_GET_NO_NEW_PRIVS = 39
-    actual_no_new_privs = libc.prctl(PR_GET_NO_NEW_PRIVS, 0, None, 0, 0)
-    if actual_no_new_privs != 1:
-        err = ctypes.get_errno()
-        raise OSError(
-            err or 1,
-            f"PR_GET_NO_NEW_PRIVS mismatch: expected=1 actual={actual_no_new_privs}",
-        )
-    actual_seccomp_mode = libc.prctl(PR_GET_SECCOMP, 0, None, 0, 0)
-    if actual_seccomp_mode != SECCOMP_MODE_FILTER:
-        err = ctypes.get_errno()
-        raise OSError(
-            err or 1,
-            "PR_GET_SECCOMP mismatch: "
-            f"expected={SECCOMP_MODE_FILTER} actual={actual_seccomp_mode}",
-        )
+    # The worker filter intentionally denies further prctl calls. Verify the
+    # installed kernel state through procfs instead of issuing PR_GET_* after
+    # the filter is active. The supervisor independently repeats these checks.
+    status_lines = Path("/proc/self/status").read_text(
+        encoding="ascii", errors="strict"
+    ).splitlines()
+    status = {}
+    for line in status_lines:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            status[key] = value.strip()
+    if status.get("NoNewPrivs") != "1" or status.get("Seccomp") != "2":
+        raise RuntimeError("worker kernel status does not confirm NNP and seccomp filter")
+    filters = status.get("Seccomp_filters", "0")
+    if not filters.isdigit() or int(filters) < 2:
+        raise RuntimeError("worker kernel status does not show both seccomp filter layers")
 
 
 def _read_exact(fd: int, size: int) -> bytes:
