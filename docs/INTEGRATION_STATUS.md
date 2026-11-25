@@ -3,91 +3,124 @@
 **As of:** 25 November 2026  
 **Repository:** `karyaberkah2025/aSelf` (private)  
 **Branch:** `integration/source-reconciliation-2026-11-23`  
-**Current branch HEAD before this status update:** `6537d37e9529b05d589fe31cab6b833e29f14ce2`  
-**main HEAD:** `f1ee0fa975531f7044e6805f8c71c95ff5b88f8a` (unchanged)  
+**Source baseline before this status update:** `af3950d815b3c4efde49d5558dcb761da74fe43b`  
+**`main` HEAD:** `f1ee0fa975531f7044e6805f8c71c95ff5b88f8a` (unchanged)  
 **Phase 11.1:** `PARTIAL / BLOCKED`
 
 ## Repository identity and protected boundaries
 
-The new `karyaberkah2025/aSelf` repository is separate from historical `endoweers-dotcom/aSELF-`. Read-only historical refs remain:
+The new `karyaberkah2025/aSelf` repository is separate from historical `endoweers-dotcom/aSELF-`. Read-only historical refs:
 
 - old `aSELF-/main`: `766edf769e2184e4764667fe20d0a9751478b8d7`;
 - old `aSELF-/engineering/rt90-aeda-kill-closure-2026-11-22`: `46d70f2ecd70ca17333926235b58449089773fdc`;
 - RT90 historical TCB controller blob: `066041f76a301c39811a8274e7c7be3f220cce59`.
 
-No write was made to old `aSELF-` or `dongOw`. `main` remains unchanged. Branch protection is **UNKNOWN** because the connected integration cannot read the private branch-protection endpoint (403); do not infer that protection is enabled from the fact that the branch was not modified.
+No write was made to old `aSELF-` or `dongOw`. `main` remains unchanged. Branch protection is **UNKNOWN** because the connected integration cannot read the private branch-protection endpoint (403). Do not infer that protection is enabled from the fact that `main` was not modified.
 
-## Engineering changes now committed
+## Engineering changes committed
 
-### Systemd identity and job observation
+### Systemd identity, start and stop
 
-The branch contains the earlier UnitPin work: LoadUnit/Ref before StartUnit, sender-pinned and job-path-bound JobRemoved matching, bounded signal buffering, owner revalidation, and properties read through the pinned Unit object.
+- UnitPin loads and references the exact unit before StartUnit.
+- StartUnit/StopUnit completion is correlated to the pinned unique D-Bus sender, canonical unit name and exact JobRemoved job path; only result `done` is accepted.
+- Job signals use a bounded, fail-closed queue to preserve messages arriving before the method reply reveals the job path.
+- The exact UnitPin is retained across same-daemon Stop retry. On a blocked Stop exception, the coordinator returns the still-live pin to the controller rather than closing it.
+- The controller no longer performs direct, unjournaled Stop compensation after signed identity creation. It routes compensation through the same anchored Stop WAL as normal finalization.
+- If StartUnit may have succeeded but no signed cgroup identity exists yet, the controller retains the UnitPin and quarantines the start intent rather than guessing or killing by unit-name prefix.
+- Same-daemon startup retry verifies the durable start intent and anchored StartJob chain before reusing the original handle and pin.
 
-### Anchored Stop recovery and WAL
+### Startup recovery inventory
 
-The branch contains the StartUnit-to-Stop recovery chain, including:
+Startup recovery now reconciles three inventories: systemd cgroup roots, signed enrollment files and durable start-intent files. Missing enrollment is no longer silently omitted:
 
-- root-owned external high-water WAL anchor broker;
-- durable single-use start intent and controller nonce;
-- RUN_START_INTENT and exact START_JOB_DONE evidence before STOP_INTENT;
-- per-record hash chain, monotonic sequence, fsync and external anchor compare-and-swap;
-- exact STOP_JOB_DONE correlation, persisted post-stop property snapshot and cleanup record;
-- replay checks for the anchored head, legal transitions, missing records and unanchored tails;
-- reuse of the original STOP_INTENT OOM counter provenance on retry;
-- pinned cgroup proof descriptors and signed identity checks.
+- start intent without anchored StartJobDone → `QUARANTINED_START_INTENT_NO_ENROLLMENT`;
+- anchored StartJobDone without signed enrollment → `QUARANTINED_START_JOB_NO_ENROLLMENT` or `QUARANTINED_START_JOB_NO_CGROUP`;
+- mismatched/untrusted start WAL → `QUARANTINED_UNTRUSTED_START_CHAIN`;
+- cgroup root without a matching start intent → `QUARANTINED_NO_ENROLLMENT`.
 
-### Latest narrow fixes (24–25 November)
+These states are intentionally not adopted or stopped based only on a unit-name prefix.
 
-| Commit | Change | Evidence |
-|---|---|---|
-| `34adb6c8de7e3620a32b34adc3b457a2adde97ce` | StopRecoveryBlocked returns the still-live UnitPin instead of closing it. | Source committed; pytest NOT_RUN |
-| `a18ecfeb362096c423d088fda05ab79f6b2536ab`, `0c407e16af2973899c82f7697e652c3a428e9945`, `c03b9f057dfd48a56f3cfd5d555be1542cdd277b` | Stop recovery regression assertions require the exact pin to remain open on ambiguous/error exits. | Source committed; pytest NOT_RUN |
-| `b7f46c4317a948acc9d68642db7cca5d2c118049` | Anchor broker closes received SCM_RIGHTS descriptors before rejecting unexpected or truncated ancillary data. | Source committed; focused equivalent local harness PASS |
-| `6900dbcb1496087ccf589261bbf81609447e088d` | Handler-level descriptor-close tests for normal and MSG_CTRUNC packets. | Source committed; pytest NOT_RUN |
-| `a4f3d6a72a5f9cbf62097b3e6a073f0dc4c1faee` | TCB controller accepts the UnitPin returned by blocked Stop recovery and retains it in pending recovery. | Source committed; pytest NOT_RUN |
-| `62ebe7368826e7f905482269d1dc17c657e7f405` | Qwen/Claude handoff refreshed with latest fixes and adversarial questions. | Documentation committed |
-| `6537d37e9529b05d589fe31cab6b833e29f14ce2` | Stop/WAL review report records completed changes, remaining crash windows and qualification boundary. | Documentation committed |
+### Stop WAL integrity
 
-## Remaining P0 engineering blockers
+The WAL now validates event shape and event relationships on both append and replay:
 
-1. **Failed enrollment after StartUnit bypasses the durable Stop WAL.** The current `begin_run()` exception handler still attempts a direct compensating `UnitPin.stop_and_wait()`, then checks only ActiveState/SubState and cgroup-path absence. That path does not write and verify the complete STOP_INTENT → STOP_JOB_DONE → POST_STOP_PROPERTIES → CLEANUP_VERIFIED chain. It must be replaced by anchored recovery for cases with a fully bound identity; cases without sufficient identity must be retained and quarantined, not declared clean.
-2. **Start reply/JobRemoved ambiguity.** A crash after StartUnit may have taken effect but before START_JOB_DONE is anchored leaves RUN_START_INTENT only. Recovery must not infer “not started” or kill a unit by name prefix. It must expose an explicit ambiguous/quarantined state.
-3. **Startup recovery does not yet fully account for every start-intent-only or name-matching unit.** The recovery scan must reconcile the union of start-intent records, enrollment records and matching systemd cgroup roots. Missing enrollment or foreign/mismatched unit must be visibly quarantined; never adopt or kill based on a prefix.
-4. **Crash after STOP_JOB_DONE but before POST_STOP_PROPERTIES.** If the Unit object is garbage-collected after the UnitPin connection is lost, current recovery requires the missing anchored property snapshot and will remain BLOCKED. Do not synthesize missing properties. Assess whether a distinct GC proof can prove all acceptance conditions from the prior signed identity, exact Start/Stop jobs, restart policy, OOM provenance, NoSuchUnit, pinned parent identity and cgroup path/inode evidence. Otherwise remain blocked.
-5. **WAL event body schemas need stronger validation.** The hash chain and transition table are present, but several event bodies (STOP_INTENT, STOP_RETRY_INTENT, STOP_JOB_FAILED, STOP_JOB_DONE, POST_STOP_PROPERTIES, CLEANUP_VERIFIED and UNIT_GC_VERIFIED) still rely on coordinator-side checks rather than uniform append-and-replay structural validation. Tighten event schema validation and mutation tests without silently invalidating real existing WAL format.
+- Exact schemas and types for RUN_START_INTENT, START_JOB_DONE, STOP_INTENT, STOP_RETRY_INTENT, STOP_JOB_FAILED, STOP_JOB_DONE, POST_STOP_PROPERTIES, CLEANUP_VERIFIED and UNIT_GC_VERIFIED.
+- Canonical raw JSON envelope equality; duplicate keys and noncanonical whitespace/representations fail closed.
+- Boot UUID, backend owner and policy/payload digest validation in RUN_START_INTENT.
+- STOP_INTENT must embed the exact anchored RUN_START_INTENT and be linked to one exact StartJob event.
+- StartJob and StopJob must report the same unique systemd D-Bus owner. A manager-owner change invalidates the continuity proof.
+- POST_STOP_PROPERTIES must bind the exact Stop job, enrolled InvocationID/ControlGroup and original NRestarts value.
+- CLEANUP_VERIFIED must bind the same Stop job, cgroup root/parent inode and non-regressing OOM counter.
+- UNIT_GC_VERIFIED must bind the same enrolled unit and Stop job.
+- Retry records must reference the immediately preceding anchored sequence; Boolean values cannot masquerade as integer counters.
+
+The retry path reuses the original STOP_INTENT and its pre-stop OOM provenance; it does not replace that baseline with a later read.
+
+### Root-owned anchor broker ancillary hardening
+
+- Every descriptor received through unexpected SCM_RIGHTS ancillary data is closed, including all complete descriptors present when MSG_CTRUNC is set.
+- recvmsg now uses MSG_CMSG_CLOEXEC, and broker startup fails closed if the platform does not provide it; there is no fallback to flags=0.
+- Root-owned anchor records must use canonical JSON. Duplicate-key and noncanonical records are rejected.
+- Existing root-owned file state, flock serialization, atomic replacement, fsync and compare-and-swap remain the monotonic high-water mechanism.
+
+The root-owned file anchor protects against rollback by an actor lacking broker-state authority. It is not TPM-grade anti-rollback and does not protect against root compromise or whole-host snapshot rollback.
+
+## Key commits from the latest engineering pass
+
+| Commit | Scope |
+|---|---|
+| `34adb6c8de7e3620a32b34adc3b457a2adde97ce` | Preserve exact UnitPin on blocked Stop recovery |
+| `b7f46c4317a948acc9d68642db7cca5d2c118049`, `6900dbcb1496087ccf589261bbf81609447e088d` | Close received SCM_RIGHTS FDs and add broker-handler tests |
+| `a4f3d6a72a5f9cbf62097b3e6a073f0dc4c1faee` | Controller takes ownership of returned UnitPin |
+| `d047ba5499ba122912d3ed2a65a8e99689f3e66e` | Replace direct enrollment-failure Stop with anchored Stop recovery |
+| `b5fbad211afdcc7c0149226269da0bff68262b71`, `87ae0ada83a0c337c4b890a9e10800897ac5e74b` | Quarantine start-intent-only/no-enrollment recovery states |
+| `ac31d178db8f700d6330868ed9bb618235164599`, `0a3a5e55dc00ce26926f17c21fcaccdbc7ef3f03`, `119993ddf9642e0d340b4506bd06678bc4231080` | Reuse pending UnitPin and verify anchored StartJob chain before retry |
+| `06b3984686261504affc17d62fbd8b40d6fd6134`, `4136d2d92a36f74fa71b49e52b22c5fa5c4c4ee4` | Exact WAL event schemas on append/replay and valid-chain tests |
+| `694afa243ef194cc26e847037967c92fda44fefe`, `64561ee3617577c84a6917816a23d9d965db3aba` | Cross-record Stop/cleanup identity bindings and mutation controls |
+| `77d1354f5be4bdec2f263398777ab88606c21dc8`, `139bcd3285fc0831b45c7e150084426e0059cee0` | Boot UUID validation and StartJob/StopJob D-Bus owner continuity |
+| `0df7a45059769167cb14605ba43a83da708e0249`, `db558f9a5b29fc7747b2cff2419f3677d908643f` | Bind post-stop properties to enrolled InvocationID/ControlGroup |
+| `3d4b4cb431ee55f5f84a2f951b99942e83f26729`, `1c933b0d53f2f53bc39a8207dc217030d79d6f5a` | Canonical WAL envelopes and duplicate-key/noncanonical tests |
+| `b869b45551f41482d991b3f202ba4d87f316c88b`, `692c92b02079225f8e9f4d4bfdf7f408141084ee`, `af3950d815b3c4efde49d5558dcb761da74fe43b` | Anchor record canonicality, CLOEXEC receive and mandatory broker preflight |
+| `9ff0174106c1f879293072615b1612c9003fe40a` | Updated exact-HEAD Qwen/Claude handoff |
+
+## Remaining P0 blockers
+
+1. **Crash after STOP_JOB_DONE but before POST_STOP_PROPERTIES.** If the TCB process dies and its UnitPin connection closes before the post-stop snapshot is anchored, systemd may GC the inactive Unit. Current recovery cannot reconstruct missing properties and must remain BLOCKED. Do not invent InvocationID, ControlGroup, ActiveState/SubState, Restart, NRestarts, Result or OOM values. A separate durable systemd-side stop witness may be researched, but it needs independent positive/negative proof.
+2. **Failure before signed identity/enrollment exists.** A failure after StartUnit but before the controller has a signed cgroup identity is quarantined with the UnitPin retained only for the current daemon lifetime. It is not stopped by name. This is safe but can leave an orphan; a minimal signed recovery witness may be needed after exact InvocationID/ControlGroup and root/parent inode capture.
+3. **StartUnit reply/JobRemoved loss.** The start intent exists before the side effect, but if the systemd start may have happened and START_JOB_DONE was not anchored, recovery correctly quarantines. No false not-started inference or prefix-only kill is allowed. A stronger recovery path still needs evidence.
+4. **UnitPin cannot survive a daemon process crash.** Its D-Bus connection/reference is process-scoped. Same-daemon retry is addressed; process restart requires a durable, separately anchored recovery proof or a distinct long-lived reference keeper. Never describe the pin as durable across TCB process death.
 
 ## Remaining P1 security and integration work
 
-- Complete descriptor inventory across launcher, worker, daemon, sockets, SCM_RIGHTS and inherited FDs; current broker/client improvements cover only selected transfer boundaries.
-- Audit all probe cleanup paths and guarantee disposable cgroup teardown on every exception.
-- Close deterministic parent-path/symlink TOCTOU race testing.
-- Complete real polkit UID/account/verb/unit precedence tests and Jeepney 0.9.0 wheel authenticity/import-isolation checks.
-- Verify systemd owner restart, NameOwnerChanged, Unit ABA, lost Start/Stop replies, timeout, AccessDenied and exact NoSuchUnit behavior in a disposable Ubuntu 24.04/systemd255 environment.
-- Preserve RT2-02 sibling migration and RT-75 process-group escape as separate attack controls; rerun both on the reconciled source in a qualified disposable environment.
+- Complete FD inventory across clone3 launcher, worker, TCB daemon, socket APIs, SCM_RIGHTS, exec boundaries and bootstrap descriptors.
+- Verify UnitPin close paths, including exceptions from one descriptor close; no leaked or double-closed descriptors.
+- Complete real polkit UID/account/verb/unit precedence tests and Jeepney 0.9.0 package hash/import isolation.
+- Complete deterministic parent-directory/symlink TOCTOU race tests.
+- Audit cleanup/teardown of migration and systemd probes for every exception and verify they only touch disposable test cgroups.
+- Re-run RT2-02 sibling migration and RT-75 process-group escape as separate negative controls against this exact reconciled source in a qualified disposable environment.
+- Run systemd255 tests for fast exit, Unit GC, daemon restart, NameOwnerChanged, lost replies, unit ABA, timeout, AccessDenied, exact NoSuchUnit, and zombie/cgroup counter behavior.
 
 ## Qualification evidence and limitations
 
-| Check | Status for the latest integration source |
+| Check | Status for this branch |
 |---|---|
-| Latest incremental source/doc commits verified on GitHub branch | PASS |
-| Focused standalone SCM_RIGHTS cleanup reproduction | PASS (equivalent harness only, not repository pytest) |
+| Incremental source/docs commits verified on GitHub | PASS |
+| Focused local harness: boot UUID, canonical JSON, multi-FD close | PASS (equivalent harness; not repository pytest) |
 | Repository tests added/modified in this pass | NOT_RUN |
-| Full pytest and exact historical/current node-ID delta | NOT_RUN |
-| Pyflakes/static gates | NOT_RUN for latest source |
-| Jeepney 0.9.0 real D-Bus integration | NOT_RUN |
-| Disposable Ubuntu 24.04/systemd255 runtime tests | NOT_RUN |
-| RT2-02 sibling migration negative control | NOT_RUN |
-| RT-75 process-group escape negative control | NOT_RUN |
-| GitHub Actions | NOT RUN by instruction |
+| Full pytest and exact historic/current node-ID diff | NOT_RUN |
+| Pyflakes/static gates | NOT_RUN |
+| Real Jeepney 0.9 D-Bus integration | NOT_RUN |
+| Ubuntu 24.04/systemd255 disposable runtime | NOT_RUN |
+| RT2-02 and RT-75 on this source | NOT_RUN |
+| GitHub Actions | NOT RUN; Owner authorization pending |
 
-The earlier 59 passed/15 skipped, 436 passed/29 skipped, and 467 passed/30 skipped figures are historical local-candidate results from different source snapshots. They are **not** results for this latest branch HEAD. The 468/35 security-branch snapshot is also not current integration qualification.
+Historical counts (436/29, 467/30, 59/15) are from other local candidate snapshots and do not certify this branch HEAD.
 
 ## Governance and readiness
 
-- `main` remains unchanged.
+- `main` remains at `f1ee0fa975531f7044e6805f8c71c95ff5b88f8a`.
+- Branch protection remains UNKNOWN due private API 403.
 - Old `endoweers-dotcom/aSELF-` and `dongOw` remain read-only.
-- No GitHub Actions were run, no workflow dispatch occurred, and no deployment or merge was performed.
-- Branch protection status remains UNKNOWN.
-- No full lifecycle qualification or production-readiness claim is made.
+- No Actions, workflow dispatch, merge or deployment was performed.
 
-**Disposition:** targeted engineering changes and reviewer artifacts are committed. Phase 11.1 remains **PARTIAL / BLOCKED** and the branch is **not yet ready for overall Actions or systemd255 lifecycle qualification**.
+**Disposition:** targeted fixes and tests are committed, but Phase 11.1 remains **PARTIAL / BLOCKED**. This branch is **not ready for overall GitHub Actions or systemd255 qualification**.
