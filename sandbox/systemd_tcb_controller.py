@@ -907,9 +907,10 @@ class SystemdTcbController:
                 "parent_ino": parent_st.st_ino,
             }
         except OSError as exc:
+            # EBADF is a local descriptor-lifetime error, not kernel proof
+            # that the cgroup was removed. ESTALE is likewise ambiguous.
             if exc.errno in {
                 getattr(os, "ENOENT", 2), getattr(os, "ENODEV", 19),
-                getattr(os, "ESTALE", 116), getattr(os, "EBADF", 9),
             }:
                 state = "dead"
             else:

@@ -11,6 +11,59 @@ from sandbox.systemd_tcb_controller import (
 from sandbox.execution_backend import SandboxLimits
 
 
+
+def test_closed_cgroup_proof_fd_is_unknown_not_dead(tmp_path):
+    root = tmp_path / "run"
+    root.mkdir()
+    parent = tmp_path
+    contents = {
+        "cgroup.events": "populated 0\\n",
+        "cgroup.procs": "",
+        "pids.current": "0\\n",
+        "memory.events": "oom_kill 0\\n",
+    }
+    for name, value in contents.items():
+        (root / name).write_text(value, encoding="ascii")
+    root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    root_st = os.fstat(root_fd)
+    parent_st = os.fstat(parent_fd)
+    proof_fds = {}
+    try:
+        for name in contents:
+            fd = os.open(root / name, os.O_RDONLY)
+            st = os.fstat(fd)
+            proof_fds[name] = (fd, st.st_dev, st.st_ino)
+        os.close(proof_fds["cgroup.events"][0])
+        handle = SimpleNamespace(
+            root_pin=SimpleNamespace(fd=root_fd),
+            parent_pin=SimpleNamespace(fd=parent_fd),
+            identity=SimpleNamespace(
+                cgroup_dev=root_st.st_dev,
+                cgroup_ino=root_st.st_ino,
+                parent_dev=parent_st.st_dev,
+                parent_ino=parent_st.st_ino,
+            ),
+            cgroup_proof_fds=proof_fds,
+        )
+        controller = object.__new__(SystemdTcbController)
+        snapshot = controller._read_cgroup_proof_snapshot(handle)
+        assert snapshot["state"] == "unknown"
+        assert snapshot["populated"] is None
+        assert snapshot["procs_empty"] is None
+        assert snapshot["pids_current"] is None
+    finally:
+        for name, (fd, _dev, _ino) in proof_fds.items():
+            if name == "cgroup.events":
+                continue
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        os.close(root_fd)
+        os.close(parent_fd)
+
+
 def test_tcb_limits_reject_nonpositive_and_non_integer_values():
     with pytest.raises(ValueError):
         SystemdTcbLimits(tasks_max=0).validate()
