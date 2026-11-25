@@ -140,6 +140,11 @@ class AnchorStore:
                 "schema", "run_id", "sequence", "digest"
             }:
                 raise ValueError("unexpected anchor record shape")
+            # The high-water record is an independent trust anchor. Reject
+            # duplicate JSON keys and alternate encodings even if they decode
+            # to the same Python mapping as the anchored value.
+            if raw != _canonical(record):
+                raise ValueError("anchor record is not canonical JSON")
             if record["schema"] != _SCHEMA or record["run_id"] != run_id:
                 raise ValueError("anchor identity mismatch")
             return self._validate_head(record["sequence"], record["digest"])
@@ -438,9 +443,14 @@ class AnchorBroker:
                 socket.CMSG_SPACE(struct.calcsize("3i"))
                 + socket.CMSG_SPACE(4 * struct.calcsize("i"))
             )
+            # The broker closes every received descriptor below. CLOEXEC
+            # additionally prevents a concurrent exec path from inheriting a
+            # descriptor during the short interval between recvmsg and close.
+            recv_flags = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
             packet, ancillary, flags, _address = conn.recvmsg(
                 _MAX_PACKET + 1,
                 ancillary_space,
+                recv_flags,
             )
             rights_received = self._close_received_rights(ancillary)
             message_credentials = self._message_credentials(ancillary)
