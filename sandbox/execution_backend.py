@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import errno
 import fcntl
-import fcntl
 import hashlib
 import json
 import os
@@ -22,7 +21,6 @@ import stat
 import select
 import signal
 import shutil
-import stat
 import struct
 import subprocess
 import sys
@@ -1233,6 +1231,7 @@ class SandboxExecutionBackend:
             raise
         return True
 
+    @staticmethod
     def _current_process_start_time(pid: int) -> str | None:
         try:
             raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
