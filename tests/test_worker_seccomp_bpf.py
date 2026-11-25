@@ -265,7 +265,9 @@ def _bwrap_test_prefix(bwrap: str) -> list[str]:
             modes[fields[0]] = fields[1][1:-1]
     if modes.get("frontier-ci-bwrap") != "enforce":
         pytest.fail("frontier-ci-bwrap setup profile is not loaded in enforce mode")
-    return [aa_exec, "-p", "frontier-ci-bwrap", "--", bwrap]
+    # setup-python exports LD_LIBRARY_PATH for its own interpreter. Do not let
+    # that override system libapparmor dependencies in the aa-exec process.
+    return ["/usr/bin/env", "-u", "LD_LIBRARY_PATH", aa_exec, "-p", "frontier-ci-bwrap", "--", bwrap]
 
 
 def test_bwrap_readonly_memfd_bind_is_readable_but_not_writable():
