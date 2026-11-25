@@ -92,7 +92,9 @@ def _installed_package() -> tuple[str, str]:
     return fields[0], fields[1]
 
 
-def _verify_download(record: dict[str, str]) -> None:
+def _verify_download(
+    record: dict[str, str], *, binary_path: str, binary_sha256: str
+) -> dict[str, str]:
     with tempfile.TemporaryDirectory(prefix="frontier-bwrap-deb-") as raw_dir:
         directory = Path(raw_dir)
         package_spec = f"bubblewrap:{record['architecture']}={record['version']}"
@@ -124,6 +126,55 @@ def _verify_download(record: dict[str, str]) -> None:
         }
         if metadata != expected:
             raise RuntimeError(f"downloaded Bubblewrap .deb metadata mismatch: {metadata!r}")
+        extracted = directory / "extracted"
+        extracted.mkdir(mode=0o700)
+        _run(["dpkg-deb", "-x", str(package_path), str(extracted)], cwd=directory)
+        package_binary = _verify_extracted_binary(
+            extracted, binary_path, binary_sha256
+        )
+        return {
+            "deb_sha256": digest,
+            **package_binary,
+        }
+
+
+def _verify_extracted_binary(
+    extracted_root: Path, binary_path: str, expected_sha256: str
+) -> dict[str, str]:
+    root = extracted_root.resolve(strict=True)
+    relative = Path(binary_path).relative_to("/")
+    packaged_path = root.joinpath(*relative.parts)
+    resolved = packaged_path.resolve(strict=True)
+    if not resolved.is_relative_to(root):
+        raise RuntimeError("Bubblewrap package binary resolves outside the extracted package root")
+    fd = os.open(
+        resolved,
+        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size <= 0:
+            raise RuntimeError("Bubblewrap package binary is not a non-empty regular file")
+        digest = hashlib.sha256()
+        offset = 0
+        while offset < metadata.st_size:
+            block = os.pread(fd, min(1024 * 1024, metadata.st_size - offset), offset)
+            if not block:
+                raise RuntimeError("short read while hashing Bubblewrap package binary")
+            digest.update(block)
+            offset += len(block)
+        actual = digest.hexdigest()
+        if actual != expected_sha256:
+            raise RuntimeError(
+                "installed Bubblewrap binary differs from the binary shipped in "
+                "the authenticated .deb package"
+            )
+        return {
+            "package_binary_path": str(relative),
+            "package_binary_sha256": actual,
+        }
+    finally:
+        os.close(fd)
 
 
 def _binary_identity() -> dict[str, Any]:
@@ -210,8 +261,12 @@ def main() -> int:
     package_record = parse_authenticated_package_record(
         index_text, version=version, architecture=architecture
     )
-    _verify_download(package_record)
     binary = _binary_identity()
+    package_binary = _verify_download(
+        package_record,
+        binary_path=binary["path"],
+        binary_sha256=binary["sha256"],
+    )
 
     values = {
         "FRONTIER_BWRAP_PATH": binary["path"],
@@ -230,6 +285,7 @@ def main() -> int:
         "anchor_method": ANCHOR_METHOD,
         "apt_package_record": package_record,
         "installed_binary": binary,
+        "authenticated_package_binary": package_binary,
     }
     evidence_dir = Path("evidence")
     evidence_dir.mkdir(parents=True, exist_ok=True)
