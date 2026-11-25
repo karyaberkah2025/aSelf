@@ -126,9 +126,12 @@ static int validate_fd_roles(
         return EINVAL;
 
     if (fstat(cgroup_fd, &st) < 0 || !S_ISDIR(st.st_mode)) return EBADF;
+    flags = fcntl(cgroup_fd, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) != O_RDONLY) return EBADF;
+
     if (fstat(exec_fd, &st) < 0 || !S_ISREG(st.st_mode)) return EBADF;
     flags = fcntl(exec_fd, F_GETFL);
-    if (flags < 0 || (flags & O_ACCMODE) == O_WRONLY) return EBADF;
+    if (flags < 0 || (flags & O_ACCMODE) != O_RDONLY) return EBADF;
 
     int socket_type = 0;
     socklen_t socket_type_len = sizeof(socket_type);
@@ -142,8 +145,14 @@ static int validate_fd_roles(
                    &socket_domain, &socket_domain_len) < 0 ||
         socket_domain != AF_UNIX) return EAFNOSUPPORT;
 #endif
+    struct sockaddr_storage peer_address;
+    socklen_t peer_address_len = sizeof(peer_address);
+    if (getpeername(notify_fd, (struct sockaddr *)&peer_address,
+                    &peer_address_len) < 0) return ENOTCONN;
 
     if (fstat(error_fd, &st) < 0 || !S_ISFIFO(st.st_mode)) return EBADF;
+    flags = fcntl(error_fd, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) != O_WRONLY) return EBADF;
     for (size_t i = 0; i < keep_count; i++) {
         if (keep[i] < 4 || fcntl(keep[i], F_GETFD) < 0) return EBADF;
     }
