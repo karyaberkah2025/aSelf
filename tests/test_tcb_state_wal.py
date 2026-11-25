@@ -471,3 +471,30 @@ def test_post_stop_properties_must_match_enrolled_invocation(
     with pytest.raises(JournalIntegrityError, match="does not match"):
         j.append("POST_STOP_PROPERTIES", malformed)
     assert j.verify()[0].sequence == 4
+
+
+def test_wal_rejects_duplicate_json_envelope_keys(tmp_path):
+    j = journal(tmp_path)
+    append_start_intent(j)
+    path = tmp_path / (j.run_id + ".stop-wal.00000001.json")
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    record = StopRecoveryJournal.canonical_bytes(envelope["record"])
+    digest = json.dumps(envelope["record_sha256"], separators=(",", ":")).encode("ascii")
+    raw = (
+        b'{"record":' + record
+        + b',"record":' + record
+        + b',"record_sha256":' + digest + b'}'
+    )
+    path.write_bytes(raw)
+    with pytest.raises(JournalIntegrityError, match="malformed or tampered"):
+        j.verify()
+
+
+def test_wal_rejects_noncanonical_envelope_whitespace(tmp_path):
+    j = journal(tmp_path)
+    append_start_intent(j)
+    path = tmp_path / (j.run_id + ".stop-wal.00000001.json")
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(envelope, sort_keys=True, indent=2), encoding="utf-8")
+    with pytest.raises(JournalIntegrityError, match="malformed or tampered"):
+        j.verify()
