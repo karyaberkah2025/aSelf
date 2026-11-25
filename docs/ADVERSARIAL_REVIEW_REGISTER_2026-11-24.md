@@ -193,3 +193,14 @@ Concern-level commits:
 4. Merge the richer RunEnvelopeObservation evidence (InvocationID read status, cgroup FD state, child-cgroup emptiness, exact systemd job identity) with the integration branch's WAL evidence.
 5. Add the deterministic OwnedPath parent-directory/symlink TOCTOU interleaving test and verify the worker FD allowlist across every exec/SCM_RIGHTS boundary.
 6. Re-freeze collection node IDs on the reconciled source and execute static/unit tests locally before any Owner-authorized runtime qualification.
+
+
+## StartUnit WAL and closed-FD evidence — 25 November 2026
+
+Commit 9ab17dd91c140fc4e3f129420f5505cdeaa076d9 adds a START_JOB_DONE event between RUN_START_INTENT and STOP_INTENT. The event binds the systemd unique sender, canonical job object path, canonical unit name and result=done. The active controller appends it immediately after UnitPin.start_and_wait() and before reading InvocationID/ControlGroup. WAL verification validates the event on append and read-back; StopRecoveryCoordinator refuses to create or replay STOP_INTENT without exactly one matching StartUnit event. This closes the previous evidence gap where start completion was only held in memory.
+
+The same commit updates WAL and stop-recovery test fixtures for the new transition. Tests are NOT_RUN.
+
+Commit c6f1f5d4 (see source history) also corrected cgroup proof FD handling: EBADF and ESTALE now produce UNKNOWN rather than DEAD. A closed local descriptor is not kernel evidence that the cgroup was removed. The adversarial regression test is committed but NOT_RUN.
+
+Remaining: StartUnit timeout/lost reply still leaves only RUN_START_INTENT and is quarantined; failed-enrollment compensation still uses a direct UnitPin stop outside the anchored STOP WAL. Do not mark these paths closed.
