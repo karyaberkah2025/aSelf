@@ -446,7 +446,11 @@ class AnchorBroker:
             # The broker closes every received descriptor below. CLOEXEC
             # additionally prevents a concurrent exec path from inheriting a
             # descriptor during the short interval between recvmsg and close.
-            recv_flags = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
+            if not hasattr(socket, "MSG_CMSG_CLOEXEC"):
+                raise AnchorBrokerError(
+                    "MSG_CMSG_CLOEXEC is required to receive ancillary FDs safely"
+                )
+            recv_flags = socket.MSG_CMSG_CLOEXEC
             packet, ancillary, flags, _address = conn.recvmsg(
                 _MAX_PACKET + 1,
                 ancillary_space,
@@ -522,8 +526,14 @@ class AnchorBroker:
                 raise RuntimeError("refusing to replace non-owned anchor socket path")
             self.socket_path.unlink()
 
-        if not hasattr(socket, "SO_PASSCRED") or not hasattr(socket, "SCM_CREDENTIALS"):
-            raise RuntimeError("Linux per-message UNIX socket credentials are required")
+        if (
+            not hasattr(socket, "SO_PASSCRED")
+            or not hasattr(socket, "SCM_CREDENTIALS")
+            or not hasattr(socket, "MSG_CMSG_CLOEXEC")
+        ):
+            raise RuntimeError(
+                "Linux per-message credentials and MSG_CMSG_CLOEXEC are required"
+            )
         server = socket.socket(
             socket.AF_UNIX, socket.SOCK_SEQPACKET | getattr(socket, "SOCK_CLOEXEC", 0)
         )
