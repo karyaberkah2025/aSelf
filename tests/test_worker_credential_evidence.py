@@ -75,3 +75,86 @@ def test_worker_credential_boundary_rejects_missing_or_malformed_capability_evid
         assert evidence["capability_sets_valid"] is False
         assert evidence["capability_sets"][field] is None
         assert evidence["all_capabilities_dropped"] is False
+
+
+
+def _complete_evidence():
+    from sandbox.execution_backend import _WORKER_EVIDENCE_CHECKS
+
+    return {
+        "collection_status": "OBSERVATIONS_COMPLETE",
+        "checks": {name: True for name in _WORKER_EVIDENCE_CHECKS},
+        "supplementary_groups": [],
+        "capability_sets": {
+            name: 0 for name in LinuxOSEvidenceCollector.CAPABILITY_STATUS_FIELDS
+        },
+    }
+
+
+def test_complete_worker_evidence_is_required_for_authenticated_isolation():
+    from sandbox.execution_backend import _derive_isolation_status
+
+    assert _derive_isolation_status(
+        tcb_active=True,
+        tcb_verdict_status="VERIFIED",
+        tcb_verdict_code="RUN_ENVELOPE_CLOSED",
+        evidence=_complete_evidence(),
+    ) == "VERIFIED"
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        None,
+        {"collection_status": "COLLECTION_FAILED"},
+        {
+            **_complete_evidence(),
+            "collection_status": "OBSERVATIONS_INCOMPLETE",
+        },
+        {
+            **_complete_evidence(),
+            "supplementary_groups": [27],
+        },
+        {
+            **_complete_evidence(),
+            "capability_sets": {
+                **_complete_evidence()["capability_sets"],
+                "CapBnd": 1,
+            },
+        },
+    ],
+)
+def test_tcb_verified_cannot_override_incomplete_worker_evidence(evidence):
+    from sandbox.execution_backend import _derive_isolation_status
+
+    assert _derive_isolation_status(
+        tcb_active=True,
+        tcb_verdict_status="VERIFIED",
+        tcb_verdict_code="RUN_ENVELOPE_CLOSED",
+        evidence=evidence,
+    ) == "TCB_INCOMPLETE:OS_EVIDENCE_INCOMPLETE"
+
+
+def test_non_tcb_run_is_never_authenticated_by_os_evidence_alone():
+    from sandbox.execution_backend import _derive_isolation_status
+
+    assert _derive_isolation_status(
+        tcb_active=False,
+        tcb_verdict_status=None,
+        tcb_verdict_code=None,
+        evidence=_complete_evidence(),
+    ) == "OBSERVATIONS_COMPLETE_UNAUTHENTICATED"
+
+
+def test_incomplete_evidence_never_gets_observations_complete_label():
+    from sandbox.execution_backend import _derive_isolation_status
+
+    evidence = _complete_evidence()
+    evidence["checks"]["no_supplementary_groups"] = False
+
+    assert _derive_isolation_status(
+        tcb_active=False,
+        tcb_verdict_status=None,
+        tcb_verdict_code=None,
+        evidence=evidence,
+    ) == "NOT_ATTESTED"
