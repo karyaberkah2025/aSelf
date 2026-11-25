@@ -99,9 +99,17 @@ class CgroupDirectoryPin:
         )
 
     def close(self) -> None:
-        if not self._closed:
-            os.close(self.fd)
-            self._closed = True
+        if self._closed:
+            return
+        # Invalidate the local descriptor before calling close(2). On Linux a
+        # close error can be reported after the descriptor number has already
+        # been released; retrying with the stale integer could close an
+        # unrelated descriptor that has since reused the same number.
+        fd = self.fd
+        self.fd = -1
+        self._closed = True
+        if fd >= 0:
+            os.close(fd)
 
     def __enter__(self) -> "CgroupDirectoryPin":
         if self._closed:
