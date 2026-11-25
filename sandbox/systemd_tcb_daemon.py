@@ -328,6 +328,8 @@ class SystemdTcbDaemon:
 
 
 def main() -> int:
+    from sandbox.process_hardening import set_dumpable
+    set_dumpable(0)
     config_path = Path(os.environ.get("FRONTIER_TCB_CONFIG", "/etc/frontier-tcb/config.json"))
     config = _read_config(config_path)
     daemon = SystemdTcbDaemon(config)

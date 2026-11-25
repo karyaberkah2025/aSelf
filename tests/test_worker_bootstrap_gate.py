@@ -240,3 +240,22 @@ def test_supervisor_rejects_non_pipe_payload_channel(monkeypatch, tmp_path):
             process, 99, {}, b"payload", worker_gate_ready=True
         )
     assert stream.closed
+
+def test_worker_bootstrap_sets_dumpable_for_external_prelaunch_evidence():
+    repo_root = Path(__file__).resolve().parents[1]
+    code = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+from sandbox.worker_bootstrap import _set_dumpable
+assert _set_dumpable(1) == 1
+print("WORKER_DUMPABLE_READBACK=PASS")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", code, str(repo_root)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "WORKER_DUMPABLE_READBACK=PASS" in result.stdout
