@@ -206,7 +206,8 @@ def test_wrong_sender_never_creates_stop_job_done(tmp_path):
     )
     with pytest.raises(StopRecoveryBlocked, match="not positively observed"):
         coordinator.execute()
-    assert _pin.closed is True
+    assert _pin.closed is False
+    _pin.close()
     events = [entry.event for entry in journal.verify()[1]]
     assert "STOP_JOB_DONE" not in events
     assert "STOP_JOB_FAILED" in events
@@ -278,7 +279,7 @@ def setup_existing(tmp_path, journal, pin):
     return identity, journal, pin, coordinator
 
 
-def test_missing_oom_counter_blocks_cleanup_and_closes_unit_pin(tmp_path):
+def test_missing_oom_counter_blocks_cleanup_and_preserves_unit_pin(tmp_path):
     snapshot = {
         "state": "empty", "populated": 0, "procs_empty": True,
         "pids_current": 0, "oom_kill_count": None,
