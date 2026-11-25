@@ -520,7 +520,7 @@ def test_bwrap_bootstrap_installs_filter_before_first_payload_instruction(tmp_pa
         try:
             assert process.stdout is not None
             ready = process.stdout.readline()
-            assert ready == b"FRONTIER_WORKER_WAITING_V1\\n", ready
+            assert ready == b"FRONTIER_WORKER_WAITING_V1\n", ready
             assert process.poll() is None, "worker exited before supervisor released payload"
             stdout_tail, stderr = process.communicate(payload_frame, timeout=15)
             stdout = stdout_tail.decode("utf-8", "replace")
