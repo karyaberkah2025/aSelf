@@ -101,21 +101,32 @@ def setup(tmp_path, *, pin=None, cgroup=None, path_state="same", loaded=True):
         gid=os.getgid(),
         anchor=anchor,
     )
+    pin = pin or FakeUnitPin()
+    boot_id = "11111111-2222-3333-4444-555555555555"
     start_body = {
         "schema": "frontier-tcb-run-start-intent-v1",
         "run_id": identity.run_id,
         "unit_name": identity.unit_name,
         "start_intent_sha256": "f" * 64,
         "controller_nonce": "9" * 64,
+        "boot_id": boot_id,
+        "policy_digest": identity.policy_digest,
+        "payload_digest": identity.payload_digest,
+        "backend_owner": {
+            "pid": os.getpid(),
+            "uid": os.getuid(),
+            "gid": os.getgid(),
+            "process_start_time": "456",
+            "boot_id": boot_id,
+        },
     }
     journal.append("RUN_START_INTENT", start_body)
     journal.append("START_JOB_DONE", {
-        "sender": ":1.42",
+        "sender": pin.systemd_owner,
         "job_path": "/org/freedesktop/systemd1/job/42",
         "unit_name": identity.unit_name,
         "result": "done",
     })
-    pin = pin or FakeUnitPin()
     snapshot = cgroup or {
         "state": "empty",
         "populated": 0,
