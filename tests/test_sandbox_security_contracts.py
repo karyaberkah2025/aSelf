@@ -92,8 +92,12 @@ def test_apparmor_worker_layer_is_stacked_and_path_limited():
     assert 'signal (receive, send) set=("exists", "kill") peer=frontier-ci-bwrap,' in policy
     assert "deny mount," in worker
     assert "deny ptrace," in worker
-    assert "/workspace/worker.py r," in worker
-    assert "/workspace/input.json r," in worker
+    # Production payload files are never mounted from the host workspace.
+    # They arrive only through the supervisor-controlled payload pipe and are
+    # materialized inside the worker's private /tmp tmpfs after admission.
+    assert "/workspace/worker.py r," not in worker
+    assert "/workspace/input.json r," not in worker
+    assert "/tmp/** rwk," in worker
     assert "owner /proc/[0-9]*/fd/ r," in worker
     assert "/proc/** r" not in worker
     assert "/workspace/** r," not in worker
