@@ -57,3 +57,8 @@ Remaining: StartUnit timeout/lost reply still leaves only RUN_START_INTENT and i
 Commit 755d46e766c844c4a955e9ed324188f90353597a updates SystemdTcbController.observe_after_stop(): final stop-WAL verification now requires exactly one START_JOB_DONE record for the enrolled unit, in addition to STOP_INTENT, STOP_JOB_DONE, POST_STOP_PROPERTIES and CLEANUP_VERIFIED. The minimum WAL sequence is now six records for the direct-cleanup lifecycle (RUN_START_INTENT, START_JOB_DONE, STOP_INTENT, STOP_JOB_DONE, POST_STOP_PROPERTIES, CLEANUP_VERIFIED). This prevents a final observation from being treated as complete when StartUnit completion was never durably recorded. Tests remain NOT_RUN.
 
 Current integration branch head at this update: 755d46e766c844c4a955e9ed324188f90353597a. No Actions were run.
+
+
+## WAL anchor per-message credential correction
+
+The active broker source was rechecked after the previous commit series. The effective source fix is commit bf624fba0c75b3855488fac8e9bd21607fadd88c: it enables SO_PASSCRED, validates exactly one SCM_CREDENTIALS record against SO_PEERCRED for each request, rejects SCM_RIGHTS/unknown ancillary data and sender mismatch, and sets the listener option before accept. The adversarial fork/pass-connected-FD test is committed but NOT_RUN. Do not credit earlier commit messages 9f347cc7... or a8315ca4... as the effective source fix.
