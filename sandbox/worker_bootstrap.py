@@ -10,7 +10,6 @@ import os
 import stat
 import struct
 import sys
-import tempfile
 from pathlib import Path
 
 
@@ -161,24 +160,50 @@ def _read_payload_frame(
     return raw[8 : 8 + source_size], raw[8 + source_size :]
 
 
-def _write_payload_file(path: Path, content: bytes) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(path, flags, 0o400)
+def _create_sealed_input_fd(content: bytes) -> tuple[int, str, int]:
+    """Create immutable input bytes without materializing a worker-visible path."""
+    if type(content) is not bytes:
+        raise TypeError("sealed worker input must be exact bytes")
+    if not hasattr(os, "memfd_create"):
+        raise RuntimeError("memfd_create is required for immutable worker input")
+    required_names = ("F_ADD_SEALS", "F_GET_SEALS", "F_SEAL_WRITE",
+                      "F_SEAL_SHRINK", "F_SEAL_GROW", "F_SEAL_SEAL")
+    missing = [name for name in required_names if not hasattr(fcntl, name)]
+    if missing:
+        raise RuntimeError(f"required memfd seal operations are unavailable: {missing}")
+
+    flags = getattr(os, "MFD_CLOEXEC", 0) | getattr(os, "MFD_ALLOW_SEALING", 2)
+    fd = os.memfd_create("frontier-worker-input", flags)
     try:
-        os.fchmod(fd, 0o400)
         view = memoryview(content)
         while view:
             written = os.write(fd, view)
             if written <= 0:
-                raise OSError("short write while materializing admitted payload")
+                raise OSError("short write while creating sealed worker input")
             view = view[written:]
-        os.fsync(fd)
-    finally:
+
+        required = (
+            fcntl.F_SEAL_WRITE
+            | fcntl.F_SEAL_SHRINK
+            | fcntl.F_SEAL_GROW
+            | fcntl.F_SEAL_SEAL
+        )
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, required)
+        actual = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+        if actual & required != required:
+            raise RuntimeError(
+                f"worker input seals did not read back: required=0x{required:x} actual=0x{actual:x}"
+            )
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.set_inheritable(fd, False)
+        return fd, hashlib.sha256(content).hexdigest(), len(content)
+    except Exception:
         os.close(fd)
+        raise
 
 
-def _close_inherited_fds() -> tuple[int, ...]:
-    """Close every descriptor above stdio before untrusted code runs.
+def _close_inherited_fds(*, keep_fds: tuple[int, ...] = ()) -> tuple[int, ...]:
+    """Close every descriptor above stdio except explicitly declared payload data FDs.
 
     The worker executes in this interpreter's address space. No supervisor,
     TCB, launcher, cgroup, or policy descriptor is part of the worker API.
@@ -193,6 +218,16 @@ def _close_inherited_fds() -> tuple[int, ...]:
             f"cannot enumerate inherited worker descriptors: {exc}"
         ) from exc
 
+    keep = set()
+    for fd in keep_fds:
+        if type(fd) is not int or fd <= 2:
+            raise ValueError("preserved worker descriptors must be exact integers above stdio")
+        try:
+            os.fstat(fd)
+        except OSError as exc:
+            raise RuntimeError(f"declared worker data descriptor {fd} is not open") from exc
+        keep.add(fd)
+
     candidates = sorted(
         {
             int(name)
@@ -202,6 +237,8 @@ def _close_inherited_fds() -> tuple[int, ...]:
     )
     closed: list[int] = []
     for fd in candidates:
+        if fd in keep:
+            continue
         try:
             os.close(fd)
         except OSError as exc:
@@ -388,27 +425,24 @@ def main() -> int:
 
     source = source_bytes.decode("utf-8", "strict")
     frontier_input = json.loads(input_bytes.decode("utf-8", "strict"))
-    payload_dir = Path(tempfile.mkdtemp(prefix="frontier-payload-", dir="/tmp"))
-    worker_path = payload_dir / worker_name
-    input_path = payload_dir / "input.json"
-    _write_payload_file(worker_path, source_bytes)
-    _write_payload_file(input_path, input_bytes)
-    os.chmod(payload_dir, 0o500)
-    sys.path.insert(0, str(payload_dir))
+    input_fd, input_sha256, input_size = _create_sealed_input_fd(input_bytes)
 
-    # This bootstrap is not a memory-isolation boundary. It passes no
-    # supervisor token, nonce, signing key, or general control channel.
-    payload_code = compile(source, str(worker_path), "exec")
+    # Source execution is exclusively from the verified in-memory bytes.
+    # Input provenance is retained in a fully sealed memfd, never a mutable path.
+    payload_filename = "<frontier-memory:worker.py>"
+    payload_code = compile(source, payload_filename, "exec")
     payload_namespace = {
         "__name__": "__main__",
-        "__file__": str(worker_path),
+        "__file__": payload_filename,
         "FRONTIER_INPUT": frontier_input,
-        "FRONTIER_INPUT_PATH": str(input_path),
+        "FRONTIER_INPUT_FD": input_fd,
+        "FRONTIER_INPUT_SHA256": input_sha256,
+        "FRONTIER_INPUT_SIZE": input_size,
     }
     del source_bytes, input_bytes, source, frontier_input
     del expected_payload_sha256, expected_payload_size, expected_bpf_sha256, expected_bpf_size
-    del worker_name, payload_dir, worker_path, input_path
-    _close_inherited_fds()
+    del worker_name, payload_filename, input_sha256, input_size
+    _close_inherited_fds(keep_fds=(input_fd,))
     exec(payload_code, payload_namespace, payload_namespace)
     return 0
 

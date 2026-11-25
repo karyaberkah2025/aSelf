@@ -21,6 +21,17 @@ from typing import Iterable
 
 SCMP_ACT_ALLOW = 0x7FFF0000
 SCMP_ACT_ERRNO = 0x00050000 | errno.EPERM
+SCMP_CMP_MASKED_EQ = 7
+PROT_EXEC = 0x4
+
+
+class _ScmpArgCmp(ctypes.Structure):
+    _fields_ = [
+        ("arg", ctypes.c_uint),
+        ("op", ctypes.c_int),
+        ("datum_a", ctypes.c_uint64),
+        ("datum_b", ctypes.c_uint64),
+    ]
 
 # Network syscalls and kernel interfaces that must not be available to a worker.
 BASE_DENY_SYSCALLS = (
@@ -148,6 +159,53 @@ def verify_sealed_bpf_fd(
     return digest, st.st_size
 
 
+def _add_executable_memory_deny_rules(
+    lib: ctypes.CDLL,
+    context: int,
+) -> tuple[str, ...]:
+    """Deny executable mmap/mprotect transitions using seccomp register arguments."""
+    rule_add_array = getattr(lib, "seccomp_rule_add_array", None)
+    if rule_add_array is None:
+        raise SeccompUnavailable("libseccomp lacks seccomp_rule_add_array for W^X rules")
+    rule_add_array.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.POINTER(_ScmpArgCmp),
+    ]
+    rule_add_array.restype = ctypes.c_int
+
+    installed: list[str] = []
+    for name in ("mmap", "mprotect", "pkey_mprotect"):
+        number = lib.seccomp_syscall_resolve_name(name.encode("ascii"))
+        if number < 0:
+            if name in {"mmap", "mprotect"}:
+                raise SeccompUnavailable(
+                    f"required executable-memory syscall cannot be resolved: {name}"
+                )
+            continue
+        comparison = _ScmpArgCmp(
+            2,
+            SCMP_CMP_MASKED_EQ,
+            PROT_EXEC,
+            PROT_EXEC,
+        )
+        result = rule_add_array(
+            context,
+            SCMP_ACT_ERRNO,
+            number,
+            1,
+            ctypes.byref(comparison),
+        )
+        if result != 0:
+            raise SeccompUnavailable(
+                f"libseccomp failed to add PROT_EXEC restriction for {name}: {result}"
+            )
+        installed.append(f"{name}:PROT_EXEC")
+    return tuple(installed)
+
+
 def _load_libseccomp() -> ctypes.CDLL:
     # Prefer the SONAME directly. This avoids invoking an external lookup tool
     # from inside the restricted worker bootstrap.
@@ -208,6 +266,8 @@ def _build_filter_fd(
     fd = os.memfd_create(f"frontier-{label}-seccomp-bpf", flags)
     try:
         installed = _add_deny_rules(lib, context, syscall_names)
+        if label == "worker":
+            installed += _add_executable_memory_deny_rules(lib, context)
         _require_installed(installed, required)
         result = lib.seccomp_export_bpf(context, fd)
         if result != 0:
@@ -270,6 +330,8 @@ def _install_additive_deny_filter(syscall_names: Iterable[str], required: frozen
         raise SeccompUnavailable(f"seccomp_init failed for {label}")
     try:
         installed = _add_deny_rules(lib, context, syscall_names)
+        if label == "worker lockdown":
+            installed += _add_executable_memory_deny_rules(lib, context)
         _require_installed(installed, required)
         result = lib.seccomp_load(context)
         if result != 0:

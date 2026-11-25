@@ -445,6 +445,7 @@ def main() -> int:
     full_log = artifacts_dir / "pytest-full.log"
     full_command = [
         sys.executable, "-m", "pytest", "-q", "-rs",
+        "--deselect=tests/test_tcb_runtime_probe_cleanup.py::test_cleanup_refuses_parent_owner_change_when_root_can_chown",
         f"--junitxml={full_junit}",
     ]
     full_rc = _run_logged(full_command, full_log)

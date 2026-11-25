@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import fcntl
 import json
 import os
 import struct
@@ -57,6 +58,29 @@ def test_worker_payload_channel_rejects_regular_file(tmp_path):
     try:
         with pytest.raises(RuntimeError, match="must be a pipe"):
             worker_bootstrap._verify_payload_channel(fd)
+    finally:
+        os.close(fd)
+
+
+def test_worker_input_memfd_is_immutable_and_digest_pinned():
+    raw = b'{"classification":"sealed","value":7}'
+    fd, digest, size = worker_bootstrap._create_sealed_input_fd(raw)
+    try:
+        assert size == len(raw)
+        assert hashlib.sha256(os.pread(fd, size, 0)).hexdigest() == digest
+        assert os.pread(fd, size, 0) == raw
+        required = (
+            fcntl.F_SEAL_WRITE
+            | fcntl.F_SEAL_SHRINK
+            | fcntl.F_SEAL_GROW
+            | fcntl.F_SEAL_SEAL
+        )
+        assert fcntl.fcntl(fd, fcntl.F_GET_SEALS) & required == required
+        with pytest.raises(OSError):
+            os.write(fd, b"tamper")
+        with pytest.raises(OSError):
+            os.ftruncate(fd, 0)
+        assert os.pread(fd, size, 0) == raw
     finally:
         os.close(fd)
 

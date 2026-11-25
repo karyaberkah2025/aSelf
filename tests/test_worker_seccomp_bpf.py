@@ -789,6 +789,70 @@ def test_isolated_startup_flags_prevent_pth_execution_and_bytecode(tmp_path):
         pth.unlink(missing_ok=True)
         marker.unlink(missing_ok=True)
 
+def test_worker_lockdown_denies_executable_memory_transitions_at_runtime():
+    repo_root = Path(__file__).resolve().parents[1]
+    code = r"""
+import ctypes
+import errno
+import sys
+sys.path.insert(0, sys.argv[1])
+from sandbox.seccomp_policy import install_worker_lockdown
+
+installed = set(install_worker_lockdown())
+required = {"mmap:PROT_EXEC", "mprotect:PROT_EXEC"}
+if not required.issubset(installed):
+    raise SystemExit(f"W^X seccomp rules missing: {sorted(required - installed)}")
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.argtypes = [
+    ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, ctypes.c_long,
+]
+libc.mmap.restype = ctypes.c_void_p
+libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+libc.mprotect.restype = ctypes.c_int
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+libc.munmap.restype = ctypes.c_int
+
+PROT_READ, PROT_WRITE, PROT_EXEC = 1, 2, 4
+MAP_PRIVATE, MAP_ANONYMOUS = 2, 0x20
+MAP_FAILED = ctypes.c_void_p(-1).value
+
+# Positive control: non-executable writable memory remains available.
+rw = libc.mmap(None, 4096, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+if rw == MAP_FAILED:
+    raise OSError(ctypes.get_errno(), "non-executable mmap positive control failed")
+
+try:
+    ctypes.set_errno(0)
+    rx = libc.mmap(None, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    observed = ctypes.get_errno()
+    if rx != MAP_FAILED or observed != errno.EPERM:
+        raise SystemExit(f"RWX mmap not denied: ptr={rx!r} errno={observed}")
+
+    ctypes.set_errno(0)
+    result = libc.mprotect(rw, 4096, PROT_READ | PROT_EXEC)
+    observed = ctypes.get_errno()
+    if result != -1 or observed != errno.EPERM:
+        raise SystemExit(f"mprotect(PROT_EXEC) not denied: rc={result} errno={observed}")
+finally:
+    libc.munmap(rw, 4096)
+
+print("WORKER_EXECUTABLE_MEMORY=DENIED")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", code, str(repo_root)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "WORKER_EXECUTABLE_MEMORY=DENIED" in result.stdout
+
+
 def test_worker_lockdown_denies_io_uring_and_kernel_escape_syscalls_at_runtime():
     repo_root = Path(__file__).resolve().parents[1]
     code = r"""
