@@ -352,6 +352,37 @@ class AnchorBroker:
         return not bool(poller.poll(0))
 
     @staticmethod
+    def _close_received_rights(ancillary: list[tuple[int, int, bytes]]) -> bool:
+        """Close every FD installed by recvmsg and report SCM_RIGHTS presence.
+
+        A rejected packet can still install descriptors in this process. In
+        particular, MSG_CTRUNC does not relieve the receiver of closing the
+        descriptors that did fit in the ancillary buffer.
+        """
+        if not hasattr(socket, "SCM_RIGHTS"):
+            return False
+        received = False
+        item_size = struct.calcsize("i")
+        for level, kind, data in ancillary:
+            if level != socket.SOL_SOCKET or kind != socket.SCM_RIGHTS:
+                continue
+            received = True
+            usable_size = len(data) - (len(data) % item_size)
+            if usable_size <= 0:
+                continue
+            descriptors = struct.unpack(
+                f"{usable_size // item_size}i", data[:usable_size]
+            )
+            for descriptor in descriptors:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    # Continue closing the remaining descriptors even if a
+                    # malformed/duplicate descriptor was already closed.
+                    pass
+        return received
+
+    @staticmethod
     def _message_credentials(ancillary: list[tuple[int, int, bytes]]) -> tuple[int, int, int] | None:
         """Return exactly one per-message SCM_CREDENTIALS tuple.
 
@@ -411,12 +442,15 @@ class AnchorBroker:
                 _MAX_PACKET + 1,
                 ancillary_space,
             )
+            rights_received = self._close_received_rights(ancillary)
             message_credentials = self._message_credentials(ancillary)
             if (
                 flags & getattr(socket, "MSG_CTRUNC", 0)
                 or flags & getattr(socket, "MSG_TRUNC", 0)
             ):
                 response = {"ok": False, "error": "ANCILLARY_DATA_REJECTED"}
+            elif rights_received:
+                response = {"ok": False, "error": "UNEXPECTED_SCM_RIGHTS"}
             elif message_credentials != (peer_pid, peer_uid, peer_gid):
                 response = {"ok": False, "error": "MESSAGE_SENDER_IDENTITY_MISMATCH"}
             elif not packet or len(packet) > _MAX_PACKET:
