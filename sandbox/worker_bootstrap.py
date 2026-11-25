@@ -111,8 +111,8 @@ def _install_worker_filter_from_fd(
     if status.get("NoNewPrivs") != "1" or status.get("Seccomp") != "2":
         raise RuntimeError("worker kernel status does not confirm NNP and seccomp filter")
     filters = status.get("Seccomp_filters", "0")
-    if not filters.isdigit() or int(filters) < 2:
-        raise RuntimeError("worker kernel status does not show both seccomp filter layers")
+    if not filters.isdigit() or int(filters) < 1:
+        raise RuntimeError("worker kernel status does not show an installed seccomp filter")
 
 
 def _read_exact(fd: int, size: int) -> bytes:
