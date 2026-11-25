@@ -728,3 +728,52 @@ def test_cgroup_proof_fd_close_errors_do_not_skip_other_fds_or_retry_stale_fd(
                 real_close(fd)
             except OSError:
                 pass
+
+
+def test_controller_close_attempts_all_fds_and_retains_uncertain_pending_pin(monkeypatch):
+    run_id = "run-" + "e" * 24
+    launcher_read, launcher_write = os.pipe()
+    key_read, key_write = os.pipe()
+    real_close = os.close
+    calls = []
+
+    class UncertainUnitPin:
+        _closed = False
+
+        def close(self):
+            calls.append("unit")
+            raise OSError("unit connection close remains uncertain")
+
+    unit_pin = UncertainUnitPin()
+    controller = object.__new__(SystemdTcbController)
+    controller._runs = {}
+    controller._pending_unit_pins = {run_id: unit_pin}
+    controller.launcher_fd = launcher_read
+    controller.private_key_fd = key_read
+
+    def close_then_report_launcher_error(fd):
+        calls.append(fd)
+        real_close(fd)
+        if fd == launcher_read:
+            raise OSError("late launcher close error")
+
+    monkeypatch.setattr(os, "close", close_then_report_launcher_error)
+    try:
+        with pytest.raises(RuntimeError, match="shutdown resource cleanup"):
+            controller.close()
+
+        assert calls == ["unit", launcher_read, key_read]
+        assert controller.launcher_fd == -1
+        assert controller.private_key_fd == -1
+        assert controller._pending_unit_pins == {run_id: unit_pin}
+        with pytest.raises(OSError):
+            os.fstat(launcher_read)
+        with pytest.raises(OSError):
+            os.fstat(key_read)
+    finally:
+        os.close = real_close
+        for fd in (launcher_write, key_write, launcher_read, key_read):
+            try:
+                real_close(fd)
+            except OSError:
+                pass
