@@ -16,7 +16,7 @@ jobs:
   cleanup-regressions:
     name: Cleanup regressions and full pytest suite
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     permissions:
       contents: read
     defaults:
@@ -81,6 +81,68 @@ jobs:
           env -u LD_LIBRARY_PATH aa-exec -p frontier-ci-bwrap -- \
             /usr/bin/cat /proc/self/attr/current | grep -Fx 'frontier-ci-bwrap (enforce)'
 
+      - name: Verify AppArmor stacking feature and tracked policy
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+          expected_blob="$(git rev-parse "HEAD:policy/frontier-ci-userns.apparmor")"
+          actual_blob="$(git hash-object policy/frontier-ci-userns.apparmor)"
+          test "${actual_blob}" = "${expected_blob}"
+          test -r /sys/kernel/security/apparmor/features/domain/stack
+          sudo apparmor_parser -Q -W policy/frontier-ci-userns.apparmor
+          printf 'APPARMOR_STACK_FEATURE=present\\n'
+          printf 'APPARMOR_POLICY_PARSE=PASS\\n'
+
+      - name: Build pinned native clone3 launcher
+        run: |
+          set -euo pipefail
+          python ci/build_clone3_launcher.py | tee artifacts/clone3-build.json
+          test -x .venv/bin/frontier-clone3-launcher
+          test "$(stat -c '%a' .venv/bin/frontier-clone3-launcher)" = "555"
+
+      - name: Run delegated systemd cgroup-v2 and strict sandbox lifecycle
+        env:
+          GITHUB_ACTIONS: "true"
+        run: |
+          set -euo pipefail
+          unit="frontier-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.service"
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          runner_user="$(id -un)"
+          runner_group="$(id -gn)"
+          python_bin="$(command -v python)"
+          test "${runner_uid}" -ne 0
+          sudo systemd-run --quiet --wait --pipe --collect \
+            --unit="${unit}" \
+            --property=Type=exec \
+            --property=User="${runner_user}" \
+            --property=Group="${runner_group}" \
+            --property=Delegate=yes \
+            --property=DelegateSubgroup=init \
+            --property=KillMode=control-group \
+            --property=Restart=no \
+            --property=OOMPolicy=continue \
+            --property=TimeoutStopSec=3s \
+            --property=RuntimeMaxSec=240s \
+            --property=TasksMax=64 \
+            --working-directory="${GITHUB_WORKSPACE}" \
+            --setenv=PATH="${PATH}" \
+            --setenv=GITHUB_ACTIONS=true \
+            --setenv=GITHUB_WORKSPACE="${GITHUB_WORKSPACE}" \
+            --setenv=GITHUB_SHA="${GITHUB_SHA}" \
+            --setenv=GITHUB_RUN_ID="${GITHUB_RUN_ID}" \
+            --setenv=GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT}" \
+            --setenv=GITHUB_OUTPUT="${GITHUB_OUTPUT}" \
+            --setenv=GITHUB_ENV="${GITHUB_ENV}" \
+            --setenv=FRONTIER_DISPOSABLE_SYSTEMD_VM=YES \
+            --setenv=FRONTIER_OUTER_UNIT="${unit}" \
+            --setenv=FRONTIER_EXPECTED_UID="${runner_uid}" \
+            --setenv=FRONTIER_EXPECTED_GID="${runner_gid}" \
+            "${python_bin}" -B "${GITHUB_WORKSPACE}/ci/gha_delegated_lifecycle.py"
+          test -s evidence/github_actions_delegated_cgroup.json
+          test -s evidence/github_actions_preflight.json
+          grep -Fx 'STRICT_LIFECYCLE_STATUS=PASS' evidence/github_actions_lifecycle_status.txt
+
       - name: Compile Python source and embedded test helpers
         run: python -m compileall -q -f ci sandbox tests
 
@@ -112,6 +174,11 @@ jobs:
             artifacts/junit.xml
             artifacts/pytest-cleanup-focused.log
             artifacts/pytest-full.log
+            artifacts/clone3-build.json
+            evidence/*.json
+            evidence/*.log
+            evidence/*.txt
+            evidence/github_actions_lifecycle.junit.xml
           if-no-files-found: ignore
           retention-days: 7
 

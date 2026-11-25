@@ -1,9 +1,7 @@
 name: FRONTIER Linux lifecycle policy preflight
 
 on:
-  push:
-    branches:
-      - integration/actions-cleanup-regression-2026-11-25
+  workflow_dispatch:
 
 permissions:
   contents: read
