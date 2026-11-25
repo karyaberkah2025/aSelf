@@ -108,10 +108,21 @@ def _verify_download(record: dict[str, str]) -> None:
             raise RuntimeError(
                 "downloaded Bubblewrap .deb SHA256 differs from authenticated APT index"
             )
-        metadata = _run([
+        metadata_lines = _run([
             "dpkg-deb", "-f", str(package_path), "Package", "Version", "Architecture"
         ]).splitlines()
-        if metadata != ["bubblewrap", record["version"], record["architecture"]]:
+        metadata = {}
+        for line in metadata_lines:
+            if ":" not in line:
+                raise RuntimeError(f"malformed downloaded Bubblewrap .deb metadata: {line!r}")
+            key, value = line.split(":", 1)
+            metadata[key.strip()] = value.strip()
+        expected = {
+            "Package": "bubblewrap",
+            "Version": record["version"],
+            "Architecture": record["architecture"],
+        }
+        if metadata != expected:
             raise RuntimeError(f"downloaded Bubblewrap .deb metadata mismatch: {metadata!r}")
 
 
