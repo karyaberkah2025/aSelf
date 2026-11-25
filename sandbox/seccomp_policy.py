@@ -41,7 +41,7 @@ BASE_DENY_SYSCALLS = (
 
 # Applied after the interpreter starts, before any worker source is evaluated.
 WORKER_DENY_SYSCALLS = BASE_DENY_SYSCALLS + (
-    "execve", "execveat", "clone", "clone3", "fork", "vfork",
+    "execve", "execveat", "clone", "clone3", "fork", "vfork", "prctl",
 )
 
 # Mandatory controls must never disappear silently on a supported Linux target.
@@ -62,7 +62,7 @@ REQUIRED_BASE_DENY_SYSCALLS = frozenset({
     "init_module", "finit_module", "delete_module", "kexec_load", "kexec_file_load",
 })
 REQUIRED_WORKER_DENY_SYSCALLS = REQUIRED_BASE_DENY_SYSCALLS | frozenset({
-    "execve", "execveat", "clone", "clone3", "fork", "vfork",
+    "execve", "execveat", "clone", "clone3", "fork", "vfork", "prctl",
 })
 
 

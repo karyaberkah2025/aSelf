@@ -349,6 +349,11 @@ def main() -> int:
         raise SystemExit("worker payload/BPF size argument is invalid") from exc
     expected_bpf_sha256 = sys.argv[4]
 
+    # The worker is intentionally dumpable only during the trusted bootstrap
+    # phase so the supervisor can collect prelaunch evidence. This happens
+    # before the production worker filter denies further prctl operations.
+    _set_dumpable(1)
+
     # Verify the root-owned, digest-pinned worker filter before advertising
     # readiness. The untrusted source and input are not mounted in the worker.
     with Path("/run/frontier/worker-seccomp.bpf").open("rb") as filter_file:
@@ -357,10 +362,6 @@ def main() -> int:
             expected_sha256=expected_bpf_sha256,
             expected_size=expected_bpf_size,
         )
-
-    # Keep the worker readable to its trusted supervisor for prelaunch
-    # evidence. The supervisor and TCB daemon are independently non-dumpable.
-    _set_dumpable(1)
 
     # This marker is emitted only after AppArmor stacking and kernel lockdown.
     # The worker then blocks on a one-way payload pipe until the supervisor
