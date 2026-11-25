@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import json
 import os
 import socket
+import struct
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -212,10 +216,14 @@ def test_tcb_client_closes_received_fd_for_negative_enrollment_response():
 @pytest.mark.skipif(not hasattr(socket, "SOCK_SEQPACKET"), reason="Linux AF_UNIX seqpacket required")
 def test_tcb_request_receive_has_a_finite_deadline():
     server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    expected_peer = _peer_credentials(server)
     try:
         with pytest.raises(socket.timeout):
             systemd_tcb_daemon._receive_request_packet(
-                server, timeout_seconds=0.02
+                server,
+                expected_peer_credentials=expected_peer,
+                timeout_seconds=0.02,
             )
         assert server.gettimeout() is None
     finally:
@@ -226,11 +234,16 @@ def test_tcb_request_receive_has_a_finite_deadline():
 @pytest.mark.skipif(not hasattr(socket, "SOCK_SEQPACKET"), reason="Linux AF_UNIX seqpacket required")
 def test_tcb_request_receive_rejects_truncated_seqpacket_prefix():
     server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    expected_peer = _peer_credentials(server)
     try:
         client.send(b'{"op":"ping"}' + b" " * 256)
         with pytest.raises(ValueError, match="packet.*truncated"):
             systemd_tcb_daemon._receive_request_packet(
-                server, timeout_seconds=1.0, max_packet_bytes=32
+                server,
+                expected_peer_credentials=expected_peer,
+                timeout_seconds=1.0,
+                max_packet_bytes=32,
             )
     finally:
         server.close()
@@ -242,3 +255,341 @@ def test_tcb_request_timeout_configuration_is_bounded(monkeypatch):
     for value in (0, -1, 60.1, float("inf"), True, "5"):
         with pytest.raises(ValueError, match="request_timeout_seconds"):
             systemd_tcb_daemon.SystemdTcbDaemon(_config(request_timeout_seconds=value))
+
+
+def _peer_credentials(conn: socket.socket) -> tuple[int, int, int]:
+    raw = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    return struct.unpack("3i", raw)
+
+
+def _credentials_message(credentials: tuple[int, int, int]):
+    return (
+        socket.SOL_SOCKET,
+        socket.SCM_CREDENTIALS,
+        struct.pack("3i", *credentials),
+    )
+
+
+class _FakeRecvmsgSocket:
+    def __init__(self, ancillary, *, packet=b'{"op":"ping"}', flags=0):
+        self.ancillary = ancillary
+        self.packet = packet
+        self.flags = flags
+        self.timeout = None
+
+    def gettimeout(self):
+        return self.timeout
+
+    def settimeout(self, value):
+        self.timeout = value
+
+    def getsockopt(self, level, option):
+        assert (level, option) == (socket.SOL_SOCKET, socket.SO_PASSCRED)
+        return 1
+
+    def recvmsg(self, _packet_bytes, _ancillary_bytes, _flags):
+        return self.packet, self.ancillary, self.flags, None
+
+
+@pytest.mark.parametrize(
+    "ancillary, message",
+    [
+        ([], "exactly one SCM_CREDENTIALS"),
+        (
+            [_credentials_message((123, 456, 789)), _credentials_message((123, 456, 789))],
+            "exactly one SCM_CREDENTIALS",
+        ),
+        ([_credentials_message((124, 456, 789))], "do not match"),
+        (
+            [
+                _credentials_message((123, 456, 789)),
+                (socket.SOL_SOCKET, 0x7FFF, b"unexpected"),
+            ],
+            "unexpected ancillary data type",
+        ),
+    ],
+)
+def test_tcb_request_receive_rejects_missing_duplicate_mismatched_and_unknown_ancillary(
+    ancillary, message
+):
+    fake = _FakeRecvmsgSocket(ancillary)
+    with pytest.raises(ValueError, match=message):
+        systemd_tcb_daemon._receive_request_packet(
+            fake,
+            expected_peer_credentials=(123, 456, 789),
+            timeout_seconds=1.0,
+        )
+
+
+def test_tcb_request_receive_closes_received_fd_on_credential_mismatch():
+    read_fd, write_fd = os.pipe()
+    received_fd = os.dup(read_fd)
+    fake = _FakeRecvmsgSocket(
+        [
+            _rights([received_fd])[0],
+            _credentials_message((124, 456, 789)),
+        ]
+    )
+    try:
+        with pytest.raises(ValueError, match="do not match"):
+            systemd_tcb_daemon._receive_request_packet(
+                fake,
+                expected_peer_credentials=(123, 456, 789),
+                timeout_seconds=1.0,
+            )
+        _assert_closed(received_fd)
+    finally:
+        for fd in (read_fd, write_fd, received_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Linux process credential test required")
+def test_tcb_rejects_request_from_process_that_inherits_connected_socket_fd():
+    receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    expected_peer = _peer_credentials(receiver)
+    child_pid = os.fork()
+    if child_pid == 0:
+        try:
+            receiver.close()
+            sender.send(b'{"op":"ping"}')
+        finally:
+            os._exit(0)
+    sender.close()
+    try:
+        with pytest.raises(ValueError, match="do not match"):
+            systemd_tcb_daemon._receive_request_packet(
+                receiver,
+                expected_peer_credentials=expected_peer,
+                timeout_seconds=1.0,
+            )
+    finally:
+        os.waitpid(child_pid, 0)
+        receiver.close()
+
+
+def test_tcb_passcred_is_inherited_by_accepted_unix_seqpacket_socket(tmp_path: Path):
+    socket_path = tmp_path / "tcb-passcred.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    listener.bind(str(socket_path))
+    listener.listen(1)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        client.connect(str(socket_path))
+        accepted, _ = listener.accept()
+        try:
+            assert listener.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+            assert accepted.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+        finally:
+            accepted.close()
+    finally:
+        client.close()
+        listener.close()
+
+
+def test_tcb_request_receive_accepts_exact_per_message_credentials():
+    receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    expected_peer = _peer_credentials(receiver)
+    try:
+        sender.send(b'{"op":"ping"}')
+        packet, received_fds = systemd_tcb_daemon._receive_request_packet(
+            receiver,
+            expected_peer_credentials=expected_peer,
+            timeout_seconds=1.0,
+        )
+        assert packet == b'{"op":"ping"}'
+        assert received_fds == []
+    finally:
+        receiver.close()
+        sender.close()
+
+
+class _PingController:
+    tcb_authority_present = True
+    _runs = {}
+    expected_public_key_fingerprint = "a" * 64
+
+    @staticmethod
+    def policy_binding():
+        return {"test": True}
+
+
+def _start_selector_daemon(tmp_path: Path, *, max_connections=8, timeout=1.0):
+    socket_path = tmp_path / "tcb-selector.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    listener.bind(str(socket_path))
+    listener.listen(max_connections)
+
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    daemon.backend_gid = os.getgid()
+    daemon.allowed_client_uids = {os.getuid()}
+    daemon.request_timeout_seconds = timeout
+    daemon.max_active_connections = max_connections
+    daemon.max_request_bytes = 4096
+    daemon.controller = _PingController()
+    daemon.startup_recovery = ()
+
+    stop_event = threading.Event()
+    thread = threading.Thread(
+        target=daemon._serve_connections,
+        args=(listener,),
+        kwargs={"stop_event": stop_event},
+        daemon=True,
+    )
+    thread.start()
+    return socket_path, listener, daemon, stop_event, thread
+
+
+def _connect_seqpacket(socket_path: Path):
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    client.settimeout(1.0)
+    client.connect(str(socket_path))
+    return client
+
+
+def _stop_selector_daemon(listener, stop_event, thread):
+    stop_event.set()
+    thread.join(timeout=1.0)
+    listener.close()
+    assert not thread.is_alive(), "selector daemon did not stop cleanly"
+
+
+def test_tcb_selector_does_not_let_idle_peers_starve_a_valid_request(tmp_path: Path):
+    socket_path, listener, _daemon, stop_event, thread = _start_selector_daemon(
+        tmp_path, max_connections=4, timeout=2.0
+    )
+    idle_a = idle_b = valid = None
+    try:
+        idle_a = _connect_seqpacket(socket_path)
+        idle_b = _connect_seqpacket(socket_path)
+        time.sleep(0.05)
+        valid = _connect_seqpacket(socket_path)
+        started = time.monotonic()
+        valid.send(b'{"op":"ping"}')
+        response = json.loads(valid.recv(65536).decode("utf-8"))
+        elapsed = time.monotonic() - started
+        assert response["ok"] is True
+        assert elapsed < 0.5, f"idle clients delayed the readable request for {elapsed:.3f}s"
+    finally:
+        for client in (idle_a, idle_b, valid):
+            if client is not None:
+                client.close()
+        _stop_selector_daemon(listener, stop_event, thread)
+
+
+def test_tcb_selector_expires_idle_connection_at_absolute_accept_deadline(tmp_path: Path):
+    socket_path, listener, _daemon, stop_event, thread = _start_selector_daemon(
+        tmp_path, max_connections=2, timeout=0.15
+    )
+    idle = valid = None
+    try:
+        idle = _connect_seqpacket(socket_path)
+        started = time.monotonic()
+        assert idle.recv(1) == b""
+        assert time.monotonic() - started < 0.6
+
+        valid = _connect_seqpacket(socket_path)
+        valid.send(b'{"op":"ping"}')
+        assert json.loads(valid.recv(65536).decode("utf-8"))["ok"] is True
+    finally:
+        for client in (idle, valid):
+            if client is not None:
+                client.close()
+        _stop_selector_daemon(listener, stop_event, thread)
+
+
+def test_tcb_selector_rejects_connections_above_active_limit(tmp_path: Path):
+    socket_path, listener, _daemon, stop_event, thread = _start_selector_daemon(
+        tmp_path, max_connections=1, timeout=1.0
+    )
+    idle = excess = None
+    try:
+        idle = _connect_seqpacket(socket_path)
+        time.sleep(0.05)
+        excess = _connect_seqpacket(socket_path)
+        excess.send(b'{"op":"ping"}')
+        assert excess.recv(1) == b""
+    finally:
+        for client in (idle, excess):
+            if client is not None:
+                client.close()
+        _stop_selector_daemon(listener, stop_event, thread)
+
+
+def test_tcb_selector_treats_empty_record_as_terminal(tmp_path: Path):
+    socket_path, listener, _daemon, stop_event, thread = _start_selector_daemon(
+        tmp_path, max_connections=2, timeout=1.0
+    )
+    client = None
+    try:
+        client = _connect_seqpacket(socket_path)
+        client.send(b"")
+        assert client.recv(1) == b""
+    finally:
+        if client is not None:
+            client.close()
+        _stop_selector_daemon(listener, stop_event, thread)
+
+
+def test_tcb_selector_serializes_request_handlers_without_worker_threads(tmp_path: Path):
+    socket_path, listener, daemon, stop_event, thread = _start_selector_daemon(
+        tmp_path, max_connections=4, timeout=2.0
+    )
+    active = 0
+    max_active = 0
+    gate = threading.Lock()
+
+    def tracked_handler(conn, peer, packet, fds):
+        nonlocal active, max_active
+        with gate:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            time.sleep(0.05)
+            systemd_tcb_daemon._send(conn, {"ok": True})
+        finally:
+            with gate:
+                active -= 1
+
+    daemon._handle_packet = tracked_handler
+    clients = []
+    replies = []
+
+    def client_request():
+        client = _connect_seqpacket(socket_path)
+        clients.append(client)
+        client.send(b'{"op":"ping"}')
+        replies.append(client.recv(1024))
+        client.close()
+
+    workers = [threading.Thread(target=client_request) for _ in range(3)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=2.0)
+        assert all(not worker.is_alive() for worker in workers)
+        assert len(replies) == 3
+        assert max_active == 1
+    finally:
+        for client in clients:
+            client.close()
+        _stop_selector_daemon(listener, stop_event, thread)
+
+
+def test_tcb_config_bounds_active_connections_and_request_size(monkeypatch):
+    monkeypatch.setattr(systemd_tcb_daemon, "SystemdTcbController", _FakeController)
+    for value in (0, -1, 257, True, "32"):
+        with pytest.raises(ValueError, match="max_active_connections"):
+            systemd_tcb_daemon.SystemdTcbDaemon(_config(max_active_connections=value))
+    for value in (0, -1, 16 * 1024 * 1024 + 1, True, "1024"):
+        with pytest.raises(ValueError, match="max_request_bytes"):
+            systemd_tcb_daemon.SystemdTcbDaemon(_config(max_request_bytes=value))

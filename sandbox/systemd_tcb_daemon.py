@@ -5,9 +5,11 @@ import array
 import json
 import math
 import os
+import selectors
 import socket
 import stat
 import struct
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -15,6 +17,10 @@ from sandbox.run_envelope import evaluate_run_envelope
 from sandbox.systemd_tcb_controller import SystemdTcbController
 from sandbox.tcb_anchor_client import SocketMonotonicAnchor
 from sandbox.fd_hygiene import close_fds, cmsg_cloexec_flag, extract_scm_rights_fds
+
+
+_UCRED = struct.Struct("3i")
+_MAX_RIGHTS_FDS = 8
 
 
 def _read_config(path: Path) -> dict:
@@ -47,24 +53,88 @@ def _json_safe(value):
     return value
 
 
-def _receive_request_packet(conn: socket.socket, *, timeout_seconds: float = 5.0, max_packet_bytes: int = 1024 * 1024) -> tuple[bytes, list[int]]:
-    """Bound seqpacket receive time/size and close descriptors on truncation."""
-    if type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+def _receive_request_packet(
+    conn: socket.socket,
+    *,
+    expected_peer_credentials: tuple[int, int, int],
+    timeout_seconds: float = 5.0,
+    max_packet_bytes: int = 1024 * 1024,
+    nonblocking: bool = False,
+) -> tuple[bytes, list[int]]:
+    """Receive one bounded record and authenticate its actual sending process.
+
+    SO_PEERCRED identifies the process that established the connection.
+    SO_PASSCRED supplies SCM_CREDENTIALS for each record, detecting a connected
+    socket FD that was later transferred to a different process.
+    """
+    if (
+        type(timeout_seconds) not in (int, float)
+        or not math.isfinite(timeout_seconds)
+        or timeout_seconds <= 0
+    ):
         raise ValueError("request receive timeout must be a finite positive number")
     if type(max_packet_bytes) is not int or max_packet_bytes <= 0:
         raise ValueError("maximum request packet size must be a positive exact integer")
-    conn.settimeout(float(timeout_seconds))
+    if (
+        type(expected_peer_credentials) is not tuple
+        or len(expected_peer_credentials) != 3
+        or any(type(value) is not int for value in expected_peer_credentials)
+        or expected_peer_credentials[0] <= 0
+        or expected_peer_credentials[1] < 0
+        or expected_peer_credentials[2] < 0
+    ):
+        raise ValueError("expected peer credentials must be an exact (pid, uid, gid) tuple")
+    if not hasattr(socket, "SO_PASSCRED") or not hasattr(socket, "SCM_CREDENTIALS"):
+        raise RuntimeError("Linux per-message AF_UNIX credentials are required")
+    if conn.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) != 1:
+        raise ValueError("TCB control socket does not have SO_PASSCRED enabled")
+
+    previous_timeout = conn.gettimeout()
+    recv_flags = cmsg_cloexec_flag()
+    if nonblocking:
+        recv_flags |= int(getattr(socket, "MSG_DONTWAIT", 0))
+    else:
+        conn.settimeout(float(timeout_seconds))
     try:
         packet, ancillary, flags, _address = conn.recvmsg(
-            max_packet_bytes, socket.CMSG_SPACE(4 * struct.calcsize("i")), cmsg_cloexec_flag()
+            max_packet_bytes,
+            socket.CMSG_SPACE(_MAX_RIGHTS_FDS * struct.calcsize("i"))
+            + socket.CMSG_SPACE(_UCRED.size),
+            recv_flags,
         )
     finally:
-        conn.settimeout(None)
+        if not nonblocking:
+            conn.settimeout(previous_timeout)
+
+    # Extract first so every descriptor installed by recvmsg is owned and can
+    # be closed on every subsequent validation failure, including bad creds.
     received_fds = extract_scm_rights_fds(ancillary)
-    if flags & getattr(socket, "MSG_CTRUNC", 0) or flags & getattr(socket, "MSG_TRUNC", 0):
+    try:
+        if flags & getattr(socket, "MSG_CTRUNC", 0) or flags & getattr(socket, "MSG_TRUNC", 0):
+            raise ValueError("request packet or ancillary descriptor data was truncated")
+
+        credentials = []
+        for level, kind, data in ancillary:
+            if level != socket.SOL_SOCKET:
+                raise ValueError("request contains unexpected ancillary data level")
+            if kind == socket.SCM_RIGHTS:
+                continue
+            if kind == socket.SCM_CREDENTIALS:
+                raw = bytes(data)
+                if len(raw) != _UCRED.size:
+                    raise ValueError("SCM_CREDENTIALS has an invalid ucred size")
+                credentials.append(_UCRED.unpack(raw))
+                continue
+            raise ValueError("request contains unexpected ancillary data type")
+
+        if len(credentials) != 1:
+            raise ValueError("request must contain exactly one SCM_CREDENTIALS record")
+        if credentials[0] != expected_peer_credentials:
+            raise ValueError("per-message credentials do not match the connected peer identity")
+        return packet, received_fds
+    except BaseException:
         close_fds(received_fds)
-        raise ValueError("request packet or ancillary descriptor data was truncated")
-    return packet, received_fds
+        raise
 
 def _send(conn: socket.socket, payload: dict, fd: int | None = None) -> None:
     data = json.dumps(_json_safe(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -114,6 +184,14 @@ class SystemdTcbDaemon:
         if type(request_timeout) not in (int, float) or not math.isfinite(request_timeout) or request_timeout <= 0 or request_timeout > 60:
             raise ValueError("request_timeout_seconds must be a finite number in (0, 60]")
         self.request_timeout_seconds = float(request_timeout)
+        max_connections = config.get("max_active_connections", 32)
+        if type(max_connections) is not int or max_connections < 1 or max_connections > 256:
+            raise ValueError("max_active_connections must be an exact integer in [1, 256]")
+        self.max_active_connections = max_connections
+        max_request_bytes = config.get("max_request_bytes", 1024 * 1024)
+        if type(max_request_bytes) is not int or max_request_bytes < 1 or max_request_bytes > 16 * 1024 * 1024:
+            raise ValueError("max_request_bytes must be an exact integer in [1, 16777216]")
+        self.max_request_bytes = max_request_bytes
         self.socket_path = Path(config.get("socket_path", "/run/frontier-tcb/control.sock"))
         anchor_socket = config.get("wal_anchor_socket")
         if type(anchor_socket) is not str or not anchor_socket.startswith("/"):
@@ -146,123 +224,280 @@ class SystemdTcbDaemon:
         pid, uid, gid = struct.unpack("3i", raw)
         return pid, uid, gid
 
+    def _handle_packet(
+        self,
+        conn: socket.socket,
+        peer_credentials: tuple[int, int, int],
+        packet: bytes,
+        received_fds: list[int],
+    ) -> None:
+        """Handle exactly one authenticated record on the serial TCB loop."""
+        peer_pid, peer_uid, peer_gid = peer_credentials
+        if peer_uid not in self.allowed_client_uids or peer_gid != self.backend_gid:
+            _send(conn, {"ok": False, "error": "CLIENT_CREDENTIALS_NOT_AUTHORIZED"})
+            return
+        if not packet:
+            # Empty SOCK_SEQPACKET records are terminal, just like peer EOF.
+            return
+        request = json.loads(packet.decode("utf-8", "strict"))
+        if type(request) is not dict:
+            raise ValueError("TCB request must be a JSON object")
+        op = request.get("op")
+        if op == "ping":
+            if received_fds:
+                raise ValueError("ping request must not carry file descriptors")
+            _send(conn, {
+                "ok": True,
+                "tcb_uid": os.getuid(),
+                "tcb_gid": os.getgid(),
+                "tcb_authority_present": self.controller.tcb_authority_present,
+                "startup_recovery_complete": True,
+                "startup_recovery": list(self.startup_recovery),
+                "active_run_ids": sorted(self.controller._runs),
+                "public_key_fingerprint": self.controller.expected_public_key_fingerprint,
+                "policy_binding": self.controller.policy_binding(),
+            })
+            return
+        if op == "enroll":
+            if len(received_fds) != 1:
+                raise ValueError("enroll requires exactly one sealed payload memfd")
+            handle = self.controller.begin_run(
+                run_id=request["run_id"],
+                policy_manifest=request["policy_manifest"],
+                payload_fd=received_fds[0],
+                peer_pid=peer_pid,
+                peer_uid=peer_uid,
+                peer_gid=peer_gid,
+            )
+            try:
+                _send(
+                    conn,
+                    {
+                        "ok": True,
+                        "identity": asdict(handle.identity),
+                        "enrollment_signature": asdict(handle.enrollment_signature),
+                        "leaf_path": str(handle.leaf_path),
+                        "public_key_fingerprint": self.controller.expected_public_key_fingerprint,
+                        "worker_uid": self.controller.worker_uid,
+                        "worker_gid": self.controller.worker_gid,
+                    },
+                    fd=handle.leaf_fd,
+                )
+            except Exception:
+                try:
+                    self.controller.stop_exact_invocation(handle.identity, 5.0)
+                finally:
+                    self.controller.close_run(handle)
+                raise
+            return
+        if received_fds:
+            raise ValueError(f"{op!r} request must not carry file descriptors")
+        if op == "verify_prelaunch":
+            handle = self.controller._runs.get(request["run_id"])
+            if handle is None:
+                _send(conn, {"ok": False, "error": "RUN_NOT_ENROLLED"})
+                return
+            result = self.controller.verify_prelaunch_policy(handle)
+            _send(conn, {"ok": True, "result": result})
+            return
+        if op == "finalize":
+            run_id = request["run_id"]
+            handle = self.controller._runs.get(run_id)
+            if handle is None:
+                _send(conn, {"ok": False, "error": "RUN_NOT_ENROLLED"})
+                return
+            try:
+                self.controller.stop_exact_invocation(
+                    handle.identity, float(request.get("timeout_seconds", 5.0))
+                )
+                observation = self.controller.observe_after_stop(handle.identity)
+                bundle = self.controller.attest_after_stop(handle.identity, observation)
+                verdict = evaluate_run_envelope(
+                    handle.identity,
+                    observation,
+                    enrollment_signature=bundle.enrollment_signature,
+                    observation_signature=bundle.observation_signature,
+                    attestation_public_key=bundle.public_key,
+                    expected_key_id=bundle.key_id,
+                    expected_public_key_fingerprint=self.controller.expected_public_key_fingerprint,
+                )
+                _send(conn, {
+                    "ok": True,
+                    "verdict": asdict(verdict),
+                    "observation": asdict(observation),
+                    "attestation_bundle": asdict(bundle),
+                })
+            finally:
+                self.controller.close_run(handle)
+            return
+        if op == "abort":
+            run_id = request["run_id"]
+            handle = self.controller._runs.get(run_id)
+            if handle is None:
+                _send(conn, {"ok": True, "already_closed": True})
+                return
+            try:
+                self.controller.stop_exact_invocation(
+                    handle.identity, float(request.get("timeout_seconds", 5.0))
+                )
+                _send(conn, {"ok": True, "aborted": True})
+            finally:
+                self.controller.close_run(handle)
+            return
+        _send(conn, {"ok": False, "error": "UNKNOWN_OPERATION"})
+
     def _handle(self, conn: socket.socket) -> None:
-        peer_pid, peer_uid, peer_gid = self._peer_credentials(conn)
+        """Compatibility wrapper for one blocking request; production uses the selector loop."""
+        peer_credentials = self._peer_credentials(conn)
+        _peer_pid, peer_uid, peer_gid = peer_credentials
         if peer_uid not in self.allowed_client_uids or peer_gid != self.backend_gid:
             _send(conn, {"ok": False, "error": "CLIENT_CREDENTIALS_NOT_AUTHORIZED"})
             return
         packet, received_fds = _receive_request_packet(
-            conn, timeout_seconds=self.request_timeout_seconds
+            conn,
+            expected_peer_credentials=peer_credentials,
+            timeout_seconds=self.request_timeout_seconds,
+            max_packet_bytes=self.max_request_bytes,
         )
         try:
-            if not packet:
-                return
-            request = json.loads(packet.decode("utf-8", "strict"))
-            op = request.get("op")
-            if op == "ping":
-                if received_fds:
-                    raise ValueError("ping request must not carry file descriptors")
-                _send(conn, {
-                    "ok": True,
-                    "tcb_uid": os.getuid(),
-                    "tcb_gid": os.getgid(),
-                    "tcb_authority_present": self.controller.tcb_authority_present,
-                    "startup_recovery_complete": True,
-                    "startup_recovery": list(self.startup_recovery),
-                    "active_run_ids": sorted(self.controller._runs),
-                    "public_key_fingerprint": self.controller.expected_public_key_fingerprint,
-                    "policy_binding": self.controller.policy_binding(),
-                })
-                return
-            if op == "enroll":
-                if len(received_fds) != 1:
-                    raise ValueError("enroll requires exactly one sealed payload memfd")
-                handle = self.controller.begin_run(
-                    run_id=request["run_id"],
-                    policy_manifest=request["policy_manifest"],
-                    payload_fd=received_fds[0],
-                    peer_pid=peer_pid,
-                    peer_uid=peer_uid,
-                    peer_gid=peer_gid,
-                )
-                try:
-                    _send(
-                        conn,
-                        {
-                            "ok": True,
-                            "identity": asdict(handle.identity),
-                            "enrollment_signature": asdict(handle.enrollment_signature),
-                            "leaf_path": str(handle.leaf_path),
-                            "public_key_fingerprint": self.controller.expected_public_key_fingerprint,
-                            "worker_uid": self.controller.worker_uid,
-                            "worker_gid": self.controller.worker_gid,
-                        },
-                        fd=handle.leaf_fd,
-                    )
-                except Exception:
-                    try:
-                        self.controller.stop_exact_invocation(handle.identity, 5.0)
-                    finally:
-                        self.controller.close_run(handle)
-                    raise
-                return
-            if received_fds:
-                raise ValueError(f"{op!r} request must not carry file descriptors")
-            if op == "verify_prelaunch":
-                handle = self.controller._runs.get(request["run_id"])
-                if handle is None:
-                    _send(conn, {"ok": False, "error": "RUN_NOT_ENROLLED"})
-                    return
-                result = self.controller.verify_prelaunch_policy(handle)
-                _send(conn, {"ok": True, "result": result})
-                return
-            if op == "finalize":
-                run_id = request["run_id"]
-                handle = self.controller._runs.get(run_id)
-                if handle is None:
-                    _send(conn, {"ok": False, "error": "RUN_NOT_ENROLLED"})
-                    return
-                try:
-                    self.controller.stop_exact_invocation(handle.identity, float(request.get("timeout_seconds", 5.0)))
-                    observation = self.controller.observe_after_stop(handle.identity)
-                    bundle = self.controller.attest_after_stop(handle.identity, observation)
-                    verdict = evaluate_run_envelope(
-                        handle.identity,
-                        observation,
-                        enrollment_signature=bundle.enrollment_signature,
-                        observation_signature=bundle.observation_signature,
-                        attestation_public_key=bundle.public_key,
-                        expected_key_id=bundle.key_id,
-                        expected_public_key_fingerprint=self.controller.expected_public_key_fingerprint,
-                    )
-                    _send(conn, {
-                        "ok": True,
-                        "verdict": asdict(verdict),
-                        "observation": asdict(observation),
-                        "attestation_bundle": asdict(bundle),
-                    })
-                finally:
-                    self.controller.close_run(handle)
-                return
-            if op == "abort":
-                run_id = request["run_id"]
-                handle = self.controller._runs.get(run_id)
-                if handle is None:
-                    _send(conn, {"ok": True, "already_closed": True})
-                    return
-                try:
-                    self.controller.stop_exact_invocation(handle.identity, float(request.get("timeout_seconds", 5.0)))
-                    _send(conn, {"ok": True, "aborted": True})
-                finally:
-                    self.controller.close_run(handle)
-                return
-            _send(conn, {"ok": False, "error": "UNKNOWN_OPERATION"})
+            self._handle_packet(conn, peer_credentials, packet, received_fds)
         finally:
-            for received_fd in received_fds:
-                try:
-                    os.close(received_fd)
-                except OSError:
-                    pass
+            close_fds(received_fds)
+
+    def _serve_connections(
+        self,
+        server: socket.socket,
+        *,
+        stop_event=None,
+    ) -> None:
+        """Dispatch only readable one-record clients with bounded active ingress.
+
+        This is intentionally a single-threaded state machine: all enroll,
+        finalize, abort, WAL, UnitPin and recovery mutations remain serialized.
+        Idle peers consume one bounded slot until their absolute accept deadline,
+        but never block reads or dispatch for another peer.
+        """
+        if not hasattr(socket, "SO_PASSCRED") or not hasattr(socket, "SCM_CREDENTIALS"):
+            raise RuntimeError("Linux per-message AF_UNIX credentials are required")
+        if server.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) != 1:
+            raise RuntimeError("TCB listener must enable SO_PASSCRED before listen")
+        server.setblocking(False)
+
+        selector = selectors.DefaultSelector()
+        selector.register(server, selectors.EVENT_READ, data=None)
+        clients: dict[socket.socket, tuple[tuple[int, int, int], float]] = {}
+
+        def close_client(conn: socket.socket) -> None:
+            clients.pop(conn, None)
+            try:
+                selector.unregister(conn)
+            except (KeyError, ValueError):
+                pass
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+        try:
+            while stop_event is None or not stop_event.is_set():
+                now = time.monotonic()
+                for conn, (_peer, deadline) in list(clients.items()):
+                    if now >= deadline:
+                        close_client(conn)
+
+                deadlines = [deadline for _peer, deadline in clients.values()]
+                timeout = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
+                if stop_event is not None:
+                    timeout = 0.05 if timeout is None else min(timeout, 0.05)
+                events = selector.select(timeout)
+
+                for key, _mask in events:
+                    if key.fileobj is server:
+                        while True:
+                            try:
+                                conn, _address = server.accept()
+                            except BlockingIOError:
+                                break
+                            except InterruptedError:
+                                continue
+                            except OSError:
+                                break
+
+                            if len(clients) >= self.max_active_connections:
+                                conn.close()
+                                continue
+                            try:
+                                peer_credentials = self._peer_credentials(conn)
+                                _peer_pid, peer_uid, peer_gid = peer_credentials
+                                if (
+                                    peer_uid not in self.allowed_client_uids
+                                    or peer_gid != self.backend_gid
+                                ):
+                                    conn.close()
+                                    continue
+                                # Linux AF_UNIX accepted sockets inherit this
+                                # listener option. Fail closed rather than
+                                # enabling it late after a record may be queued.
+                                if conn.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) != 1:
+                                    conn.close()
+                                    continue
+                                deadline = time.monotonic() + self.request_timeout_seconds
+                                selector.register(
+                                    conn,
+                                    selectors.EVENT_READ,
+                                    data=(peer_credentials, deadline),
+                                )
+                                clients[conn] = (peer_credentials, deadline)
+                            except Exception:
+                                try:
+                                    conn.close()
+                                except OSError:
+                                    pass
+                                continue
+                        continue
+
+                    conn = key.fileobj
+                    state = clients.get(conn)
+                    if state is None:
+                        continue
+                    peer_credentials, deadline = state
+                    if time.monotonic() >= deadline:
+                        close_client(conn)
+                        continue
+
+                    received_fds: list[int] = []
+                    try:
+                        packet, received_fds = _receive_request_packet(
+                            conn,
+                            expected_peer_credentials=peer_credentials,
+                            max_packet_bytes=self.max_request_bytes,
+                            nonblocking=True,
+                        )
+                        if packet:
+                            self._handle_packet(
+                                conn, peer_credentials, packet, received_fds
+                            )
+                        # Empty records and EOF are both terminal for this
+                        # one-request-per-connection protocol.
+                    except BlockingIOError:
+                        continue
+                    except Exception as exc:
+                        try:
+                            _send(conn, {
+                                "ok": False,
+                                "error": "TCB_REQUEST_FAILED",
+                                "detail": f"{type(exc).__name__}: {exc}",
+                            })
+                        except Exception:
+                            pass
+                    finally:
+                        close_fds(received_fds)
+                        close_client(conn)
+        finally:
+            for conn in list(clients):
+                close_client(conn)
+            selector.unregister(server)
+            selector.close()
 
     def serve_forever(self) -> None:
         # The TCB process holds signing/monotonic-anchor authority. Never allow
@@ -292,32 +527,28 @@ class SystemdTcbDaemon:
             self.socket_path.unlink()
         except FileNotFoundError:
             pass
+        if not hasattr(socket, "SO_PASSCRED") or not hasattr(socket, "SCM_CREDENTIALS"):
+            raise RuntimeError("Linux per-message AF_UNIX credentials are required")
         server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        server.bind(str(self.socket_path))
-        os.chown(self.socket_path, os.getuid(), self.backend_gid)
-        os.chmod(self.socket_path, 0o660)
-        socket_st = self.socket_path.lstat()
-        if (
-            not stat.S_ISSOCK(socket_st.st_mode)
-            or socket_st.st_uid != os.getuid()
-            or socket_st.st_gid != self.backend_gid
-            or stat.S_IMODE(socket_st.st_mode) != 0o660
-        ):
-            server.close()
-            raise RuntimeError("TCB control socket ownership/mode did not match backend-only policy")
-        server.listen(16)
         try:
-            while True:
-                conn, _ = server.accept()
-                with conn:
-                    try:
-                        self._handle(conn)
-                    except Exception as exc:
-                        _send(conn, {
-                            "ok": False,
-                            "error": "TCB_REQUEST_FAILED",
-                            "detail": f"{type(exc).__name__}: {exc}",
-                        })
+            # Set this before bind/listen so credentials are attached even when
+            # a client sends immediately after connect, before accept() runs.
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            if server.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) != 1:
+                raise RuntimeError("TCB listener failed to enable SO_PASSCRED")
+            server.bind(str(self.socket_path))
+            os.chown(self.socket_path, os.getuid(), self.backend_gid)
+            os.chmod(self.socket_path, 0o660)
+            socket_st = self.socket_path.lstat()
+            if (
+                not stat.S_ISSOCK(socket_st.st_mode)
+                or socket_st.st_uid != os.getuid()
+                or socket_st.st_gid != self.backend_gid
+                or stat.S_IMODE(socket_st.st_mode) != 0o660
+            ):
+                raise RuntimeError("TCB control socket ownership/mode did not match backend-only policy")
+            server.listen(self.max_active_connections)
+            self._serve_connections(server)
         finally:
             server.close()
             try:
