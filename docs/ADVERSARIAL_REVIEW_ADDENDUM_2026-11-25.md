@@ -53,3 +53,50 @@ Phase 11.1 remains **PARTIAL / BLOCKED**. This branch is not ready for full life
 - Commits `9f347cc7b2d28f0b843fbfd51c7fd6e3c50937d2` and `a8315ca42dac154f20cba45d9f32c632db601e65` harden the root WAL anchor broker against a connected UNIX socket FD being passed to another process. The broker now enables `SO_PASSCRED` before accept and checks exactly one per-message `SCM_CREDENTIALS` tuple against `SO_PEERCRED`; unexpected ancillary data is rejected. Regression tests were added but are NOT_RUN.
 - Anchor broker runtime, root/TCB service startup, crash recovery, FD-passing adversarial test, and whole-host rollback behavior remain NOT_RUN. The broker is a separate root authority on the same host, not a TPM/remote monotonic witness.
 - Active TCB controller integration exists for pre-start LoadUnit+Ref/StartUnit and coordinated StopUnit/WAL. Remaining lifecycle gap: failed enrollment after StartUnit still uses a compensating UnitPin stop path outside the durable STOP WAL; units without signed enrollment are quarantined at startup. This must be reconciled without killing ambiguous units.
+
+
+## Branch reconciliation update — 25 November 2026, HEAD 70077c99fcc812497e94fe1d4c54348418ad4caf
+
+The isolated security/sandbox-hardening-2026-11-25 branch is diverged, not a child of the current integration HEAD. Its P4 evidence is branch-specific and must not be attributed to the integration branch. The integration branch retains the newer anchored tcb_state_wal, tcb_stop_recovery, root-owned anchor broker/client and TCB daemon wiring. To avoid losing that work, only reviewed, non-conflicting source and test components were ported from security branch commit e09f23ec9247d25ff303cf0d0f55c53ec15411fe.
+
+### Ported into integration
+
+- Guarded disposable-VM and systemd255 InvocationID probe, with explicit confirmations and GitHub Actions refusal.
+- Guarded delegated-cgroup migration probe and security-branch AEDA supervisor gate implementation.
+- Independent stdlib undefined-global checker and hash-pinned Pyflakes gate.
+- Hash-locked Jeepney 0.9.0 and Pyflakes 4.1.0 requirements.
+- Polkit contract and AppArmor reference contract.
+- Runtime deployment, systemd run-envelope, and DynamicUser/AEDA probes.
+- SCM_RIGHTS hygiene module; clone3 enrollment and native launcher hardening; lifecycle/worker bootstrap changes.
+- Regression tests for disposable-VM guard, invocation probe, static checker, polkit, FD hygiene, clone3, AEDA and runtime cleanup.
+- Original Qwen/Claude review text and security evidence report copied to review-artifacts/.
+
+Concern-level commits:
+- de1799230ce5cc5eff0118f6140ebaf1dd75fb46 — guarded probes and static gates.
+- 68f1f9afed6a9cdba1300743d75d50a65fa0815d — requirements and probe/policy tests.
+- ff100f4261e27d0d681d03e3b139272cd4209e1f — reviewer text and security evidence artifacts.
+- e359910609aaaa962b153e59dcc7aa86e2616f89 — cgroup and descriptor hardening primitives.
+- 70077c99fcc812497e94fe1d4c54348418ad4caf — FD, clone3 and runtime cleanup regression tests.
+
+### Deliberately not copied wholesale
+
+- sandbox/systemd_tcb_controller.py, sandbox/systemd_unit_pin.py, and sandbox/run_envelope.py: security branch has more lease/terminal-receipt and cgroup-state logic, while integration has the anchored event WAL and StopRecoveryCoordinator. These must be reconciled semantically; wholesale replacement would discard one side's security properties.
+- sandbox/systemd_tcb_daemon.py: integration version already includes the WAL anchor socket and bounded FD-safe request receive; replacing it with the security-branch file would remove the anchor wiring.
+- tests/collection_node_ids.json and the 503-node ratchet: not copied as the integration branch has additional WAL tests and a different source tree. Freeze a new exact node-ID baseline after source reconciliation, not by reusing the security branch baseline.
+
+### Readiness and evidence boundary
+
+- The security branch's 468 passed / 35 skipped / 503 node IDs is a local evidence snapshot for its own P4 source tree and disjoint pytest selections. It is not a test result for integration HEAD 70077c99.
+- No tests have been run against the newly ported integration HEAD. Static gates and probes are committed but NOT_RUN here.
+- Current integration and security branches remain separate; no merge to main. Both new-repo and old-repo branch listings report main.protected=false. Main branch protection is not enabled.
+- Old endoweers-dotcom/aSELF- remains read-only. Its historical RT90 source branch is retained for provenance; no writes were made there.
+- No GitHub Actions were run.
+
+### Remaining P0 reconciliation
+
+1. Merge the RT90 single-use lease, start-job receipt and terminal-receipt semantics into the anchored WAL controller without dropping the external high-water anchor.
+2. Record StartUnit JobRemoved in the anchored WAL; make start-outcome uncertainty explicit and recoverable.
+3. Route failed-enrollment compensation through a durable stop/recovery transaction where identity proof exists; quarantine ambiguous units rather than killing them.
+4. Merge the richer RunEnvelopeObservation evidence (InvocationID read status, cgroup FD state, child-cgroup emptiness, exact systemd job identity) with the integration branch's WAL evidence.
+5. Add the deterministic OwnedPath parent-directory/symlink TOCTOU interleaving test and verify the worker FD allowlist across every exec/SCM_RIGHTS boundary.
+6. Re-freeze collection node IDs on the reconciled source and execute static/unit tests locally before any Owner-authorized runtime qualification.
