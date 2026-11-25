@@ -3,13 +3,18 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import fcntl
 import hashlib
 import json
 import os
+import stat
 import struct
 import sys
 import tempfile
 from pathlib import Path
+
+
+_WORKER_READY_MARKER = b"FRONTIER_WORKER_WAITING_V1\n"
 
 
 class _SockFprog(ctypes.Structure):
@@ -206,6 +211,42 @@ def _close_inherited_fds() -> tuple[int, ...]:
     return tuple(closed)
 
 
+def _assert_only_stdio_open() -> None:
+    try:
+        names = os.listdir("/proc/self/fd")
+    except OSError as exc:
+        raise RuntimeError("cannot verify worker descriptor allowlist") from exc
+    extra = sorted(
+        int(name)
+        for name in names
+        if name.isascii() and name.isdecimal() and int(name) > 2
+    )
+    if extra:
+        raise RuntimeError(f"worker inherited unexpected descriptors before admission: {extra}")
+
+
+def _verify_payload_channel(fd: int) -> None:
+    """Require stdin to be a read-only pipe; it is the worker's only payload ingress."""
+    try:
+        file_status = os.fstat(fd)
+        access_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    except OSError as exc:
+        raise RuntimeError("worker payload channel descriptor is unavailable") from exc
+    if not stat.S_ISFIFO(file_status.st_mode):
+        raise RuntimeError("worker payload channel must be a pipe")
+    if access_flags & os.O_ACCMODE != os.O_RDONLY:
+        raise RuntimeError("worker payload channel must be read-only")
+
+
+def _announce_worker_ready() -> None:
+    """Close inherited control descriptors and validate stdin before readiness."""
+    _verify_payload_channel(0)
+    _close_inherited_fds()
+    _assert_only_stdio_open()
+    written = os.write(1, _WORKER_READY_MARKER)
+    if written != len(_WORKER_READY_MARKER):
+        raise RuntimeError("short write on worker admission-ready marker")
+
 
 _STACKED_MARKER = "--frontier-worker-stacked"
 _EXPECTED_WORKER_LABEL = "frontier-ci-bwrap//&frontier-ci-bwrap-worker (enforce)"
@@ -284,7 +325,7 @@ def main() -> int:
     # This marker is emitted only after AppArmor stacking and kernel lockdown.
     # The worker then blocks on a one-way payload pipe until the supervisor
     # independently verifies the live process and releases source/input bytes.
-    os.write(1, b"FRONTIER_WORKER_WAITING_V1\n")
+    _announce_worker_ready()
     source_bytes, input_bytes = _read_payload_frame(
         0,
         expected_sha256=expected_payload_sha256,

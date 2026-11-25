@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import struct
+import select
 import shutil
 import site
 import subprocess
@@ -522,6 +523,9 @@ def test_bwrap_bootstrap_installs_filter_before_first_payload_instruction(tmp_pa
             ready = process.stdout.readline()
             assert ready == b"FRONTIER_WORKER_WAITING_V1\n", ready
             assert process.poll() is None, "worker exited before supervisor released payload"
+            readable, _, _ = select.select([process.stdout], [], [], 0.2)
+            assert not readable, "worker emitted output before supervisor released payload"
+            assert process.poll() is None, "worker did not remain blocked on the payload-only pipe"
             stdout_tail, stderr = process.communicate(payload_frame, timeout=15)
             stdout = stdout_tail.decode("utf-8", "replace")
             stderr_text = stderr.decode("utf-8", "replace")

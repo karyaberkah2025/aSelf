@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import fcntl
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import platform
 import re
 import resource
 import selectors
+import stat
 import select
 import signal
 import shutil
@@ -1170,6 +1172,68 @@ class SandboxExecutionBackend:
         return evidence
 
     @staticmethod
+    def _release_payload_after_admission(
+        self,
+        process: subprocess.Popen[bytes],
+        worker_pidfd: int,
+        collected_evidence: dict[str, Any],
+        payload_frame: bytes,
+        *,
+        worker_gate_ready: bool,
+    ) -> bool:
+        """Release the one-way payload pipe only after all live-worker checks pass."""
+        stream = process.stdin
+
+        def deny(reason: str) -> None:
+            if stream is not None and not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            raise SandboxUnavailable(reason)
+
+        if worker_gate_ready is not True:
+            deny("worker has not reached the trusted admission-ready marker")
+        if not _worker_os_evidence_complete(collected_evidence):
+            deny("worker OS evidence is incomplete or its process identity is invalid")
+        try:
+            if self._pidfd_is_readable(worker_pidfd):
+                deny("actual worker exited before payload release")
+        except SandboxUnavailable:
+            raise
+        except Exception as exc:
+            deny(f"actual worker pidfd could not be checked before payload release: {exc}")
+        if stream is None or stream.closed:
+            deny("supervisor payload-only channel is unavailable")
+        if type(payload_frame) is not bytes or not payload_frame:
+            deny("supervisor payload frame is empty or not immutable bytes")
+        if len(payload_frame) > _MAX_WORKER_PAYLOAD_BYTES:
+            deny("supervisor payload frame exceeds the configured maximum")
+        try:
+            fd = stream.fileno()
+            file_status = os.fstat(fd)
+            access_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        except (OSError, ValueError) as exc:
+            deny(f"cannot verify supervisor payload channel descriptor: {exc}")
+        if not stat.S_ISFIFO(file_status.st_mode) or (
+            access_flags & os.O_ACCMODE
+        ) != os.O_WRONLY:
+            deny("supervisor payload channel is not a write-only pipe")
+        try:
+            written = stream.write(payload_frame)
+            if written != len(payload_frame):
+                raise OSError("short write on supervisor payload-only channel")
+            stream.flush()
+            stream.close()
+        except Exception:
+            if not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            raise
+        return True
+
     def _current_process_start_time(pid: int) -> str | None:
         try:
             raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
@@ -3295,19 +3359,13 @@ class SandboxExecutionBackend:
                             "sandbox-os-evidence",
                             canonicalize_to_bytes(collected_evidence),
                         )
-                        if not _worker_os_evidence_complete(collected_evidence):
-                            raise SandboxUnavailable(
-                                "worker OS evidence is incomplete or fails the "
-                                "AppArmor/seccomp/credential/pre-payload contract"
-                            )
-                        if process.stdin is None or process.stdin.closed:
-                            raise SandboxUnavailable("supervisor payload-only channel is unavailable")
-                        written = process.stdin.write(payload_frame)
-                        if written != len(payload_frame):
-                            raise OSError("short write on supervisor payload-only channel")
-                        process.stdin.flush()
-                        process.stdin.close()
-                        payload_released = True
+                        payload_released = self._release_payload_after_admission(
+                            process,
+                            worker_pidfd,
+                            collected_evidence,
+                            payload_frame,
+                            worker_gate_ready=worker_gate_ready,
+                        )
                     except Exception as exc:
                         collected_evidence = {
                             "collection_status": "COLLECTION_FAILED",
