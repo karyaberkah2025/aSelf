@@ -338,7 +338,8 @@ def test_cgroup_directory_pin_close_error_cannot_double_close_reused_fd(
     replacement_fd = os.open("/dev/null", os.O_RDONLY)
     try:
         # Repeated close is a no-op and must not close the newly reused number.
+        assert replacement_fd == released_fd
         pin.close()
-        assert os.fstat(replacement_fd).st_mode != 0
+        os.fstat(replacement_fd)
     finally:
         real_close(replacement_fd)
