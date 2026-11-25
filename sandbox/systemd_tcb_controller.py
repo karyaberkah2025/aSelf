@@ -1880,9 +1880,16 @@ class SystemdTcbController:
         try:
             result = coordinator.execute()
         except StopRecoveryBlocked as exc:
-            # Preserve the exact UnitPin on recoverable StopUnit timeouts and
-            # response loss. The anchored WAL remains the authoritative state.
-            if handle.systemd_pin is not None:
+            # The coordinator returns ownership of its still-live UnitPin on
+            # every blocked exit. Prefer that explicit handoff and retain it
+            # until retry succeeds or the run is deliberately quarantined.
+            preserved_pin = getattr(exc, "unit_pin", None)
+            if preserved_pin is not None:
+                handle.systemd_pin = preserved_pin
+            if (
+                handle.systemd_pin is not None
+                and getattr(handle.systemd_pin, "_closed", False) is False
+            ):
                 self._pending_unit_pins[identity.run_id] = handle.systemd_pin
             raise TcbBlocked(f"StopUnit recovery is blocked: {exc}") from exc
         except JournalIntegrityError as exc:
