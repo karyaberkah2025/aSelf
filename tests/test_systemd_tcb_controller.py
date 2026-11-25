@@ -681,3 +681,50 @@ def test_close_run_retains_unitpin_when_connection_close_is_uncertain():
     assert run_id not in controller._runs
     assert controller._pending_unit_pins[run_id] is unit_pin
     assert handle.systemd_pin is None
+
+
+def test_cgroup_proof_fd_close_errors_do_not_skip_other_fds_or_retry_stale_fd(
+    monkeypatch
+):
+    first_read, first_write = os.pipe()
+    second_read, second_write = os.pipe()
+    real_close = os.close
+    raised = False
+
+    def close_then_report_error(fd):
+        nonlocal raised
+        real_close(fd)
+        if fd == first_read and not raised:
+            raised = True
+            raise OSError("simulated late proof-FD close error")
+
+    monkeypatch.setattr(os, "close", close_then_report_error)
+    handle = SimpleNamespace(cgroup_proof_fds={
+        "cgroup.events": (first_read, 10, 11),
+        "cgroup.procs": (second_read, 10, 12),
+        # Defend against duplicate references to the same descriptor.
+        "duplicate": (second_read, 10, 12),
+    })
+
+    errors = SystemdTcbController._close_cgroup_proof_files(handle)
+
+    assert handle.cgroup_proof_fds == {}
+    assert len(errors) == 1
+    assert "late proof-FD close error" in errors[0]
+    with pytest.raises(OSError):
+        os.fstat(first_read)
+    with pytest.raises(OSError):
+        os.fstat(second_read)
+    replacement_fd = os.open("/dev/null", os.O_RDONLY)
+    try:
+        # There must be no retained mapping that can close this reused number.
+        assert replacement_fd in (first_read, second_read)
+        assert SystemdTcbController._close_cgroup_proof_files(handle) == ()
+        os.fstat(replacement_fd)
+    finally:
+        real_close(replacement_fd)
+        for fd in (first_write, second_write, first_read, second_read):
+            try:
+                real_close(fd)
+            except OSError:
+                pass
