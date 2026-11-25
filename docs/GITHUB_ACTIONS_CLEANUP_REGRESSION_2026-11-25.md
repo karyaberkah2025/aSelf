@@ -19,7 +19,7 @@ The test job executes these cleanup cases explicitly before the full test suite:
 
 The full suite is run without pytest CLI ignores. A bounded JUnit report and pytest logs are retained as a seven-day Actions artifact.
 
-The cleanup controller tests import `SimpleNamespace` explicitly at test-module scope so test collection and the independent static checker observe the same binding. The controller's unused legacy crypto import was removed rather than adding an unnecessary runtime dependency.
+The cleanup tests declare their `Path` and `SimpleNamespace` bindings at module scope. The TCB Ed25519 verifier imports `cryptography`; the CI lock pins its `cryptography`, `cffi`, and `pycparser` wheel dependencies with SHA-256 checksums.
 
 ## Security boundary
 
