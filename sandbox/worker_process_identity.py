@@ -141,14 +141,32 @@ def _read_children(pid: int, proc_root: Path) -> tuple[int, ...]:
     return children
 
 
-def _read_cgroup_procs(leaf: Path) -> set[int]:
+def _read_cgroup_procs(
+    leaf: Path, *, status_pid: int, proc_root: Path
+) -> set[int]:
     try:
         raw = (leaf / "cgroup.procs").read_text(encoding="ascii")
         values = {int(line, 10) for line in raw.splitlines() if line.strip()}
     except (OSError, UnicodeError, ValueError) as exc:
-        raise WorkerIdentityError("cannot read authoritative run cgroup.procs") from exc
+        raise WorkerIdentityError(
+            f"cannot read authoritative run cgroup.procs at {leaf}: {type(exc).__name__}"
+        ) from exc
     if not values or any(value <= 1 for value in values):
-        raise WorkerIdentityError("run cgroup.procs is empty or malformed")
+        try:
+            proc_cgroup = (proc_root / str(status_pid) / "cgroup").read_text(
+                encoding="ascii"
+            ).strip()
+        except (OSError, UnicodeError) as exc:
+            proc_cgroup = f"<unreadable:{type(exc).__name__}>"
+        try:
+            events = (leaf / "cgroup.events").read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError) as exc:
+            events = f"<unreadable:{type(exc).__name__}>"
+        raise WorkerIdentityError(
+            "run cgroup.procs is empty or malformed "
+            f"path={str(leaf)!r} raw={raw!r} status_pid={status_pid} "
+            f"proc_cgroup={proc_cgroup!r} cgroup_events={events!r}"
+        )
     return values
 
 
@@ -198,9 +216,11 @@ def open_worker_pidfd(
         raise WorkerIdentityError("run cgroup leaf path is not a strict descendant")
     expected_cgroup = "/" + relative.as_posix()
 
-    cgroup_procs_before = _read_cgroup_procs(leaf)
     status_identity = _snapshot(
         bwrap_status_pid, proc, expected_cgroup, require_nested=True
+    )
+    cgroup_procs_before = _read_cgroup_procs(
+        leaf, status_pid=bwrap_status_pid, proc_root=proc
     )
     if bwrap_status_pid not in cgroup_procs_before:
         raise WorkerIdentityError("Bubblewrap status PID is absent from run cgroup.procs")
@@ -288,7 +308,9 @@ def open_worker_pidfd(
             expected_cgroup,
             require_nested=False,
         )
-        cgroup_procs_after = _read_cgroup_procs(leaf)
+        cgroup_procs_after = _read_cgroup_procs(
+            leaf, status_pid=bwrap_status_pid, proc_root=proc
+        )
         if (
             worker_after != worker_before
             or init_after != init_identity
