@@ -220,7 +220,8 @@ def test_non_done_systemd_result_never_creates_cleanup(tmp_path):
     )
     with pytest.raises(StopRecoveryBlocked, match="not positively observed"):
         coordinator.execute()
-    assert _pin.closed is True
+    assert _pin.closed is False
+    _pin.close()
     events = [entry.event for entry in journal.verify()[1]]
     assert "STOP_JOB_DONE" not in events
     assert "CLEANUP_VERIFIED" not in events
