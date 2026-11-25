@@ -246,18 +246,22 @@ def test_anchor_broker_rejects_connected_socket_passed_to_another_process(tmp_pa
 
 @pytest.mark.skipif(
     not hasattr(os, "pidfd_open") or not hasattr(socket, "SCM_RIGHTS")
-    or not hasattr(socket, "SCM_CREDENTIALS"),
-    reason="Linux pidfd and UNIX ancillary credentials are required",
+    or not hasattr(socket, "SCM_CREDENTIALS")
+    or not hasattr(socket, "MSG_CMSG_CLOEXEC"),
+    reason="Linux pidfd, SCM_RIGHTS, SCM_CREDENTIALS and MSG_CMSG_CLOEXEC are required",
 )
 @pytest.mark.parametrize(
-    ("flags", "expected_error"),
+    ("ancillary_mode", "flags", "expected_error"),
     [
-        (0, "UNEXPECTED_SCM_RIGHTS"),
-        (getattr(socket, "MSG_CTRUNC", 0), "ANCILLARY_DATA_REJECTED"),
+        ("valid_credentials", 0, "UNEXPECTED_SCM_RIGHTS"),
+        ("duplicate_credentials", 0, "UNEXPECTED_SCM_RIGHTS"),
+        ("missing_credentials", 0, "UNEXPECTED_SCM_RIGHTS"),
+        ("unknown_control", 0, "UNEXPECTED_SCM_RIGHTS"),
+        ("valid_credentials", getattr(socket, "MSG_CTRUNC", 0), "ANCILLARY_DATA_REJECTED"),
     ],
 )
-def test_anchor_handler_closes_received_rights_even_on_rejected_or_truncated_packet(
-    tmp_path, monkeypatch, flags, expected_error
+def test_anchor_handler_closes_every_received_rights_fd_on_rejection(
+    tmp_path, monkeypatch, ancillary_mode, flags, expected_error
 ):
     broker = object.__new__(AnchorBroker)
     broker.tcb_uid = os.getuid()
@@ -271,16 +275,26 @@ def test_anchor_handler_closes_received_rights_even_on_rejected_or_truncated_pac
         "op": "read",
         "run_id": "run-" + "a" * 24,
     }).encode("utf-8")
-    read_fd, write_fd = os.pipe()
+    read_a, write_a = os.pipe()
+    read_b, write_b = os.pipe()
     credentials = struct.pack("3i", pid, uid, gid)
-    ancillary = [
-        (socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials),
-        (socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", read_fd)),
-    ]
+    rights = (socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("2i", read_a, read_b))
+    credential = (socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)
+    if ancillary_mode == "valid_credentials":
+        ancillary = [credential, rights]
+    elif ancillary_mode == "duplicate_credentials":
+        ancillary = [credential, credential, rights]
+    elif ancillary_mode == "missing_credentials":
+        ancillary = [rights]
+    elif ancillary_mode == "unknown_control":
+        ancillary = [credential, (socket.SOL_SOCKET, 0x7FFF, b"unknown"), rights]
+    else:
+        raise AssertionError("unexpected test ancillary mode")
 
     class FakeConnection:
         def __init__(self):
             self.response = None
+            self.recvmsg_args = None
 
         def getsockopt(self, *_args):
             return struct.pack("3i", pid, uid, gid)
@@ -303,15 +317,16 @@ def test_anchor_handler_closes_received_rights_even_on_rejected_or_truncated_pac
     try:
         broker._handle(connection)
         assert connection.response == {"ok": False, "error": expected_error}
-        assert connection.recvmsg_args[2] == getattr(socket, "MSG_CMSG_CLOEXEC", 0)
-        with pytest.raises(OSError):
-            os.fstat(read_fd)
+        assert connection.recvmsg_args[2] == socket.MSG_CMSG_CLOEXEC
+        for descriptor in (read_a, read_b):
+            with pytest.raises(OSError):
+                os.fstat(descriptor)
     finally:
-        os.close(write_fd)
-        try:
-            os.close(read_fd)
-        except OSError:
-            pass
+        for descriptor in (write_a, write_b, read_a, read_b):
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
 
 
 
