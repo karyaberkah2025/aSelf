@@ -27,7 +27,14 @@ This commit is a source correction plus test changes. The tests were **not execu
 
 ## Still OPEN / BLOCKED
 
-- `StopRecoveryJournal` defines a `MonotonicAnchor` protocol only. The repository still needs a production anchor implementation in an independent trust domain; the in-memory anchor in tests is not production evidence.
+- The repository includes `AnchorBroker`, `SocketMonotonicAnchor`, and a root-owned systemd service, wired into the TCB daemon. This is a separate process/UID and root-owned file store, but not a TPM/remote monotonic witness; root compromise or whole-host snapshot rollback can roll back both WAL and anchor. Runtime proof is NOT_RUN.
 - Hash chaining and sequence checks cannot prevent rollback if both WAL and anchor are rolled back together. External high-water/anti-rollback semantics remain an integration requirement.
 - Crash injection at every WAL fsync/CAS boundary, systemd owner restart, lost StopUnit reply, exact NoSuchUnit, Unit ABA, and real cgroup removal remain NOT_RUN.
-- Full controller integration and startup recovery remain separate work; this commit does not claim lifecycle qualification.
+- The active controller now wires UnitPin LoadUnit+Ref/StartUnit and StopRecoveryCoordinator/WAL. However failed-enrollment compensation after StartUnit still uses a direct UnitPin Stop path outside the durable STOP WAL, and startup quarantines unit-shaped cgroups without signed enrollment. These are open recovery paths; this commit does not claim lifecycle qualification.
+
+
+## Follow-up source commits (25 November 2026)
+
+- `55e02c080c23c11174d74116db9f4537dc0ef1a7`: preserve original OOM provenance from anchored STOP_INTENT during retry/startup recovery; verify full stop identity and parent inode in Unit-GC recovery. Tests NOT_RUN.
+- `9f347cc7b2d28f0b843fbfd51c7fd6e3c50937d2` and `a8315ca42dac154f20cba45d9f32c632db601e65`: per-message UNIX socket credentials in the root WAL anchor broker prevent a different process from using a passed connected socket FD under the original SO_PEERCRED identity. Tests NOT_RUN.
+- Anchor broker exists and is wired, but runtime and host/root rollback resistance remain NOT_RUN / out of scope of its current file-backed design.

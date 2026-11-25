@@ -129,3 +129,20 @@ Source commit: `8d4599487a3a7f6ad4728c9cfb2f1f654650c756` (parent `7942caecd2b00
 ### Evidence boundary
 
 The commit above is source + test changes only. The exact tests in the commit have **not been executed**. No GitHub Actions, merge, deployment, or write to the legacy `endoweers-dotcom/aSELF-` repository occurred. The branch is not yet ready for full lifecycle qualification. The production monotonic anchor, full active-controller integration, Q-1001/Q-1008, FD inventory, TOCTOU test, pyflakes/Jeepney dependency execution, RT2-02/RT-75 reruns and Ubuntu 24.04/systemd255 runtime tests remain open or not run.
+
+
+## Correction addendum — current controller/anchor integration (25 November 2026)
+
+The earlier 24 November register is a historical snapshot. The following later source state supersedes its OPEN/PARTIAL statements where noted:
+
+| Earlier register item | Current correction at branch commit `a8315ca42dac154f20cba45d9f32c632db601e65` |
+|---|---|
+| C-01 / Q-1001 said active controller still used systemctl start before Unit.Ref. | Superseded: `begin_run()` persists and anchors RUN_START_INTENT, then calls `SystemdUnitPin(load_from_disk=True, hold_ref=True)`, exact StartUnit/JobRemoved, then reads InvocationID/ControlGroup. Fast-exit property retention remains runtime UNKNOWN; systemd255 probe NOT_RUN. |
+| C-02 said UnitPin stop/start was not wired end-to-end. | Superseded: active controller uses UnitPin for StartUnit and StopUnit through StopRecoveryCoordinator. Real D-Bus tests remain NOT_RUN. |
+| Q-1008/Q-1009 said no production anchor adapter existed. | Superseded: root-owned AnchorBroker + SocketMonotonicAnchor + systemd service + separate root-owned state directory exist and are wired into TCB daemon. This is same-host root separation, not TPM/remote anti-rollback. |
+| Q-1009 omitted per-message socket sender binding. | New finding and source fix: commits `9f347cc7b2d28f0b843fbfd51c7fd6e3c50937d2` and `a8315ca42dac154f20cba45d9f32c632db601e65` enable SO_PASSCRED on listener/connection and require SCM_CREDENTIALS to match SO_PEERCRED for every packet. Regression tests NOT_RUN. |
+| OOM provenance was not carried through startup/retry. | Fixed in `55e02c080c23c11174d74116db9f4537dc0ef1a7`: reuse the original anchored STOP_INTENT OOM snapshot and verify full stop identity and cleanup parent inode on GC recovery. Tests NOT_RUN. |
+
+Remaining recovery gap: when StartUnit succeeds but enrollment persistence/verification fails, `begin_run()` compensates with a direct UnitPin Stop flow rather than the durable STOP WAL. At startup, a unit-shaped cgroup without signed enrollment is quarantined. This avoids unsafe kill/adoption but can leave an attributable or partially started unit requiring explicit recovery design. Do not treat this path as closed.
+
+All current source changes and tests are committed, but tests for commits after the prior 436/29 snapshot have not been executed. No GitHub Actions were run. Branch protection for `main` remains UNKNOWN; `main` has not been changed.
