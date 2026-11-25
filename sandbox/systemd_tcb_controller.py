@@ -1939,6 +1939,20 @@ class SystemdTcbController:
         if dict(entries[0].body) != run_start_body:
             raise TcbBlocked("WAL start-intent body differs from the durable start-intent")
         stop_entries = entries[1:]
+        start_job_entries = [entry for entry in entries if entry.event == "START_JOB_DONE"]
+        start_job_done = bool(
+            len(start_job_entries) == 1
+            and start_job_entries[0].body.get("unit_name") == identity.unit_name
+            and start_job_entries[0].body.get("result") == "done"
+            and isinstance(start_job_entries[0].body.get("sender"), str)
+            and start_job_entries[0].body.get("sender", "").startswith(":")
+            and isinstance(start_job_entries[0].body.get("job_path"), str)
+            and re.fullmatch(
+                r"/org/freedesktop/systemd1/job/[1-9][0-9]*",
+                start_job_entries[0].body.get("job_path", ""),
+                re.ASCII,
+            ) is not None
+        )
         stop_intents = [entry for entry in stop_entries if entry.event == "STOP_INTENT"]
         job_entries = [entry for entry in stop_entries if entry.event == "STOP_JOB_DONE"]
         property_entries = [
@@ -1949,7 +1963,7 @@ class SystemdTcbController:
         ]
         gc_entries = [entry for entry in stop_entries if entry.event == "UNIT_GC_VERIFIED"]
         stop_wal_verified = bool(
-            stop_intents and job_entries and property_entries and cleanup_entries
+            start_job_done and stop_intents and job_entries and property_entries and cleanup_entries
         )
 
         root_st = os.fstat(handle.root_pin.fd)
@@ -2042,12 +2056,13 @@ class SystemdTcbController:
             ) is not None
         )
         stop_wal_verified = bool(
-            stop_wal_verified
+            start_job_done
+            and stop_wal_verified
             and stop_job_done
             and post_properties_verified
             and cleanup_entries
             and termination_mode in {"DIRECT", "VERIFIED_GC"}
-            and head.sequence >= 4
+            and head.sequence >= 6
         )
 
         enrollment_verified = self._verify_enrollment_record(handle)
