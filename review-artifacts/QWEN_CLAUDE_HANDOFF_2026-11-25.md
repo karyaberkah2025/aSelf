@@ -54,6 +54,21 @@
 - A pending handle retains the exact UnitPin across same-daemon retry. The D-Bus reference is process-connection scoped and does **not** survive daemon process death.
 - Start-intent-only, StartJobDone-without-enrollment and untrusted/mismatched start chains are explicitly quarantined. They are never killed or adopted by unit-name prefix.
 
+## 2A. Resource-close and shutdown hardening after WAL pass
+
+- `797832844c9d86c022811823cfcb7e907727430d` — `CgroupDirectoryPin.close()` invalidates `fd` and marks the pin closed before calling `os.close()`. A late close error therefore cannot make a later call close an unrelated descriptor that reused the old integer.
+- `67c77539a9498cb03086c09a6961e89a6d0536c8` — `SystemdTcbController.close_run()` now attempts proof-FD, leaf-FD, root pin, parent pin and UnitPin cleanup independently. It aggregates failures only after all attempts, and retains a UnitPin in the pending map whenever its closed state is not proven.
+- `b51fd81e565f43f50c9593f43e45bdb9a138b20a` — failure-injection tests ensure a root pin close error does not skip parent pin or UnitPin close, and an uncertain UnitPin remains referenced.
+- `cc2dee863f76d8107226248297d5496a5a3e03cf` — late close error test reuses the same numeric FD and asserts a second pin.close() does not close the reused descriptor.
+- `d40767da3dae05233aaa6c529135f290bb1e60e1` — proof-FD registry is cleared before close attempts, duplicate descriptor references are closed once, and errors are returned instead of silently swallowed.
+- `444bb43c78d9b3444b311ebbe935705e9dc44f35` — failure-injection test exercises multiple proof FDs, a duplicate reference, and a close error while ensuring all descriptors receive one close attempt.
+- `f33fa2a64e20d7bc01739a34b5bc1e7dbfc59fa9` — `begin_run()` and startup-recovery partial cleanup now attempt leaf/root/parent/proof FD cleanup independently; cleanup failure changes recovered status to incomplete rather than leaving VERIFIED.
+- `2e9fe5555a67faafdb1d9c91d302af8fe95abaca` — malformed proof-FD registry entries are reported without aborting attempts for remaining descriptors.
+- `131deb5cdef65cc2f2fb188009389386ba5350a9` — controller shutdown attempts all run handles, pending UnitPins, launcher FD and private-key FD; pending pins with uncertain close state remain in the pending map.
+- `23c79a578f3ec91fa87ec9fd05809e93926a56e5` — shutdown failure-injection test proves private-key FD close is still attempted after a late launcher FD close error and uncertain UnitPin is retained.
+
+A focused local Python harness printed `FOCUSED_RESOURCE_CLOSE_HARNESS=PASS` for the late-close/reused-FD and multi-resource close-order semantics. This is **not** execution of the repository pytest modules.
+
 ## 3. Focused local evidence
 
 A standalone Python harness passed the exact semantic primitives for:
@@ -112,7 +127,7 @@ Do not describe the branch as ready for overall Actions/systemd255 qualification
 
 ## 7. Review protocol
 
-Review exact HEAD `af3950d815b3c4efde49d5558dcb761da74fe43b` and the files:
+Review exact HEAD `23c79a578f3ec91fa87ec9fd05809e93926a56e5` and the files:
 - `sandbox/systemd_tcb_controller.py`
 - `sandbox/tcb_stop_recovery.py`
 - `sandbox/tcb_state_wal.py`
