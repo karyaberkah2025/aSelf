@@ -1,0 +1,151 @@
+name: FRONTIER cleanup regression (isolated CI)
+
+on:
+  push:
+    branches:
+      - integration/actions-cleanup-regression-2026-11-25
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontier-cleanup-regression-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup-regressions:
+    name: Cleanup regressions and full pytest suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PIP_NO_INPUT: "1"
+      PIP_CONFIG_FILE: /dev/null
+
+    steps:
+      - name: Checkout exact triggering commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Python 3.13.5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.5"
+
+      - name: Verify source identity and record environment
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          test "${actual}" = "${GITHUB_SHA}"
+          printf 'SOURCE_COMMIT=%s\n' "${actual}"
+          printf 'RUNNER_OS=%s\n' "${RUNNER_OS}"
+          python -VV
+          uname -a
+          git status --short
+
+      - name: Install hash-locked test and static-analysis dependencies
+        run: |
+          python -m pip install \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            --only-binary=:all: \
+            --require-hashes \
+            -r requirements-ci-tests.txt \
+            -r requirements-ci-static.txt \
+            -r requirements-tcb-dbus.txt
+          python -m pip freeze
+
+      - name: Compile Python source and embedded test helpers
+        run: python -m compileall -q -f ci sandbox tests
+
+      - name: Run five focused cleanup regression tests
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          PYTHONPATH=. python -m pytest -q -rs \
+            tests/test_run_envelope_contract.py::test_cgroup_directory_pin_close_error_cannot_double_close_reused_fd \
+            tests/test_systemd_tcb_controller.py::test_close_run_attempts_parent_and_unitpin_after_root_pin_close_error \
+            tests/test_systemd_tcb_controller.py::test_close_run_retains_unitpin_when_connection_close_is_uncertain \
+            tests/test_systemd_tcb_controller.py::test_cgroup_proof_fd_close_errors_do_not_skip_other_fds_or_retry_stale_fd \
+            tests/test_systemd_tcb_controller.py::test_controller_close_attempts_all_fds_and_retains_uncertain_pending_pin \
+            2>&1 | tee artifacts/pytest-cleanup-focused.log
+
+      - name: Run complete repository pytest suite without CLI ignores
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          PYTHONPATH=. python -m pytest -q -rs --junitxml=artifacts/junit.xml \
+            2>&1 | tee artifacts/pytest-full.log
+
+      - name: Upload bounded test evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontier-cleanup-regression-evidence
+          path: |
+            artifacts/junit.xml
+            artifacts/pytest-cleanup-focused.log
+            artifacts/pytest-full.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  static-security:
+    name: Static security gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PIP_NO_INPUT: "1"
+      PIP_CONFIG_FILE: /dev/null
+
+    steps:
+      - name: Checkout exact triggering commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Python 3.13.5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.5"
+
+      - name: Verify source identity
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          test "${actual}" = "${GITHUB_SHA}"
+          printf 'STATIC_SOURCE_COMMIT=%s\n' "${actual}"
+
+      - name: Install hash-locked Pyflakes
+        run: |
+          python -m pip install \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            --only-binary=:all: \
+            --require-hashes \
+            -r requirements-ci-static.txt
+          python -m pip freeze
+
+      - name: Compile source
+        run: python -m compileall -q -f ci sandbox tests
+
+      - name: Run supplemental stdlib undefined-global guard
+        run: python ci/check_undefined_globals.py ci sandbox tests
+
+      - name: Run independent Pyflakes gate and F821/F823 negative controls
+        run: python ci/pyflakes_gate.py ci sandbox tests
