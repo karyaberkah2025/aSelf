@@ -25,6 +25,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from ci.aeda_dynamicuser_cell_probe import (
     _base_properties,
     _bwrap_command,
+    _inner_bwrap_python,
     _parse_inner_identity,
     _parse_inner_result,
 )
@@ -235,8 +236,6 @@ def _launch_barrier_case(
     if preflight_failures:
         raise RuntimeError(f"AppArmor pre-launch profile guard failed: {preflight_failures}")
     unit = f"frontier-aeda-{name}-{uuid.uuid4().hex[:12]}.service"
-    command = _bwrap_command()
-    original = command[-1]
     prefix = (
         "import sys\n"
         f"print({BARRIER_TOKEN!r}, flush=True)\n"
@@ -246,7 +245,8 @@ def _launch_barrier_case(
         "    raise SystemExit(125)\n"
         "print('FRONTIER_AEDA_RELEASED=1', flush=True)\n"
     )
-    command[-1] = prefix + original
+    barrier_program = prefix + _inner_bwrap_python()
+    command = _bwrap_command(inner_script=barrier_program)
     argv = [
         "systemd-run", "--quiet", f"--unit={unit}", "--pipe", "--collect",
         *[f"--property={value}" for value in _base_properties(protect_cgroups=True)],
