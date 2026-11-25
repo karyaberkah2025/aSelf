@@ -1,8 +1,10 @@
-"""Resolve Bubblewrap's status PID to the actual application worker and pin it.
+"""Resolve Bubblewrap status PIDs across procfs and nested PID namespaces.
 
-Bubblewrap's --json-status-fd child-pid may identify its PID-namespace init
-(reaper), not the application command. Resolve the process tree by PID
-namespace inode and parent relationship; never assume a fixed NSpid value.
+The JSON status PID is expressed in the PID namespace from which Bubblewrap
+was invoked. A procfs mount can be rooted in an ancestor PID namespace, so
+using that value directly as /proc/<pid> is unsafe. Pin the status process
+first with pidfd_open(), map it through pidfd fdinfo NSpid, then resolve the
+actual application child and pin that process separately.
 """
 from __future__ import annotations
 
@@ -15,12 +17,38 @@ class WorkerIdentityError(RuntimeError):
     """Bubblewrap's status PID cannot be bound to one live application worker."""
 
 
+def _read_nspid_file(path: Path) -> tuple[int, ...]:
+    try:
+        lines = path.read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise WorkerIdentityError(f"cannot read NSpid data from {path}: {type(exc).__name__}") from exc
+    matches = [line for line in lines if line.startswith("NSpid:")]
+    if len(matches) != 1:
+        raise WorkerIdentityError(f"kernel did not expose one unambiguous NSpid row in {path}")
+    try:
+        values = tuple(int(item, 10) for item in matches[0].split()[1:])
+    except ValueError as exc:
+        raise WorkerIdentityError(f"malformed NSpid row in {path}") from exc
+    if not values or any(value <= 0 for value in values):
+        raise WorkerIdentityError(f"invalid NSpid values in {path}")
+    return values
+
+
+def _caller_pid_namespace_index(proc_root: Path) -> int:
+    values = _read_nspid_file(proc_root / "self" / "status")
+    if values[-1] != os.getpid():
+        raise WorkerIdentityError(
+            "procfs NSpid mapping does not terminate at the caller's getpid()"
+        )
+    return len(values) - 1
+
+
 def _read_stat(pid: int, proc_root: Path) -> dict[str, object]:
     try:
         raw = (proc_root / str(pid) / "stat").read_text(encoding="ascii")
     except (OSError, UnicodeError) as exc:
         raise WorkerIdentityError(
-            f"cannot read /proc stat for pid {pid}: {type(exc).__name__}"
+            f"cannot read procfs stat for procfs-pid {pid}: {type(exc).__name__}"
         ) from exc
     # comm is parenthesized but may itself contain ')' and whitespace.
     close = raw.rfind(")")
@@ -41,21 +69,21 @@ def _read_stat(pid: int, proc_root: Path) -> dict[str, object]:
     if parent_pid <= 0 or not start_time.isascii() or not start_time.isdecimal():
         raise WorkerIdentityError("incomplete parent/start-time identity in /proc stat")
     return {
-        "pid": pid,
-        "parent_pid": parent_pid,
+        "procfs_pid": pid,
+        "parent_procfs_pid": parent_pid,
         "start_time": start_time,
         "state": state,
     }
 
 
-def _read_cgroup(pid: int, proc_root: Path) -> str:
+def _read_cgroup(procfs_pid: int, proc_root: Path) -> str:
     try:
-        lines = (proc_root / str(pid) / "cgroup").read_text(
+        lines = (proc_root / str(procfs_pid) / "cgroup").read_text(
             encoding="ascii"
         ).splitlines()
     except (OSError, UnicodeError) as exc:
         raise WorkerIdentityError(
-            f"cannot read cgroup identity for pid {pid}: {type(exc).__name__}"
+            f"cannot read cgroup identity for procfs-pid {procfs_pid}: {type(exc).__name__}"
         ) from exc
     unified = [line[3:] for line in lines if line.startswith("0::")]
     if len(unified) != 1 or not unified[0].startswith("/"):
@@ -63,58 +91,60 @@ def _read_cgroup(pid: int, proc_root: Path) -> str:
     return unified[0]
 
 
-def _read_nspid(pid: int, proc_root: Path, *, require_nested: bool) -> tuple[int, ...]:
+def _pid_namespace_identity(procfs_pid: int, proc_root: Path) -> tuple[int, int]:
     try:
-        lines = (proc_root / str(pid) / "status").read_text(
-            encoding="ascii"
-        ).splitlines()
-    except (OSError, UnicodeError) as exc:
-        raise WorkerIdentityError(
-            f"cannot read process status for pid {pid}: {type(exc).__name__}"
-        ) from exc
-    matches = [line for line in lines if line.startswith("NSpid:")]
-    if len(matches) != 1:
-        raise WorkerIdentityError("kernel did not expose one unambiguous NSpid row")
-    try:
-        values = tuple(int(item, 10) for item in matches[0].split()[1:])
-    except ValueError as exc:
-        raise WorkerIdentityError("malformed NSpid row") from exc
-    if (
-        not values
-        or values[0] != pid
-        or any(value <= 0 for value in values)
-        or (require_nested and len(values) < 2)
-    ):
-        raise WorkerIdentityError("process is not verifiably visible in the expected PID namespace")
-    return values
-
-
-def _pid_namespace_identity(pid: int, proc_root: Path) -> tuple[int, int]:
-    try:
-        st = os.stat(proc_root / str(pid) / "ns" / "pid")
+        st = os.stat(proc_root / str(procfs_pid) / "ns" / "pid")
     except OSError as exc:
         raise WorkerIdentityError(
-            f"cannot pin PID namespace for pid {pid}: {type(exc).__name__}"
+            f"cannot pin PID namespace for procfs-pid {procfs_pid}: {type(exc).__name__}"
         ) from exc
     return st.st_dev, st.st_ino
 
 
+def _pidfd_info(pidfd: int, proc_root: Path) -> dict[str, object]:
+    path = proc_root / "self" / "fdinfo" / str(pidfd)
+    try:
+        lines = path.read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise WorkerIdentityError("cannot read kernel pidfd fdinfo") from exc
+    pid_lines = [line for line in lines if line.startswith("Pid:")]
+    nspid_lines = [line for line in lines if line.startswith("NSpid:")]
+    if len(pid_lines) != 1 or len(nspid_lines) != 1:
+        raise WorkerIdentityError("kernel pidfd fdinfo lacks unique Pid and NSpid fields")
+    try:
+        procfs_pid = int(pid_lines[0].split()[1], 10)
+        nspid = tuple(int(item, 10) for item in nspid_lines[0].split()[1:])
+    except (IndexError, ValueError) as exc:
+        raise WorkerIdentityError("kernel pidfd target is malformed or exited") from exc
+    if procfs_pid <= 1 or not nspid or nspid[0] != procfs_pid:
+        raise WorkerIdentityError("kernel pidfd target is not visible in the procfs PID namespace")
+    return {"procfs_pid": procfs_pid, "nspid": nspid}
+
+
 def _snapshot(
-    pid: int,
+    procfs_pid: int,
     proc_root: Path,
     expected_cgroup: str,
+    caller_pidns_index: int,
     *,
-    require_nested: bool,
+    require_child_pidns: bool,
 ) -> dict[str, object]:
-    result = _read_stat(pid, proc_root)
-    cgroup_path = _read_cgroup(pid, proc_root)
+    result = _read_stat(procfs_pid, proc_root)
+    cgroup_path = _read_cgroup(procfs_pid, proc_root)
     if cgroup_path != expected_cgroup:
-        raise WorkerIdentityError(f"process {pid} is outside the exact run cgroup")
-    nspid = _read_nspid(pid, proc_root, require_nested=require_nested)
-    namespace = _pid_namespace_identity(pid, proc_root)
+        raise WorkerIdentityError(
+            f"procfs-pid {procfs_pid} is outside the exact run cgroup"
+        )
+    nspid = _read_nspid_file(proc_root / str(procfs_pid) / "status")
+    if nspid[0] != procfs_pid or len(nspid) <= caller_pidns_index:
+        raise WorkerIdentityError("process NSpid mapping does not include the caller PID namespace")
+    if require_child_pidns and len(nspid) <= caller_pidns_index + 1:
+        raise WorkerIdentityError("process is not in a child PID namespace of the supervisor")
+    namespace = _pid_namespace_identity(procfs_pid, proc_root)
     return {
         **result,
         "nspid": list(nspid),
+        "caller_pid": nspid[caller_pidns_index],
         "cgroup_path": cgroup_path,
         "pid_namespace_dev": namespace[0],
         "pid_namespace_ino": namespace[1],
@@ -122,13 +152,13 @@ def _snapshot(
     }
 
 
-def _read_children(pid: int, proc_root: Path) -> tuple[int, ...]:
-    path = proc_root / str(pid) / "task" / str(pid) / "children"
+def _read_children(procfs_pid: int, proc_root: Path) -> tuple[int, ...]:
+    path = proc_root / str(procfs_pid) / "task" / str(procfs_pid) / "children"
     try:
         raw = path.read_text(encoding="ascii").strip()
     except (OSError, UnicodeError) as exc:
         raise WorkerIdentityError(
-            f"cannot read direct children of Bubblewrap init pid {pid}: {type(exc).__name__}"
+            f"cannot read direct children of procfs-pid {procfs_pid}: {type(exc).__name__}"
         ) from exc
     if not raw:
         return ()
@@ -141,9 +171,7 @@ def _read_children(pid: int, proc_root: Path) -> tuple[int, ...]:
     return children
 
 
-def _read_cgroup_procs(
-    leaf: Path, *, status_pid: int, proc_root: Path
-) -> set[int]:
+def _read_cgroup_procs(leaf: Path) -> set[int]:
     try:
         raw = (leaf / "cgroup.procs").read_text(encoding="ascii")
         values = {int(line, 10) for line in raw.splitlines() if line.strip()}
@@ -153,37 +181,31 @@ def _read_cgroup_procs(
         ) from exc
     if not values or any(value <= 1 for value in values):
         try:
-            proc_cgroup = (proc_root / str(status_pid) / "cgroup").read_text(
-                encoding="ascii"
-            ).strip()
-        except (OSError, UnicodeError) as exc:
-            proc_cgroup = f"<unreadable:{type(exc).__name__}>"
-        try:
             events = (leaf / "cgroup.events").read_text(encoding="ascii").strip()
         except (OSError, UnicodeError) as exc:
             events = f"<unreadable:{type(exc).__name__}>"
         raise WorkerIdentityError(
-            "run cgroup.procs is empty or malformed "
-            f"path={str(leaf)!r} raw={raw!r} status_pid={status_pid} "
-            f"proc_cgroup={proc_cgroup!r} cgroup_events={events!r}"
+            f"run cgroup.procs is empty or malformed path={str(leaf)!r} "
+            f"raw={raw!r} cgroup_events={events!r}"
         )
     return values
 
 
-def _pidfd_target(pidfd: int, proc_root: Path) -> int:
-    try:
-        lines = (proc_root / "self" / "fdinfo" / str(pidfd)).read_text(
-            encoding="ascii"
-        ).splitlines()
-    except (OSError, UnicodeError) as exc:
-        raise WorkerIdentityError("cannot read kernel pidfd fdinfo") from exc
-    matches = [line for line in lines if line.startswith("Pid:")]
-    if len(matches) != 1:
-        raise WorkerIdentityError("descriptor is not an identifiable kernel pidfd")
-    try:
-        return int(matches[0].split()[1], 10)
-    except (IndexError, ValueError) as exc:
-        raise WorkerIdentityError("kernel pidfd target is malformed or exited") from exc
+def _cgroup_contains(
+    members: set[int], identity: dict[str, object]
+) -> bool:
+    return (
+        int(identity["procfs_pid"]) in members
+        or int(identity["caller_pid"]) in members
+    )
+
+
+def _close_unique(fds: list[int]) -> None:
+    for fd in set(fds):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def open_worker_pidfd(
@@ -193,15 +215,14 @@ def open_worker_pidfd(
     proc_root: str | os.PathLike[str] = "/proc",
     cgroup_root: str | os.PathLike[str] = "/sys/fs/cgroup",
     pidfd_open: Callable[[int, int], int] | None = None,
-    pidfd_target: Callable[[int], int] | None = None,
+    pidfd_info: Callable[[int], dict[str, object]] | None = None,
 ) -> tuple[int, dict[str, object]]:
-    """Resolve status PID to the app worker, then pin it with a kernel pidfd.
+    """Map Bubblewrap's namespace-relative status PID and pin the app worker.
 
-    If the status PID's parent is in the same PID namespace, status PID is the
-    worker and its parent is the namespace init. Otherwise status PID is the
-    init/reaper and the worker must be its unique direct child in the same
-    namespace and exact run cgroup. This uses namespace inode topology, not a
-    hard-coded NSpid[-1] value.
+    pidfd_open() receives PIDs in the caller's namespace. pidfd fdinfo maps
+    those PIDs to the procfs mount's PID namespace. This prevents confusing a
+    namespace-relative PID with /proc/<pid> when procfs is mounted by an
+    ancestor namespace.
     """
     if type(bwrap_status_pid) is not int or bwrap_status_pid <= 1:
         raise WorkerIdentityError("Bubblewrap status PID must be an exact integer greater than 1")
@@ -215,124 +236,166 @@ def open_worker_pidfd(
     if not relative.parts or any(part in ("", ".", "..") for part in relative.parts):
         raise WorkerIdentityError("run cgroup leaf path is not a strict descendant")
     expected_cgroup = "/" + relative.as_posix()
-
-    status_identity = _snapshot(
-        bwrap_status_pid, proc, expected_cgroup, require_nested=True
-    )
-    cgroup_procs_before = _read_cgroup_procs(
-        leaf, status_pid=bwrap_status_pid, proc_root=proc
-    )
-    if bwrap_status_pid not in cgroup_procs_before:
-        raise WorkerIdentityError("Bubblewrap status PID is absent from run cgroup.procs")
-    status_parent_pid = int(status_identity["parent_pid"])
-    status_parent = _snapshot(
-        status_parent_pid, proc, expected_cgroup, require_nested=False
-    )
-
-    status_namespace = status_identity["_pid_namespace"]
-    parent_namespace = status_parent["_pid_namespace"]
-    if parent_namespace == status_namespace:
-        # Bubblewrap status already names the application command process.
-        worker_pid = bwrap_status_pid
-        init_pid = status_parent_pid
-        init_identity = status_parent
-        status_role = "application_worker"
-    else:
-        # Bubblewrap status names the PID-namespace init/reaper. Resolve its
-        # unique direct child instead of mistakenly attesting the reaper.
-        init_pid = bwrap_status_pid
-        init_identity = status_identity
-        status_role = "pid_namespace_init"
-        candidates: list[dict[str, object]] = []
-        for child_pid in _read_children(init_pid, proc):
-            try:
-                child = _snapshot(
-                    child_pid, proc, expected_cgroup, require_nested=True
-                )
-            except WorkerIdentityError:
-                continue
-            if (
-                child["parent_pid"] == init_pid
-                and child["_pid_namespace"] == status_namespace
-                and child_pid in cgroup_procs_before
-            ):
-                candidates.append(child)
-        if len(candidates) != 1:
-            raise WorkerIdentityError(
-                "Bubblewrap init must have exactly one direct application child "
-                f"in the run cgroup; found {len(candidates)}"
-            )
-        worker_pid = int(candidates[0]["pid"])
-
-    worker_before = _snapshot(
-        worker_pid, proc, expected_cgroup, require_nested=True
-    )
-    if worker_before["parent_pid"] != init_pid:
-        raise WorkerIdentityError("application worker is not a direct child of PID-namespace init")
-    if worker_before["_pid_namespace"] != init_identity["_pid_namespace"]:
-        raise WorkerIdentityError("application worker and PID-namespace init have different namespace inodes")
-    if worker_pid not in cgroup_procs_before or init_pid not in cgroup_procs_before:
-        raise WorkerIdentityError("worker or PID-namespace init is absent from run cgroup.procs")
-
-    init_parent = _snapshot(
-        int(init_identity["parent_pid"]),
-        proc,
-        expected_cgroup,
-        require_nested=False,
-    )
-    if init_parent["_pid_namespace"] == worker_before["_pid_namespace"]:
-        raise WorkerIdentityError("PID-namespace init parent is not outside the worker PID namespace")
-
+    caller_index = _caller_pid_namespace_index(proc)
     opener = pidfd_open or getattr(os, "pidfd_open", None)
     if opener is None:
         raise WorkerIdentityError("kernel pidfd_open support is required")
+    info_reader = pidfd_info or (lambda fd: _pidfd_info(fd, proc))
+
+    opened: list[int] = []
+    worker_fd: int | None = None
     try:
-        fd = opener(worker_pid, 0)
-    except OSError as exc:
-        raise WorkerIdentityError(f"cannot open actual worker pidfd: errno={exc.errno}") from exc
-    if type(fd) is not int or fd < 0:
-        raise WorkerIdentityError("kernel pidfd_open returned an invalid descriptor")
-    try:
-        target_reader = pidfd_target or (lambda value: _pidfd_target(value, proc))
-        if target_reader(fd) != worker_pid:
-            raise WorkerIdentityError("kernel pidfd does not identify the resolved application worker")
-        worker_after = _snapshot(
-            worker_pid, proc, expected_cgroup, require_nested=True
+        status_fd = opener(bwrap_status_pid, 0)
+        if type(status_fd) is not int or status_fd < 0:
+            raise WorkerIdentityError("pidfd_open returned an invalid status descriptor")
+        opened.append(status_fd)
+        status_info = info_reader(status_fd)
+        status_procfs_pid = int(status_info["procfs_pid"])
+        status_nspid = tuple(status_info["nspid"])
+        if (
+            len(status_nspid) <= caller_index + 1
+            or status_nspid[caller_index] != bwrap_status_pid
+        ):
+            raise WorkerIdentityError(
+                "Bubblewrap status PID does not map to the pinned pidfd in caller namespace"
+            )
+        status_identity = _snapshot(
+            status_procfs_pid, proc, expected_cgroup, caller_index,
+            require_child_pidns=True,
         )
-        init_after = _snapshot(
-            init_pid, proc, expected_cgroup, require_nested=True
-        )
-        init_parent_after = _snapshot(
-            int(init_identity["parent_pid"]),
+        if tuple(status_identity["nspid"]) != status_nspid:
+            raise WorkerIdentityError("status pidfd and procfs NSpid mappings disagree")
+        if not _cgroup_contains(_read_cgroup_procs(leaf), status_identity):
+            raise WorkerIdentityError("Bubblewrap status process is absent from run cgroup.procs")
+
+        status_parent = _snapshot(
+            int(status_identity["parent_procfs_pid"]),
             proc,
             expected_cgroup,
-            require_nested=False,
+            caller_index,
+            require_child_pidns=False,
         )
-        cgroup_procs_after = _read_cgroup_procs(
-            leaf, status_pid=bwrap_status_pid, proc_root=proc
+        if status_parent["_pid_namespace"] == status_identity["_pid_namespace"]:
+            # The status PID is already the application command process.
+            worker_identity = status_identity
+            init_identity = status_parent
+            worker_fd = status_fd
+            worker_caller_pid = bwrap_status_pid
+            status_role = "application_worker"
+        else:
+            # The status PID is Bubblewrap's PID-namespace init/reaper.
+            init_identity = status_identity
+            init_procfs_pid = int(init_identity["procfs_pid"])
+            candidates: list[dict[str, object]] = []
+            for child_procfs_pid in _read_children(init_procfs_pid, proc):
+                try:
+                    child = _snapshot(
+                        child_procfs_pid,
+                        proc,
+                        expected_cgroup,
+                        caller_index,
+                        require_child_pidns=True,
+                    )
+                except WorkerIdentityError:
+                    continue
+                if (
+                    child["parent_procfs_pid"] == init_procfs_pid
+                    and child["_pid_namespace"] == init_identity["_pid_namespace"]
+                ):
+                    candidates.append(child)
+            if len(candidates) != 1:
+                raise WorkerIdentityError(
+                    "Bubblewrap init must have exactly one direct application child "
+                    f"in the run cgroup; found {len(candidates)}"
+                )
+            worker_identity = candidates[0]
+            worker_caller_pid = int(worker_identity["caller_pid"])
+            worker_fd = opener(worker_caller_pid, 0)
+            if type(worker_fd) is not int or worker_fd < 0:
+                raise WorkerIdentityError("pidfd_open returned an invalid worker descriptor")
+            opened.append(worker_fd)
+            worker_info = info_reader(worker_fd)
+            if (
+                int(worker_info["procfs_pid"]) != int(worker_identity["procfs_pid"])
+                or tuple(worker_info["nspid"]) != tuple(worker_identity["nspid"])
+            ):
+                raise WorkerIdentityError(
+                    "worker pidfd does not identify the resolved direct child"
+                )
+            status_role = "pid_namespace_init"
+
+        worker_procfs_pid = int(worker_identity["procfs_pid"])
+        init_procfs_pid = int(init_identity["procfs_pid"])
+        if worker_identity["parent_procfs_pid"] != init_procfs_pid:
+            raise WorkerIdentityError("application worker is not a direct child of PID-namespace init")
+        if worker_identity["_pid_namespace"] != init_identity["_pid_namespace"]:
+            raise WorkerIdentityError("worker and PID-namespace init have different namespace inodes")
+
+        init_parent = _snapshot(
+            int(init_identity["parent_procfs_pid"]),
+            proc,
+            expected_cgroup,
+            caller_index,
+            require_child_pidns=False,
         )
+        if init_parent["_pid_namespace"] == worker_identity["_pid_namespace"]:
+            raise WorkerIdentityError("PID-namespace init parent is not outside the worker PID namespace")
+
+        cgroup_members = _read_cgroup_procs(leaf)
+        if not _cgroup_contains(cgroup_members, worker_identity):
+            raise WorkerIdentityError("resolved worker is absent from run cgroup.procs")
+        if not _cgroup_contains(cgroup_members, init_identity):
+            raise WorkerIdentityError("PID-namespace init is absent from run cgroup.procs")
+
+        worker_after = _snapshot(
+            worker_procfs_pid, proc, expected_cgroup, caller_index,
+            require_child_pidns=True,
+        )
+        init_after = _snapshot(
+            init_procfs_pid, proc, expected_cgroup, caller_index,
+            require_child_pidns=True,
+        )
+        init_parent_after = _snapshot(
+            int(init_identity["parent_procfs_pid"]),
+            proc,
+            expected_cgroup,
+            caller_index,
+            require_child_pidns=False,
+        )
+        worker_info_after = info_reader(worker_fd)
+        cgroup_after = _read_cgroup_procs(leaf)
         if (
-            worker_after != worker_before
+            worker_after != worker_identity
             or init_after != init_identity
             or init_parent_after != init_parent
-            or worker_pid not in cgroup_procs_after
-            or init_pid not in cgroup_procs_after
+            or int(worker_info_after["procfs_pid"]) != worker_procfs_pid
+            or tuple(worker_info_after["nspid"]) != tuple(worker_identity["nspid"])
+            or not _cgroup_contains(cgroup_after, worker_identity)
+            or not _cgroup_contains(cgroup_after, init_identity)
         ):
-            raise WorkerIdentityError("worker, init, cgroup, or PID namespace identity changed")
-        return fd, {
+            raise WorkerIdentityError(
+                "worker, init, pidfd, cgroup, or PID namespace identity changed"
+            )
+
+        if status_fd != worker_fd:
+            os.close(status_fd)
+        return worker_fd, {
             "status_pid": bwrap_status_pid,
+            "status_procfs_pid": status_procfs_pid,
             "status_pid_role": status_role,
-            "pid": worker_pid,
-            "parent_pid": init_pid,
-            "start_time": worker_after["start_time"],
-            "nspid": worker_after["nspid"],
-            "cgroup_path": worker_after["cgroup_path"],
-            "pid_namespace_dev": worker_after["pid_namespace_dev"],
-            "pid_namespace_ino": worker_after["pid_namespace_ino"],
-            "init_start_time": init_after["start_time"],
-            "identity_source": "trusted_bwrap_status+proc_tree+namespace_inode+cgroup.procs+pidfd",
+            "caller_pid_namespace_index": caller_index,
+            "pid": worker_caller_pid,
+            "procfs_pid": worker_procfs_pid,
+            "parent_procfs_pid": init_procfs_pid,
+            "start_time": worker_identity["start_time"],
+            "nspid": worker_identity["nspid"],
+            "cgroup_path": worker_identity["cgroup_path"],
+            "pid_namespace_dev": worker_identity["pid_namespace_dev"],
+            "pid_namespace_ino": worker_identity["pid_namespace_ino"],
+            "init_start_time": init_identity["start_time"],
+            "identity_source": "bwrap_status+pidfd_fdinfo_nspid+procfs_process_tree+cgroup.procs",
             "identity_verified": True,
         }
     except Exception:
-        os.close(fd)
+        _close_unique(opened)
         raise
