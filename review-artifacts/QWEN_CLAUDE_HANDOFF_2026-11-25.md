@@ -69,6 +69,15 @@
 
 A focused local Python harness printed `FOCUSED_RESOURCE_CLOSE_HARNESS=PASS` for the late-close/reused-FD and multi-resource close-order semantics. This is **not** execution of the repository pytest modules.
 
+## 2B. New systemd255 research item: ExecStopPost witness
+
+- `docs/SYSTEMD_EXEC_STOP_POST_WITNESS_RESEARCH_2026-11-25.md` is now committed as a **design candidate only**.
+- Official systemd255 docs support that `$INVOCATION_ID` is a per-runtime-cycle 128-bit ID passed to all unit processes, and that `ExecStopPost=` receives `$SERVICE_RESULT`, `$EXIT_CODE`, and `$EXIT_STATUS`. `ExecStopPost=` is invoked after service stop, including unexpected exits and partial startup failures.
+- Those facts do not prove final `ActiveState`, `SubState`, `ControlGroup`, `NRestarts`, final `Result`, cgroup emptiness, or the exact StopUnit `JobRemoved(done)` event. Therefore the witness is supplemental only and must not replace `POST_STOP_PROPERTIES`, `STOP_JOB_DONE`, or `CLEANUP_VERIFIED` yet.
+- Qwen/Claude review requested: attack helper privilege, spoofing/replay, failed-start semantics, systemd owner change, Unit ABA, cgroup inode/OOM provenance, durable fsync, and crash after witness but before Stop job completion.
+
+Do not implement the witness as a verified-cleanup fallback before its trust boundary and positive/negative tests are agreed and run in a disposable Ubuntu 24.04/systemd255 VM.
+
 ## 3. Focused local evidence
 
 A standalone Python harness passed the exact semantic primitives for:
