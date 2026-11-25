@@ -96,6 +96,7 @@ jobs:
       - name: Build pinned native clone3 launcher
         run: |
           set -euo pipefail
+          mkdir -p artifacts
           python ci/build_clone3_launcher.py | tee artifacts/clone3-build.json
           test -x .venv/bin/frontier-clone3-launcher
           test "$(stat -c '%a' .venv/bin/frontier-clone3-launcher)" = "555"

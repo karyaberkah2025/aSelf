@@ -21,7 +21,7 @@ def _write_process(
 ) -> None:
     process = proc / str(pid)
     (process / "ns").mkdir(parents=True)
-    fields = ["S", str(parent)] + ["0"] * 18 + [start]
+    fields = ["S", str(parent)] + ["0"] * 17 + [start]
     (process / "stat").write_text(
         f"{pid} ({comm}) " + " ".join(fields),
         encoding="ascii",
