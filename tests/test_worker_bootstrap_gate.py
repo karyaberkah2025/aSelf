@@ -4,6 +4,9 @@ import hashlib
 import json
 import os
 import struct
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
