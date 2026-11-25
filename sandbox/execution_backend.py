@@ -3138,7 +3138,6 @@ class SandboxExecutionBackend:
                 "verification-result", canonicalize_to_bytes(verification)
             )
 
-            evidence_ok = _worker_os_evidence_complete(collected_evidence)
             tcb_attestation_artifact_id = None
             if cleanup_evidence.get("tcb_attestation") is not None:
                 tcb_attestation_artifact_id = self.store.put(
