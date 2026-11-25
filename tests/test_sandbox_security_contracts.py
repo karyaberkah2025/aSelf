@@ -41,16 +41,21 @@ def test_io_uring_and_kernel_attack_surface_are_mandatory_seccomp_rules():
 
 def test_worker_bootstrap_declares_in_process_trust_boundary_and_fd_hygiene():
     source = (ROOT / "sandbox" / "worker_bootstrap.py").read_text(encoding="utf-8")
-    assert "def _close_inherited_fds()" in source
+    assert "def _close_inherited_fds(*, keep_fds: tuple[int, ...] = ())" in source
     assert 'os.listdir("/proc/self/fd")' in source
     assert "os.close(fd)" in source
     assert "this interpreter's address space" in source
     assert "_ensure_worker_profile_stacked()" in source
     assert "aa_stack_onexec" in source
-    assert "_close_inherited_fds()" in source
+    assert "_close_inherited_fds(keep_fds=(input_fd,))" in source
+    assert "_create_sealed_input_fd(input_bytes)" in source
+    assert "F_SEAL_WRITE" in source and "F_SEAL_SHRINK" in source
+    assert "F_SEAL_GROW" in source and "F_SEAL_SEAL" in source
+    assert "FRONTIER_INPUT_PATH" not in source
+    assert "payload_dir = Path(tempfile.mkdtemp" not in source
     main = source[source.index("def main()"):]
     assert main.index("_ensure_worker_profile_stacked()") < main.index("_install_worker_filter_from_fd(")
-    assert source.index("_close_inherited_fds()") < source.index(
+    assert source.index("_close_inherited_fds(keep_fds=(input_fd,))") < source.index(
         "exec(payload_code, payload_namespace, payload_namespace)"
     )
 
