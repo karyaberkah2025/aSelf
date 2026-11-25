@@ -227,6 +227,41 @@ def test_full_sandbox_lifecycle_via_bubblewrap():
             f"expected one Bubblewrap child-pid status record, got {status_records!r}"
         )
         bwrap_child_pid = child_records[0]["child-pid"]
+        # Diagnostic-only snapshot: preserve raw Bubblewrap status and the
+        # authoritative cgroup membership before identity resolution. This
+        # never changes the admission verdict or substitutes for pidfd checks.
+        try:
+            status_path = Path("/proc") / str(bwrap_child_pid)
+            status_diag = {
+                "status_pid": bwrap_child_pid,
+                "exists": status_path.exists(),
+                "stat": (status_path / "stat").read_text(encoding="ascii") if status_path.exists() else None,
+                "status": (status_path / "status").read_text(encoding="ascii") if status_path.exists() else None,
+                "cgroup": (status_path / "cgroup").read_text(encoding="ascii") if status_path.exists() else None,
+            }
+        except OSError as exc:
+            status_diag = {"status_pid": bwrap_child_pid, "diagnostic_error": repr(exc)}
+        try:
+            cgroup_procs_diag = (cgroup_leaf / "cgroup.procs").read_text(encoding="ascii")
+        except OSError as exc:
+            cgroup_procs_diag = f"<error:{type(exc).__name__}:{exc}>"
+        member_diag = []
+        for raw_pid in cgroup_procs_diag.splitlines():
+            if not raw_pid.isdecimal():
+                continue
+            member_path = Path("/proc") / raw_pid
+            try:
+                stat_line = (member_path / "stat").read_text(encoding="ascii")
+                status_text = (member_path / "status").read_text(encoding="ascii")
+                nspid_line = next((line for line in status_text.splitlines() if line.startswith("NSpid:")), "NSpid: missing")
+                cgroup_line = (member_path / "cgroup").read_text(encoding="ascii").strip()
+                member_diag.append({"pid": int(raw_pid), "stat": stat_line, "nspid": nspid_line, "cgroup": cgroup_line})
+            except OSError as exc:
+                member_diag.append({"pid": int(raw_pid), "error": f"{type(exc).__name__}:{exc}"})
+        print("BWRAP_STATUS_RAW=" + repr(status_bytes), flush=True)
+        print("BWRAP_STATUS_PID_SNAPSHOT=" + repr(status_diag), flush=True)
+        print("BWRAP_CGROUP_PROCS_RAW=" + repr(cgroup_procs_diag), flush=True)
+        print("BWRAP_CGROUP_MEMBER_SNAPSHOT=" + repr(member_diag), flush=True)
         worker_pidfd, worker_identity = open_worker_pidfd(bwrap_child_pid, cgroup_leaf)
         pidfd_poll = select.poll()
         pidfd_poll.register(worker_pidfd, select.POLLIN)
