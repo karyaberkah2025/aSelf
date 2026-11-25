@@ -292,6 +292,7 @@ def test_anchor_handler_closes_received_rights_even_on_rejected_or_truncated_pac
             return None
 
         def recvmsg(self, *_args):
+            self.recvmsg_args = _args
             return packet, ancillary, flags, None
 
         def send(self, payload):
@@ -302,6 +303,7 @@ def test_anchor_handler_closes_received_rights_even_on_rejected_or_truncated_pac
     try:
         broker._handle(connection)
         assert connection.response == {"ok": False, "error": expected_error}
+        assert connection.recvmsg_args[2] == getattr(socket, "MSG_CMSG_CLOEXEC", 0)
         with pytest.raises(OSError):
             os.fstat(read_fd)
     finally:
@@ -311,3 +313,32 @@ def test_anchor_handler_closes_received_rights_even_on_rejected_or_truncated_pac
         except OSError:
             pass
 
+
+
+def test_anchor_rejects_noncanonical_or_duplicate_key_record(tmp_path):
+    anchor = store(tmp_path)
+    run_id = "run-" + "a" * 24
+    anchor.compare_and_swap(run_id, 0, "0" * 64, 1, "1" * 64)
+    path = tmp_path / f"{run_id}.json"
+    valid = json.loads(path.read_text(encoding="utf-8"))
+    duplicate_key_record = (
+        '{"schema":"' + valid["schema"] + '",'
+        + '"run_id":"' + run_id + '",'
+        + '"sequence":1,'
+        + '"digest":"' + ("f" * 64) + '",'
+        + '"digest":"' + ("1" * 64) + '"}'
+    )
+    path.write_text(duplicate_key_record, encoding="utf-8")
+    with pytest.raises(AnchorBrokerError, match="malformed or tampered"):
+        anchor.read_head(run_id)
+
+
+def test_anchor_rejects_noncanonical_whitespace_record(tmp_path):
+    anchor = store(tmp_path)
+    run_id = "run-" + "b" * 24
+    anchor.compare_and_swap(run_id, 0, "0" * 64, 1, "2" * 64)
+    path = tmp_path / f"{run_id}.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(record, sort_keys=True, indent=2), encoding="utf-8")
+    with pytest.raises(AnchorBrokerError, match="malformed or tampered"):
+        anchor.read_head(run_id)
