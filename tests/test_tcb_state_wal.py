@@ -48,6 +48,16 @@ def append_start_intent(j):
         "unit_name": f"frontier-run@{run_id}.service",
         "start_intent_sha256": "f" * 64,
         "controller_nonce": "9" * 64,
+        "boot_id": "11111111-2222-3333-4444-555555555555",
+        "policy_digest": "1" * 64,
+        "payload_digest": "2" * 64,
+        "backend_owner": {
+            "pid": 123,
+            "uid": 1001,
+            "gid": 1001,
+            "process_start_time": "456",
+            "boot_id": "11111111-2222-3333-4444-555555555555",
+        },
     })
     j.append("START_JOB_DONE", {
         "sender": ":1.42",
@@ -57,22 +67,101 @@ def append_start_intent(j):
     })
 
 
+def stop_intent_body(j):
+    run_id = j.run_id
+    unit = f"frontier-run@{run_id}.service"
+    start = dict(j.run_start_intent().body)
+    return {
+        "run_id": run_id,
+        "unit_name": unit,
+        "invocation_id": "b" * 32,
+        "control_group": f"/system.slice/{unit}",
+        "cgroup_dev": 12,
+        "cgroup_ino": 34,
+        "parent_path": "/system.slice",
+        "parent_dev": 56,
+        "parent_ino": 78,
+        "policy_digest": "1" * 64,
+        "payload_digest": "2" * 64,
+        "enrollment_record_digest": "3" * 64,
+        "n_restarts": 0,
+        "run_start_intent": start,
+        "start_intent_sha256": "f" * 64,
+        "controller_nonce": "9" * 64,
+        "oom_kill_count_before": 0,
+    }
+
+
+def stop_job_body(j):
+    return {
+        "sender": ":1.42",
+        "job_path": "/org/freedesktop/systemd1/job/77",
+        "unit_name": f"frontier-run@{j.run_id}.service",
+        "result": "done",
+    }
+
+
+def post_stop_body(j):
+    return {
+        "job_path": "/org/freedesktop/systemd1/job/77",
+        "pre_stop_n_restarts": 0,
+        "stable": True,
+        "properties": {
+            "InvocationID": "",
+            "ControlGroup": "",
+            "ActiveState": "inactive",
+            "SubState": "dead",
+            "Restart": "no",
+            "NRestarts": "0",
+            "Result": "signal",
+        },
+    }
+
+
+def direct_cleanup_body(j):
+    return {
+        "mode": "DIRECT",
+        "cgroup_state": "empty",
+        "path_state": "absent",
+        "populated": 0,
+        "procs_empty": True,
+        "pids_current": 0,
+        "root_dev": 12,
+        "root_ino": 34,
+        "parent_dev": 56,
+        "parent_ino": 78,
+        "job_path": "/org/freedesktop/systemd1/job/77",
+        "oom_kill_count": 0,
+    }
+
+
+def append_stop_prefix(j):
+    append_start_intent(j)
+    j.append("STOP_INTENT", stop_intent_body(j))
+
+
 def test_wal_records_stop_intent_retry_done_and_gc(tmp_path):
     j = journal(tmp_path)
-    body = {"invocation_id": "b" * 32, "cgroup_dev": 12, "cgroup_ino": 34}
-    append_start_intent(j)
-    j.append("STOP_INTENT", body)
-    j.append("STOP_RETRY_INTENT", {"attempt": 2})
-    j.append("STOP_JOB_DONE", {"job_path": "/org/freedesktop/systemd1/job/7", "result": "done"})
-    j.append("POST_STOP_PROPERTIES", {"stable": True, "properties": {"ActiveState": "inactive"}})
-    j.append("CLEANUP_VERIFIED", {"cgroup_root_removed": True})
-    j.append("UNIT_GC_VERIFIED", {"nosuchunit": True})
+    append_stop_prefix(j)
+    j.append("STOP_RETRY_INTENT", {
+        "attempt_after_sequence": 3,
+        "reason": "recovery_or_retry",
+    })
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    j.append("POST_STOP_PROPERTIES", post_stop_body(j))
+    j.append("CLEANUP_VERIFIED", direct_cleanup_body(j))
+    j.append("UNIT_GC_VERIFIED", {
+        "unit_name": f"frontier-run@{j.run_id}.service",
+        "nosuchunit": True,
+        "job_path": "/org/freedesktop/systemd1/job/77",
+    })
 
     head, entries = j.verify()
     assert head.sequence == 8
     assert [entry.event for entry in entries] == [
-        "RUN_START_INTENT", "START_JOB_DONE", "STOP_INTENT", "STOP_RETRY_INTENT",
-        "STOP_JOB_DONE", "POST_STOP_PROPERTIES", "CLEANUP_VERIFIED", "UNIT_GC_VERIFIED",
+        "RUN_START_INTENT", "START_JOB_DONE", "STOP_INTENT",
+        "STOP_RETRY_INTENT", "STOP_JOB_DONE", "POST_STOP_PROPERTIES",
+        "CLEANUP_VERIFIED", "UNIT_GC_VERIFIED",
     ]
     assert j.is_stop_job_done() is True
     assert j.is_terminal() is True
@@ -93,17 +182,16 @@ def test_unanchored_tail_after_anchor_cas_failure_is_detected(tmp_path):
     append_start_intent(j)
     anchor.fail_next_cas = True
     with pytest.raises(JournalIntegrityError, match="compare-and-swap failed"):
-        j.append("STOP_INTENT", {"nonce": "c" * 64})
+        j.append("STOP_INTENT", stop_intent_body(j))
     with pytest.raises(JournalIntegrityError, match="unanchored tail"):
         j.verify()
 
 
 def test_truncated_tail_is_detected_by_independent_head(tmp_path):
     j = journal(tmp_path)
-    append_start_intent(j)
-    j.append("STOP_INTENT", {"nonce": "c" * 64})
-    j.append("STOP_JOB_DONE", {"result": "done"})
-    tail = tmp_path / ("run-" + "a" * 24 + ".stop-wal.00000004.json")
+    append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    tail = tmp_path / (j.run_id + ".stop-wal.00000004.json")
     tail.unlink()
     with pytest.raises(JournalIntegrityError, match="missing or unreadable"):
         j.verify()
@@ -111,12 +199,11 @@ def test_truncated_tail_is_detected_by_independent_head(tmp_path):
 
 def test_modified_record_is_detected(tmp_path):
     j = journal(tmp_path)
-    append_start_intent(j)
-    j.append("STOP_INTENT", {"nonce": "c" * 64})
-    j.append("STOP_JOB_DONE", {"result": "done"})
-    path = tmp_path / ("run-" + "a" * 24 + ".stop-wal.00000003.json")
+    append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    path = tmp_path / (j.run_id + ".stop-wal.00000004.json")
     data = json.loads(path.read_text())
-    data["record"]["body"]["nonce"] = "d" * 64
+    data["record"]["body"]["sender"] = ":1.99"
     path.write_text(json.dumps(data, sort_keys=True, separators=(",", ":")))
     with pytest.raises(JournalIntegrityError, match="tampered"):
         j.verify()
@@ -124,29 +211,26 @@ def test_modified_record_is_detected(tmp_path):
 
 def test_illegal_state_transition_and_duplicate_intent_are_rejected(tmp_path):
     j = journal(tmp_path)
-    append_start_intent(j)
-    j.append("STOP_INTENT", {"nonce": "c" * 64})
+    append_stop_prefix(j)
     with pytest.raises(JournalIntegrityError, match="illegal WAL transition"):
-        j.append("CLEANUP_VERIFIED", {"empty": True})
+        j.append("CLEANUP_VERIFIED", direct_cleanup_body(j))
     with pytest.raises(JournalIntegrityError, match="illegal WAL transition"):
-        j.append("STOP_INTENT", {"nonce": "c" * 64})
+        j.append("STOP_INTENT", stop_intent_body(j))
 
 
 def test_unanchored_replayed_sequence_is_rejected(tmp_path):
     j = journal(tmp_path)
-    append_start_intent(j)
-    j.append("STOP_INTENT", {"nonce": "c" * 64})
-    orphan = tmp_path / ("run-" + "a" * 24 + ".stop-wal.00000004.json")
+    append_stop_prefix(j)
+    orphan = tmp_path / (j.run_id + ".stop-wal.00000004.json")
     orphan.write_text("attacker-controlled-replay")
     with pytest.raises(JournalIntegrityError, match="unanchored tail"):
-        j.append("STOP_JOB_DONE", {"result": "done"})
+        j.append("STOP_JOB_DONE", stop_job_body(j))
 
 
 def test_journal_rejects_symlinked_record(tmp_path):
     j = journal(tmp_path)
     append_start_intent(j)
-    j.append("STOP_INTENT", {"nonce": "c" * 64})
-    path = tmp_path / ("run-" + "a" * 24 + ".stop-wal.00000003.json")
+    path = tmp_path / (j.run_id + ".stop-wal.00000003.json")
     original = path.read_bytes()
     path.unlink()
     target = tmp_path / "external-record.json"
@@ -160,18 +244,18 @@ def test_anchor_rollback_with_existing_tail_is_detected(tmp_path):
     run_id = "run-" + "a" * 24
     anchor = MemoryAnchor()
     j = StopRecoveryJournal(tmp_path, run_id, uid=os.getuid(), gid=os.getgid(), anchor=anchor)
-    append_start_intent(j)
-    first = j.append("STOP_INTENT", {"nonce": "c" * 64})
-    j.append("STOP_JOB_DONE", {"result": "done"})
-    anchor.heads[run_id] = first
+    append_stop_prefix(j)
+    first_stop = anchor.read_head(run_id)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    anchor.heads[run_id] = first_stop
     with pytest.raises(JournalIntegrityError, match="unanchored tail"):
         j.verify()
 
 
 def test_wal_rejects_stop_intent_without_run_start_intent(tmp_path):
     j = journal(tmp_path)
-    with pytest.raises(JournalIntegrityError, match="illegal WAL transition"):
-        j.append("STOP_INTENT", {"nonce": "c" * 64})
+    with pytest.raises(JournalIntegrityError, match="STOP_INTENT"):
+        j.append("STOP_INTENT", {})
 
 
 def test_run_start_intent_must_bind_canonical_run_and_nonce(tmp_path):
@@ -188,11 +272,45 @@ def test_run_start_intent_must_bind_canonical_run_and_nonce(tmp_path):
 
 def test_only_done_job_can_reach_cleanup_transition(tmp_path):
     j = journal(tmp_path)
-    append_start_intent(j)
-    j.append("STOP_INTENT", {"nonce": "c" * 64})
-    j.append("STOP_JOB_FAILED", {"result": "timeout"})
-    j.append("STOP_RETRY_INTENT", {"attempt": 2})
-    j.append("STOP_JOB_DONE", {"result": "done"})
-    j.append("POST_STOP_PROPERTIES", {"stable": True})
-    j.append("CLEANUP_VERIFIED", {"empty": True})
+    append_stop_prefix(j)
+    j.append("STOP_JOB_FAILED", {
+        "error_type": "TimeoutError",
+        "error": "StopUnit reply was not received",
+    })
+    j.append("STOP_RETRY_INTENT", {
+        "attempt_after_sequence": 4,
+        "reason": "recovery_or_retry",
+    })
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    j.append("POST_STOP_PROPERTIES", post_stop_body(j))
+    j.append("CLEANUP_VERIFIED", direct_cleanup_body(j))
     assert j.verify()[1][-1].event == "CLEANUP_VERIFIED"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"sender": ":1.42", "job_path": "/org/freedesktop/systemd1/job/77",
+         "unit_name": "frontier-run@run-" + "a" * 24 + ".service", "result": "timeout"},
+        {"sender": ":1.99", "job_path": "/org/freedesktop/systemd1/job/77",
+         "unit_name": "frontier-run@run-" + "a" * 24 + ".service", "result": "done"},
+        {"sender": ":1.42", "job_path": "/org/freedesktop/systemd1/job/77",
+         "unit_name": "attacker.service", "result": "done"},
+    ],
+)
+def test_stop_job_done_rejects_failed_or_unbound_job_events(tmp_path, body):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    with pytest.raises(JournalIntegrityError, match="STOP_JOB_DONE"):
+        j.append("STOP_JOB_DONE", body)
+
+
+def test_cleanup_record_rejects_bool_counters_and_missing_inode(tmp_path):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    j.append("POST_STOP_PROPERTIES", post_stop_body(j))
+    malformed = direct_cleanup_body(j)
+    malformed["populated"] = False
+    with pytest.raises(JournalIntegrityError, match="CLEANUP_VERIFIED"):
+        j.append("CLEANUP_VERIFIED", malformed)
