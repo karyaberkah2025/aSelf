@@ -136,10 +136,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          sudo -H env "PATH=${PATH}" "PYTHONPATH=${GITHUB_WORKSPACE}" \
-            "$(command -v python)" -m pytest -q -rs \
+          sudo -H env "PATH=${PATH}" "PYTHONPATH=${GITHUB_WORKSPACE}" "PYTHONDONTWRITEBYTECODE=1" \
+            "$(command -v python)" -B -m pytest -p no:cacheprovider --assert=plain -q -rs \
               --junitxml=artifacts/root-only-cleanup.junit.xml \
               tests/test_tcb_runtime_probe_cleanup.py::test_cleanup_refuses_parent_owner_change_when_root_can_chown
+          if find ci sandbox tests -type f -path '*/__pycache__/*' -uid 0 -print -quit | grep -q .; then
+            echo "ROOT_TEST_WORKSPACE_OWNERSHIP=FAIL"
+            exit 1
+          fi
+          printf 'ROOT_TEST_WORKSPACE_OWNERSHIP=PASS\\n'
           python - <<'PY'
           import xml.etree.ElementTree as ET
           root = ET.parse("artifacts/root-only-cleanup.junit.xml").getroot()
