@@ -2396,11 +2396,9 @@ class SystemdTcbController:
         self._runs.pop(run_id, None)
         unit_pin = handle.systemd_pin
         if unit_pin is not None:
-            close_failed = False
             try:
                 unit_pin.close()
             except Exception as exc:
-                close_failed = True
                 errors.append(f"systemd UnitPin: {type(exc).__name__}: {exc}")
             if getattr(unit_pin, "_closed", None) is not True:
                 # Unknown close state is not success. Retain the exact object
