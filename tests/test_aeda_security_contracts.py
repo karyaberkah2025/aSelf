@@ -406,7 +406,8 @@ def test_aeda_stack_rule_adds_worker_restrictions_under_setup_domain():
     assert not re.search(r"\baudit\b", policy, re.IGNORECASE)
     assert "/usr/bin/python3 ix," in policy
     assert "/usr/bin/python3.12 ix," in policy
-    assert "change_profile -> &frontier-ci-bwrap-worker," in policy
+    assert "change_profile /usr/bin/python3 -> &frontier-ci-bwrap-worker," in policy
+    assert "change_profile /usr/bin/python3.12 -> &frontier-ci-bwrap-worker," in policy
     assert "pix -> &frontier-ci-bwrap-worker" not in policy
     assert "profile frontier-ci-bwrap /usr/bin/bwrap flags=(attach_disconnected.path=/proc,mediate_deleted)" in policy
     assert 'signal (receive, send) set=("exists", "kill") peer=frontier-ci-bwrap,' in policy

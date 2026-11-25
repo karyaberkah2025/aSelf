@@ -5,7 +5,6 @@ import array
 import json
 import os
 import socket
-import sys
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +16,47 @@ from sandbox.fd_hygiene import close_fds, cmsg_cloexec_flag, extract_scm_rights_
 
 class TcbClientError(RuntimeError):
     pass
+
+
+def _decode_single_fd_response(
+    raw: bytes,
+    ancillary,
+    flags: int,
+) -> tuple[dict[str, Any], int]:
+    """Decode one successful TCB response and transfer exactly one safe FD.
+
+    Any parse, truncation, result, count, or CLOEXEC failure closes every
+    descriptor received through SCM_RIGHTS before propagating the error.
+    """
+    received_fds = extract_scm_rights_fds(ancillary)
+    transfer_fd = -1
+    try:
+        truncation_flags = (
+            getattr(socket, "MSG_CTRUNC", 0) | getattr(socket, "MSG_TRUNC", 0)
+        )
+        if flags & truncation_flags:
+            raise TcbClientError("TCB response packet or ancillary data was truncated")
+
+        result = json.loads(raw.decode("utf-8", "strict"))
+        if not isinstance(result, dict):
+            raise TcbClientError("TCB response must be a JSON object")
+        if result.get("ok") is not True:
+            detail = result.get("detail") or result.get("error") or "TCB enrollment failed"
+            raise TcbClientError(str(detail))
+        if len(received_fds) != 1:
+            raise TcbClientError(
+                f"TCB must return exactly one cgroup FD; received {len(received_fds)}"
+            )
+
+        transfer_fd = received_fds.pop()
+        if os.get_inheritable(transfer_fd):
+            raise TcbClientError("received cgroup FD is unexpectedly inheritable")
+        return result, transfer_fd
+    except BaseException:
+        close_fds(received_fds)
+        if transfer_fd >= 0:
+            close_fds((transfer_fd,))
+        raise
 
 
 @dataclass
@@ -108,29 +148,7 @@ class SystemdTcbClient:
                 socket.CMSG_SPACE(4 * struct.calcsize("i")),
                 cmsg_cloexec_flag(),
             )
-            received_fds = extract_scm_rights_fds(ancillary)
-            transfer_fd = -1
-            try:
-                if flags & getattr(socket, "MSG_CTRUNC", 0):
-                    raise TcbClientError("TCB response ancillary descriptor data was truncated")
-                result = json.loads(raw.decode("utf-8", "strict"))
-                if not isinstance(result, dict) or result.get("ok") is not True:
-                    detail = (result.get("detail") or result.get("error", "TCB enrollment failed")) if isinstance(result, dict) else "invalid TCB response"
-                    raise TcbClientError(str(detail))
-                if len(received_fds) != 1:
-                    raise TcbClientError(
-                        f"TCB must return exactly one cgroup FD; received {len(received_fds)}"
-                    )
-                transfer_fd = received_fds.pop()
-                if os.get_inheritable(transfer_fd):
-                    raise TcbClientError("received cgroup FD is unexpectedly inheritable")
-                return result, transfer_fd
-            finally:
-                close_fds(received_fds)
-                # Ownership is transferred only by the successful return.
-                # If response parsing or validation raises, close the descriptor.
-                if transfer_fd >= 0 and sys.exc_info()[0] is not None:
-                    close_fds((transfer_fd,))
+            return _decode_single_fd_response(raw, ancillary, flags)
         finally:
             conn.close()
 

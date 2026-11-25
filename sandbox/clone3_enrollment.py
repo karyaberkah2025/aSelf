@@ -194,6 +194,50 @@ class NativeEnrolledProcess:
             self.pidfd = -1
 
 
+def validate_launch_fd_contract(
+    *,
+    cgroup_fd: int,
+    executable_fd: int,
+    launcher_fd: int | None = None,
+    keep_fds: Sequence[int] = (),
+) -> tuple[int, ...]:
+    """Validate descriptor roles before any clone3 launcher side effect.
+
+    FD 3 is reserved by the native launcher protocol. The three privileged
+    input roles must be exact, distinct descriptors, and the worker allowlist
+    must not alias any of them or contain duplicate/reserved descriptors.
+    """
+    core = [("cgroup_fd", cgroup_fd), ("executable_fd", executable_fd)]
+    if launcher_fd is not None:
+        core.append(("launcher_fd", launcher_fd))
+    for role, fd in core:
+        if type(fd) is not int:
+            raise ValueError(f"{role} must be one of the exact FDs")
+        if fd == 3:
+            raise ValueError("FD 3 is reserved by the native launcher protocol")
+        if fd < 0:
+            raise ValueError(f"{role} must be a non-negative exact FD")
+    core_values = [fd for _role, fd in core]
+    if len(set(core_values)) != len(core_values):
+        raise ValueError("cgroup, executable, and launcher FDs must be distinct")
+
+    if type(keep_fds) not in (tuple, list):
+        raise ValueError("keep_fds must be an explicit tuple or list of exact FDs")
+    values = tuple(keep_fds)
+    for fd in values:
+        if type(fd) is not int:
+            raise ValueError("keep_fds must contain exact FDs")
+        if fd == 3:
+            raise ValueError("FD 3 is reserved by the native launcher protocol")
+        if fd < 0:
+            raise ValueError("keep_fds contains a negative descriptor")
+    if len(set(values)) != len(values):
+        raise ValueError("keep_fds contains duplicate descriptors")
+    if any(fd in set(core_values) for fd in values):
+        raise ValueError("keep_fds must not include cgroup, executable, or launcher FDs")
+    return values
+
+
 def launch_with_native_clone3(
     *,
     launcher_path: str,
@@ -218,9 +262,12 @@ def launch_with_native_clone3(
     if type(uid) is not int or uid < 0 or type(gid) is not int or gid < 0:
         raise ValueError("worker uid/gid must be nonnegative exact integers")
     validate_clone3_target(cgroup_fd)
-    fd_values = tuple(dict.fromkeys(int(fd) for fd in keep_fds))
-    if any(fd < 0 for fd in fd_values):
-        raise ValueError("keep_fds contains an invalid descriptor")
+    fd_values = validate_launch_fd_contract(
+        cgroup_fd=cgroup_fd,
+        executable_fd=executable_fd,
+        launcher_fd=launcher_fd,
+        keep_fds=keep_fds,
+    )
 
     parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     error_r, error_w = os.pipe2(getattr(os, "O_CLOEXEC", 0))

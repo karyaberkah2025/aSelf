@@ -312,7 +312,7 @@ class SystemdUnitPin:
             try:
                 reply = call(manager, "GetUnit", "s", (unit_name,))
             except DBusErrorResponse as exc:
-                error_name = exc.message.header.fields.get(HeaderFields.error_name)
+                error_name = exc.name
                 if error_name != f"{SYSTEMD}.NoSuchUnit":
                     raise
                 if call(bus, "GetNameOwner", "s", (SYSTEMD,)).body[0] != owner:

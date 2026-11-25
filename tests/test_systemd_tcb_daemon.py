@@ -32,6 +32,7 @@ def _config(**overrides):
         "state_dir": "/unused/state",
         "launcher_path": "/unused/launcher",
         "launcher_sha256": "b" * 64,
+        "wal_anchor_socket": "/unused/anchor.sock",
     }
     value.update(overrides)
     return value

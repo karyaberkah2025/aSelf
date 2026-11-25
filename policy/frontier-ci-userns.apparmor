@@ -31,8 +31,10 @@ profile frontier-ci-bwrap /usr/bin/bwrap flags=(attach_disconnected.path=/proc,m
     pivot_root,
     /usr/bin/bwrap ix,
     # Python exec uses the explicit stack transition; permissions remain unchanged.
-    /usr/bin/python3 pix -> &frontier-ci-bwrap-worker,
-    /usr/bin/python3.12 pix -> &frontier-ci-bwrap-worker,
+    /usr/bin/python3 ix,
+    /usr/bin/python3.12 ix,
+    change_profile /usr/bin/python3 -> &frontier-ci-bwrap-worker,
+    change_profile /usr/bin/python3.12 -> &frontier-ci-bwrap-worker,
     /usr/bin/id ix,
     /usr/bin/cat ix,
     /usr/ r,
