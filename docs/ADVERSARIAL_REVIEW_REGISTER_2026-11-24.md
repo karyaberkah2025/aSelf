@@ -97,3 +97,35 @@ The Q-1004/Q-1005 correction is recorded in docs/RESEARCH_ADJUDICATION_2026-11-2
 ## Current branch boundary
 
 Review branch HEAD after these commits: bdb02a12589da90d9abbf9a6f24bd2939c897cc3. Main remains at f1ee0fa975531f7044e6805f8c71c95ff5b88f8a. No Actions, merge, deployment or old-repository writes were performed.
+
+
+## Engineering addendum — Stop recovery and WAL verification (25 November 2026)
+
+Source commit: `8d4599487a3a7f6ad4728c9cfb2f1f654650c756` (parent `7942caecd2b00ea4be3c99fd12a17e3cbb1392d5`).
+
+| Finding | Disposition at this commit |
+|---|---|
+| Fresh stop transaction did not create its first STOP_INTENT before calling the verifier that requires it. | FIXED IN SOURCE: `StopRecoveryCoordinator.execute()` now calls `_journal_state(before)`; the first attempt is distinguished from a retry using the WAL state before this call. Tests added/adjusted; NOT_RUN. |
+| WAL could begin with STOP_INTENT, without RUN_START_INTENT. | FIXED IN SOURCE: only RUN_START_INTENT is a valid first event; its schema, run ID, canonical unit name, start-intent SHA-256 and controller nonce are validated on append and read-back. Tests added; NOT_RUN. |
+| Cleanup WAL could persist missing/invalid OOM counter values. | FIXED IN SOURCE: direct and Unit-GC cleanup refuse to append unless the pinned OOM counter is an exact non-negative integer. Tests added; NOT_RUN. |
+| UnitPin reference/connection could leak on coordinator exceptions. | FIXED IN SOURCE: internally created UnitPin is closed on exceptional exit; successful direct cleanup still returns the pin to the caller. Tests added; NOT_RUN. |
+| GC cleanup evidence omitted delegated-parent inode in one fixture. | TEST FIXTURE UPDATED to bind parent device/inode. NOT_RUN. |
+| Q-1001 fast-exit-before-Ref / pre-start LoadUnit and StartUnit correlation. | OPEN: UnitPin has helper APIs, but active TCB controller integration and systemd255 runtime probe are not complete. |
+| Q-1002 sender-pinned JobRemoved. | PARTIAL: unique owner and exact signal correlation exist in UnitPin/helper; end-to-end active-controller and real D-Bus qualification NOT_RUN. |
+| Q-1003 early JobRemoved buffering. | PARTIAL: bounded capacity-32 queue fails closed on overflow; integration tests remain NOT_RUN. |
+| Q-1004 zombie-only cgroup claim. | CORRECTED / NOT A CONFIRMED BLOCKER: official cgroup-v2 documentation says zombies do not appear in cgroup.procs and zombie-only cgroups are considered empty for removal. Target-kernel counter matrix remains NOT_RUN. |
+| Q-1005 cgroup.kill retry-loop claim. | CORRECTED: kernel contract documents cgroup.kill handling concurrent fork/migration races; it is unsupported for threaded cgroups and unavailable at hierarchy root. Target runtime confirmation remains NOT_RUN. |
+| Q-1006 FD inheritance and SCM_RIGHTS. | PARTIAL: received ancillary FD is CLOEXEC and cardinality checked; full launcher/exec/worker/SCM_RIGHTS FD inventory remains OPEN. |
+| Q-1007 disposable positive-control cgroup teardown. | OPEN: probe-owned disposable hierarchy, finally teardown and startup residue sweep still require source audit and VM validation. |
+| Q-1008 orphan adoption authority. | OPEN: adoption must bind valid durable intent, controller nonce, signed identity, backend owner and exact cgroup/parent inode chain. Default remains quarantine where proof is incomplete. |
+| Q-1009 WAL tail truncation / rollback. | PARTIAL / BLOCKED: hash chain, sequence, CAS anchor protocol and unanchored-tail detection exist. No production independent monotonic anchor adapter is present; MemoryAnchor is test-only. External anti-rollback remains mandatory. |
+| Q-1010 main branch protection. | UNKNOWN: read-only protection endpoint was not accessible through the GitHub integration. Main was not modified. |
+| Q-1011 rerun historical negative controls. | REQUIRED / NOT_RUN: RT2-02 sibling migration and RT-75 process-group escape must be rerun against the reconciled candidate after engineering is complete. No Actions were run. |
+| Claude: standalone systemd255 InvocationID probe before controller design. | NOT_RUN: probe design exists, but target disposable VM/runtime qualification has not been performed. |
+| Claude: re-run RT2-02 and RT-75 after source changes. | ACCEPTED: required in the final qualification matrix, not run now. |
+| Claude: quarantine orphan by default; adopt only on complete proof. | ACCEPTED AS DESIGN REQUIREMENT; end-to-end controller recovery still OPEN. |
+| Claude: commit each completed concern rather than wait for a monolithic patch. | APPLIED: this Stop/WAL concern is a separate commit; no workflow was triggered. |
+
+### Evidence boundary
+
+The commit above is source + test changes only. The exact tests in the commit have **not been executed**. No GitHub Actions, merge, deployment, or write to the legacy `endoweers-dotcom/aSELF-` repository occurred. The branch is not yet ready for full lifecycle qualification. The production monotonic anchor, full active-controller integration, Q-1001/Q-1008, FD inventory, TOCTOU test, pyflakes/Jeepney dependency execution, RT2-02/RT-75 reruns and Ubuntu 24.04/systemd255 runtime tests remain open or not run.
