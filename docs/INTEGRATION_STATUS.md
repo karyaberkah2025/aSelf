@@ -3,7 +3,7 @@
 **As of:** 25 November 2026  
 **Repository:** `karyaberkah2025/aSelf` (private)  
 **Branch:** `integration/source-reconciliation-2026-11-23`  
-**Source baseline before this status update:** `af3950d815b3c4efde49d5558dcb761da74fe43b`  
+**Source baseline before this status update:** `23c79a578f3ec91fa87ec9fd05809e93926a56e5`  
 **`main` HEAD:** `f1ee0fa975531f7044e6805f8c71c95ff5b88f8a` (unchanged)  
 **Phase 11.1:** `PARTIAL / BLOCKED`
 
@@ -105,8 +105,8 @@ The root-owned file anchor protects against rollback by an actor lacking broker-
 | Check | Status for this branch |
 |---|---|
 | Incremental source/docs commits verified on GitHub | PASS |
-| Focused local harness: boot UUID, canonical JSON, multi-FD close | PASS (equivalent harness; not repository pytest) |
-| Repository tests added/modified in this pass | NOT_RUN |
+| Focused local harness: boot UUID, canonical JSON, SCM_RIGHTS multi-FD close, resource-close ordering | PASS (equivalent harness; not repository pytest) |
+| Repository tests added/modified in this pass, including resource-close fault injection | NOT_RUN |
 | Full pytest and exact historic/current node-ID diff | NOT_RUN |
 | Pyflakes/static gates | NOT_RUN |
 | Real Jeepney 0.9 D-Bus integration | NOT_RUN |
@@ -124,3 +124,32 @@ Historical counts (436/29, 467/30, 59/15) are from other local candidate snapsho
 - No Actions, workflow dispatch, merge or deployment was performed.
 
 **Disposition:** targeted fixes and tests are committed, but Phase 11.1 remains **PARTIAL / BLOCKED**. This branch is **not ready for overall GitHub Actions or systemd255 qualification**.
+
+
+## Resource-close and shutdown hardening (25 November)
+
+The latest incremental work closes additional descriptor ownership gaps:
+
+- `CgroupDirectoryPin.close()` sets `fd=-1` and `_closed=True` before calling `os.close()`. A late close error cannot leave a stale numeric FD for a second close attempt.
+- `_close_cgroup_proof_files()` snapshots and clears its registry before syscalls, deduplicates descriptor integers, attempts every valid FD once, and returns close errors.
+- `close_run()` attempts proof FDs, leaf FD, root pin, parent pin, and systemd UnitPin independently. It aggregates failures after every resource has received a close attempt. An uncertain UnitPin remains in `_pending_unit_pins`.
+- Partial cleanup in `begin_run()` and startup recovery independently attempts proof/leaf/root/parent closure. Startup recovery downgrades the recovered result when resource close fails.
+- Controller shutdown attempts every active run, pending UnitPin, launcher FD, and private-key FD. It invalidates launcher/private-key FD fields before close, and retains pending UnitPins unless `_closed is True`.
+
+### New commits
+
+| Commit | Scope |
+|---|---|
+| `797832844c9d86c022811823cfcb7e907727430d` | Invalidate CgroupDirectoryPin FD before close syscall |
+| `67c77539a9498cb03086c09a6961e89a6d0536c8` | Exhaustive close attempts in close_run; retain uncertain UnitPin |
+| `b51fd81e565f43f50c9593f43e45bdb9a138b20a` | close_run fault injection for pin and UnitPin errors |
+| `cc2dee863f76d8107226248297d5496a5a3e03cf` | Late-close error cannot double-close a reused FD |
+| `d40767da3dae05233aaa6c529135f290bb1e60e1` | Clear/deduplicate proof-FD registry before close and report errors |
+| `444bb43c78d9b3444b311ebbe935705e9dc44f35` | Proof-FD close failure and duplicate reference regression |
+| `f33fa2a64e20d7bc01739a34b5bc1e7dbfc59fa9` | Exhaust partial cleanup attempts and downgrade startup result on close failure |
+| `2e9fe5555a67faafdb1d9c91d302af8fe95abaca` | Malformed proof-FD registry is reported without skipping other FDs |
+| `131deb5cdef65cc2f2fb188009389386ba5350a9` | Exhaust controller shutdown; retain pins with uncertain close state |
+| `23c79a578f3ec91fa87ec9fd05809e93926a56e5` | Shutdown FD/UnitPin fault-injection test |
+
+A focused local Python harness returned `FOCUSED_RESOURCE_CLOSE_HARNESS=PASS` for late-close/reused-FD and multi-resource close ordering. This was a standalone semantic harness, not the repository pytest suite.
+
