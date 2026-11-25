@@ -382,6 +382,7 @@ def open_worker_pidfd(
         return worker_fd, {
             "status_pid": bwrap_status_pid,
             "status_procfs_pid": status_procfs_pid,
+            "status_nspid": list(status_nspid),
             "status_pid_role": status_role,
             "caller_pid_namespace_index": caller_index,
             "pid": worker_caller_pid,

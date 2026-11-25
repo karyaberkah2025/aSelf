@@ -88,6 +88,24 @@ def _complete_evidence():
         "capability_sets": {
             name: 0 for name in LinuxOSEvidenceCollector.CAPABILITY_STATUS_FIELDS
         },
+        "worker_process_identity": {
+            "status_pid": 300,
+            "status_procfs_pid": 4000,
+            "status_nspid": [4000, 300, 1],
+            "status_pid_role": "pid_namespace_init",
+            "caller_pid_namespace_index": 1,
+            "pid": 301,
+            "procfs_pid": 4321,
+            "parent_procfs_pid": 4000,
+            "start_time": "12345",
+            "nspid": [4321, 301, 2],
+            "cgroup_path": "/frontier/run-1",
+            "pid_namespace_dev": 5,
+            "pid_namespace_ino": 4026532254,
+            "init_start_time": "11111",
+            "identity_source": "bwrap_status+pidfd_fdinfo_nspid+procfs_process_tree+cgroup.procs",
+            "identity_verified": True,
+        },
     }
 
 
@@ -133,6 +151,33 @@ def test_tcb_verified_cannot_override_incomplete_worker_evidence(evidence):
         tcb_verdict_code="RUN_ENVELOPE_CLOSED",
         evidence=evidence,
     ) == "TCB_INCOMPLETE:OS_EVIDENCE_INCOMPLETE"
+
+
+def test_worker_os_evidence_requires_verified_pidfd_process_identity():
+    from sandbox.execution_backend import _worker_os_evidence_complete
+
+    evidence = _complete_evidence()
+    evidence.pop("worker_process_identity")
+    assert _worker_os_evidence_complete(evidence) is False
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda identity: identity.update(identity_verified=False),
+        lambda identity: identity.update(pid=999),
+        lambda identity: identity.update(status_pid=999),
+        lambda identity: identity.update(procfs_pid=999),
+        lambda identity: identity.update(cgroup_path="/frontier/../other"),
+        lambda identity: identity.update(status_pid_role="unknown"),
+    ],
+)
+def test_worker_os_evidence_rejects_inconsistent_process_identity(mutate):
+    from sandbox.execution_backend import _worker_os_evidence_complete
+
+    evidence = _complete_evidence()
+    mutate(evidence["worker_process_identity"])
+    assert _worker_os_evidence_complete(evidence) is False
 
 
 def test_non_tcb_run_is_never_authenticated_by_os_evidence_alone():

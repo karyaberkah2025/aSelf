@@ -859,11 +859,80 @@ _WORKER_EVIDENCE_CHECKS = frozenset({
 })
 
 
+def _worker_process_identity_complete(identity: Any) -> bool:
+    """Validate the worker/init PID mapping before OS evidence can be trusted."""
+    if type(identity) is not dict or identity.get("identity_verified") is not True:
+        return False
+    integer_fields = (
+        "status_pid", "status_procfs_pid", "pid", "procfs_pid",
+        "parent_procfs_pid", "pid_namespace_dev", "pid_namespace_ino",
+    )
+    if any(type(identity.get(field)) is not int or identity[field] <= 0 for field in integer_fields):
+        return False
+    caller_index = identity.get("caller_pid_namespace_index")
+    if type(caller_index) is not int or caller_index < 0:
+        return False
+    nspid = identity.get("nspid")
+    status_nspid = identity.get("status_nspid")
+    if (
+        type(nspid) not in (list, tuple)
+        or type(status_nspid) not in (list, tuple)
+        or any(type(value) is not int or value <= 0 for value in nspid)
+        or any(type(value) is not int or value <= 0 for value in status_nspid)
+        or len(nspid) <= caller_index + 1
+        or len(status_nspid) <= caller_index + 1
+    ):
+        return False
+    if (
+        nspid[0] != identity["procfs_pid"]
+        or nspid[caller_index] != identity["pid"]
+        or status_nspid[0] != identity["status_procfs_pid"]
+        or status_nspid[caller_index] != identity["status_pid"]
+    ):
+        return False
+    if (
+        not isinstance(identity.get("start_time"), str)
+        or not identity["start_time"].isdecimal()
+        or not isinstance(identity.get("init_start_time"), str)
+        or not identity["init_start_time"].isdecimal()
+    ):
+        return False
+    cgroup_path = identity.get("cgroup_path")
+    if (
+        not isinstance(cgroup_path, str)
+        or not cgroup_path.startswith("/")
+        or cgroup_path == "/"
+        or "\x00" in cgroup_path
+        or any(part in (".", "..") for part in cgroup_path.split("/"))
+    ):
+        return False
+    if identity.get("identity_source") != (
+        "bwrap_status+pidfd_fdinfo_nspid+procfs_process_tree+cgroup.procs"
+    ):
+        return False
+    role = identity.get("status_pid_role")
+    if role == "pid_namespace_init":
+        return (
+            identity["parent_procfs_pid"] == identity["status_procfs_pid"]
+            and identity["procfs_pid"] != identity["status_procfs_pid"]
+            and identity["pid"] != identity["status_pid"]
+        )
+    if role == "application_worker":
+        return (
+            identity["procfs_pid"] == identity["status_procfs_pid"]
+            and identity["pid"] == identity["status_pid"]
+            and identity["parent_procfs_pid"] != identity["procfs_pid"]
+        )
+    return False
+
+
 def _worker_os_evidence_complete(evidence: dict[str, Any] | None) -> bool:
-    """Require the complete host-observed worker boundary, including credentials."""
+    """Require complete host evidence, including a verified worker process identity."""
     if type(evidence) is not dict:
         return False
     if evidence.get("collection_status") != "OBSERVATIONS_COMPLETE":
+        return False
+    if not _worker_process_identity_complete(evidence.get("worker_process_identity")):
         return False
     checks = evidence.get("checks")
     if (
