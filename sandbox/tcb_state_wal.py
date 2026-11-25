@@ -439,6 +439,12 @@ class StopRecoveryJournal:
             envelope = json.loads(raw.decode("utf-8", "strict"))
             if type(envelope) is not dict or set(envelope) != {"record", "record_sha256"}:
                 raise ValueError("invalid envelope fields")
+            # Validate the exact raw representation, not only the decoded
+            # mapping. json.loads accepts duplicate keys and non-canonical
+            # whitespace; without this comparison duplicate keys can be
+            # overwritten before the anchored record digest is calculated.
+            if raw != self.canonical_bytes(envelope):
+                raise ValueError("WAL envelope is not canonical JSON")
             record = envelope["record"]
             digest = envelope["record_sha256"]
             if type(record) is not dict or type(digest) is not str:
