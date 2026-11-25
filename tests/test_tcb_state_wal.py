@@ -229,8 +229,8 @@ def test_unanchored_replayed_sequence_is_rejected(tmp_path):
 
 def test_journal_rejects_symlinked_record(tmp_path):
     j = journal(tmp_path)
-    append_start_intent(j)
-    path = tmp_path / (j.run_id + ".stop-wal.00000003.json")
+    append_stop_prefix(j)
+    path = tmp_path / (j.run_id + ".stop-wal.00000004.json")
     original = path.read_bytes()
     path.unlink()
     target = tmp_path / "external-record.json"
@@ -314,3 +314,23 @@ def test_cleanup_record_rejects_bool_counters_and_missing_inode(tmp_path):
     malformed["populated"] = False
     with pytest.raises(JournalIntegrityError, match="CLEANUP_VERIFIED"):
         j.append("CLEANUP_VERIFIED", malformed)
+
+
+def test_retry_record_must_reference_current_anchored_sequence(tmp_path):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    with pytest.raises(JournalIntegrityError, match="STOP_RETRY_INTENT"):
+        j.append("STOP_RETRY_INTENT", {
+            "attempt_after_sequence": 2,
+            "reason": "recovery_or_retry",
+        })
+
+
+def test_post_stop_snapshot_rejects_boolean_restart_counter(tmp_path):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    malformed = post_stop_body(j)
+    malformed["properties"]["NRestarts"] = False
+    with pytest.raises(JournalIntegrityError, match="POST_STOP_PROPERTIES"):
+        j.append("POST_STOP_PROPERTIES", malformed)
