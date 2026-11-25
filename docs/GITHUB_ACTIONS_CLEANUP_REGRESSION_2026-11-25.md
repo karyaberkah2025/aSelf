@@ -19,6 +19,8 @@ The test job executes these cleanup cases explicitly before the full test suite:
 
 The full suite is run without pytest CLI ignores. A bounded JUnit report and pytest logs are retained as a seven-day Actions artifact.
 
+The TCB controller imports `cryptography` for key serialization, so its runtime wheel is separately pinned in `requirements-tcb-crypto.txt`. The cleanup controller tests import `SimpleNamespace` explicitly at test-module scope so both collection and independent static analysis see the same binding.
+
 ## Security boundary
 
 This is a source/unit-regression lane, not a hostile-worker execution lab. It does not grant `sudo`, install self-hosted runners, expose repository secrets, modify repository settings, or claim cgroup/namespace/AppArmor enforcement. The standard hosted runner is treated as ephemeral CI, not as a production trust anchor. Strict lifecycle tests that lack kernel prerequisites must remain visibly skipped or blocked; skipped tests never count as passes.

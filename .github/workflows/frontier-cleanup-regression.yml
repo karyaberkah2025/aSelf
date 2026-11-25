@@ -60,7 +60,8 @@ jobs:
             --require-hashes \
             -r requirements-ci-tests.txt \
             -r requirements-ci-static.txt \
-            -r requirements-tcb-dbus.txt
+            -r requirements-tcb-dbus.txt \
+            -r requirements-tcb-crypto.txt
           python -m pip freeze
 
       - name: Compile Python source and embedded test helpers
