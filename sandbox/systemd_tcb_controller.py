@@ -823,13 +823,22 @@ class SystemdTcbController:
             raise
 
     @staticmethod
-    def _close_cgroup_proof_files(handle: TcbRunHandle) -> None:
-        for fd, _dev, _ino in handle.cgroup_proof_fds.values():
+    def _close_cgroup_proof_files(handle: TcbRunHandle) -> tuple[str, ...]:
+        """Invalidate and attempt every pinned proof FD exactly once."""
+        descriptors = tuple(handle.cgroup_proof_fds.values())
+        handle.cgroup_proof_fds.clear()
+        errors: list[str] = []
+        attempted: set[int] = set()
+        for descriptor in descriptors:
+            fd = descriptor[0]
+            if type(fd) is not int or fd < 0 or fd in attempted:
+                continue
+            attempted.add(fd)
             try:
                 os.close(fd)
-            except OSError:
-                pass
-        handle.cgroup_proof_fds.clear()
+            except OSError as exc:
+                errors.append(f"proof fd {fd}: {type(exc).__name__}: {exc}")
+        return tuple(errors)
 
     @staticmethod
     def _read_pinned_file(fd: int, expected_dev: int, expected_ino: int, name: str) -> bytes:
@@ -2360,7 +2369,7 @@ class SystemdTcbController:
         errors: list[str] = []
 
         try:
-            self._close_cgroup_proof_files(handle)
+            errors.extend(self._close_cgroup_proof_files(handle))
         except Exception as exc:
             errors.append(f"cgroup proof files: {type(exc).__name__}: {exc}")
 
@@ -2387,15 +2396,18 @@ class SystemdTcbController:
         self._runs.pop(run_id, None)
         unit_pin = handle.systemd_pin
         if unit_pin is not None:
+            close_failed = False
             try:
                 unit_pin.close()
             except Exception as exc:
+                close_failed = True
                 errors.append(f"systemd UnitPin: {type(exc).__name__}: {exc}")
-            if getattr(unit_pin, "_closed", None) is False:
+            if getattr(unit_pin, "_closed", None) is not True:
+                # Unknown close state is not success. Retain the exact object
+                # so a later shutdown/recovery owner can make another attempt.
                 self._pending_unit_pins[run_id] = unit_pin
-            else:
-                if self._pending_unit_pins.get(run_id) is unit_pin:
-                    self._pending_unit_pins.pop(run_id, None)
+            elif self._pending_unit_pins.get(run_id) is unit_pin:
+                self._pending_unit_pins.pop(run_id, None)
             handle.systemd_pin = None
 
         if errors:
