@@ -170,11 +170,9 @@ def test_rejects_worker_missing_from_cgroup_procs(tmp_path):
 
 def test_rejects_pidfd_for_different_process(tmp_path):
     proc, cgroup_root, leaf, fd = _fixture(tmp_path)
-    try:
-        with pytest.raises(WorkerIdentityError, match="does not identify"):
-            _open(proc, cgroup_root, leaf, fd, target_pid=4000)
-    finally:
-        os.close(fd)
+    # The resolver owns and closes the descriptor after rejecting its target.
+    with pytest.raises(WorkerIdentityError, match="does not identify"):
+        _open(proc, cgroup_root, leaf, fd, target_pid=4000)
 
 
 def test_rejects_pid_reuse_during_open(tmp_path):
@@ -186,6 +184,7 @@ def test_rejects_pid_reuse_during_open(tmp_path):
         stat_path.write_text(raw.rsplit(" ", 1)[0] + " 99999", encoding="ascii")
         return fd
 
+    # The resolver closes the pidfd when the post-open identity snapshot changes.
     with pytest.raises(WorkerIdentityError, match="identity changed"):
         open_worker_pidfd(
             4000,
@@ -195,4 +194,3 @@ def test_rejects_pid_reuse_during_open(tmp_path):
             pidfd_open=racing_pidfd_open,
             pidfd_target=lambda _fd: 4321,
         )
-    os.close(fd)
