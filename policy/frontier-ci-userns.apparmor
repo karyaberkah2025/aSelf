@@ -145,6 +145,13 @@ profile frontier-ci-bwrap-worker flags=(attach_disconnected.path=/dev,mediate_de
     /workspace/ r,
     /workspace/worker.py r,
     /workspace/input.json r,
+    # Fixed lifecycle-only canary sources are separately named and read-only.
+    # Do not broaden this to /workspace/**: production payload remains limited
+    # to worker.py and input.json, while the lifecycle test gets only its
+    # three repository-owned bootstrap/harness dependencies.
+    /workspace/lifecycle_bootstrap.py r,
+    /workspace/lifecycle_harness.py r,
+    /workspace/seccomp_policy.py r,
     /proc/self/** r,
     /proc/thread-self/** r,
     owner /proc/[0-9]*/attr/current r,
