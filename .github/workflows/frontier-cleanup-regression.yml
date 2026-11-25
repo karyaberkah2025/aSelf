@@ -189,7 +189,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          PYTHONPATH=. python -m pytest -q -rs --junitxml=artifacts/junit.xml \
+          # The transient delegated systemd unit has exited by this step. Its
+          # FRONTIER_CGROUP_PARENT path is intentionally stale here; all
+          # cgroup-dependent integration tests already ran inside that unit
+          # in ci/gha_delegated_lifecycle.py. Do not make unit tests mistake
+          # the stale path for an active delegation.
+          env -u FRONTIER_CGROUP_PARENT PYTHONPATH=. python -m pytest -q -rs --junitxml=artifacts/junit.xml \
             2>&1 | tee artifacts/pytest-full.log
 
       - name: Upload bounded test evidence
