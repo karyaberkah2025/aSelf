@@ -157,6 +157,7 @@ class StopRecoveryJournal:
                 or type(body.get("controller_nonce")) is not str
                 or _SHA256_RE.fullmatch(body["controller_nonce"]) is None
                 or type(body.get("boot_id")) is not str
+                or _BOOT_ID_RE.fullmatch(body["boot_id"]) is None
                 or type(body.get("policy_digest")) is not str
                 or _SHA256_RE.fullmatch(body["policy_digest"]) is None
                 or type(body.get("payload_digest")) is not str
@@ -170,7 +171,8 @@ class StopRecoveryJournal:
                 or not owner["process_start_time"].isascii()
                 or not owner["process_start_time"].isdecimal()
                 or type(owner.get("boot_id")) is not str
-                or not owner["boot_id"]
+                or _BOOT_ID_RE.fullmatch(owner["boot_id"]) is None
+                or owner["boot_id"] != body.get("boot_id")
             ):
                 raise JournalIntegrityError("RUN_START_INTENT body is incomplete or non-canonical")
             return
@@ -298,8 +300,10 @@ class StopRecoveryJournal:
                     "Restart", "NRestarts", "Result",
                 }
                 or type(properties.get("InvocationID")) is not str
-                or properties["InvocationID"] not in ("",)
-                   and re.fullmatch(r"[0-9a-f]{32}", properties["InvocationID"]) is None
+                or (
+                    properties["InvocationID"] != ""
+                    and re.fullmatch(r"[0-9a-f]{32}", properties["InvocationID"]) is None
+                )
                 or type(properties.get("ControlGroup")) is not str
                 or properties["ControlGroup"] not in ("", f"/system.slice/{unit_name}")
                 or properties.get("ActiveState") != "inactive"
