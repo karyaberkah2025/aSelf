@@ -25,7 +25,7 @@ _WAL_NAME_RE = re.compile(
     re.ASCII,
 )
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
-_BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\Z", re.ASCII)
+_BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.ASCII)
 _ZERO_SHA256 = "0" * 64
 _SCHEMA = "frontier-tcb-stop-wal-v1"
 _MAX_RECORD_BYTES = 32768
