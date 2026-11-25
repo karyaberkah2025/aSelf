@@ -580,6 +580,40 @@ class LinuxOSEvidenceCollector:
     """Collect raw OS observations while the sandbox child is still running."""
 
     NAMESPACE_NAMES = ("user", "mnt", "pid", "net", "ipc", "uts")
+    CAPABILITY_STATUS_FIELDS = ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+
+    @staticmethod
+    def _credential_boundary(status: dict[str, str]) -> dict[str, Any]:
+        """Parse worker group/capability state; missing or malformed evidence fails closed."""
+        raw_groups = status.get("Groups")
+        group_tokens = raw_groups.split() if isinstance(raw_groups, str) else []
+        groups_valid = (
+            isinstance(raw_groups, str)
+            and all(token.isascii() and token.isdecimal() for token in group_tokens)
+        )
+        group_ids = [int(token, 10) for token in group_tokens] if groups_valid else None
+
+        capability_sets: dict[str, int | None] = {}
+        capability_fields_valid = True
+        for field in LinuxOSEvidenceCollector.CAPABILITY_STATUS_FIELDS:
+            raw_value = status.get(field)
+            if not isinstance(raw_value, str) or re.fullmatch(r"[0-9a-fA-F]+", raw_value) is None:
+                capability_sets[field] = None
+                capability_fields_valid = False
+            else:
+                capability_sets[field] = int(raw_value, 16)
+
+        return {
+            "supplementary_groups": group_ids,
+            "supplementary_groups_valid": groups_valid,
+            "no_supplementary_groups": groups_valid and group_ids == [],
+            "capability_sets": capability_sets,
+            "capability_sets_valid": capability_fields_valid,
+            "all_capabilities_dropped": (
+                capability_fields_valid
+                and all(value == 0 for value in capability_sets.values())
+            ),
+        }
 
     @staticmethod
     def _status(pid: int) -> dict[str, str]:
@@ -733,6 +767,7 @@ class LinuxOSEvidenceCollector:
             "pids.max": (cgroup_leaf / "pids.max").read_text().strip(),
             "cpu.max": (cgroup_leaf / "cpu.max").read_text().strip(),
         }
+        credential_boundary = self._credential_boundary(status)
         uid_fields = status.get("Uid", "").split()
         gid_fields = status.get("Gid", "").split()
         uid_dropped = (
@@ -755,7 +790,8 @@ class LinuxOSEvidenceCollector:
                 status.get("Seccomp_filters", "0").isdigit()
                 and int(status["Seccomp_filters"]) >= 2
             ),
-            "all_capabilities_dropped": int(status.get("CapEff", "-1"), 16) == 0,
+            "no_supplementary_groups": credential_boundary["no_supplementary_groups"],
+            "all_capabilities_dropped": credential_boundary["all_capabilities_dropped"],
             "workspace_mount_readonly": mount_ro,
             "only_loopback_interface": interfaces == ["lo"],
             "no_default_network_route": no_default_route,
@@ -778,6 +814,8 @@ class LinuxOSEvidenceCollector:
             "seccomp_mode": status.get("Seccomp"),
             "seccomp_filters": status.get("Seccomp_filters"),
             "cap_eff": status.get("CapEff"),
+            "capability_sets": credential_boundary["capability_sets"],
+            "supplementary_groups": credential_boundary["supplementary_groups"],
             "namespace_links": namespaces,
             "host_namespace_links": host_namespaces,
             "namespace_isolation_checks": ns_isolated,
