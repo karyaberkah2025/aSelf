@@ -506,6 +506,85 @@ class StopRecoveryJournal:
         head.validate()
         return head
 
+    @staticmethod
+    def _verify_event_links(entries: tuple[JournalEntry, ...]) -> None:
+        """Verify cross-record bindings that cannot be checked per record."""
+        if not entries:
+            return
+        start = entries[0].body
+        stop_intents = [entry for entry in entries if entry.event == "STOP_INTENT"]
+        start_jobs = [entry for entry in entries if entry.event == "START_JOB_DONE"]
+        stop_jobs = [entry for entry in entries if entry.event == "STOP_JOB_DONE"]
+        post_properties = [
+            entry for entry in entries if entry.event == "POST_STOP_PROPERTIES"
+        ]
+        cleanups = [entry for entry in entries if entry.event == "CLEANUP_VERIFIED"]
+        unit_gc = [entry for entry in entries if entry.event == "UNIT_GC_VERIFIED"]
+
+        if len(start_jobs) > 1 or len(stop_intents) > 1 or len(stop_jobs) > 1:
+            raise JournalIntegrityError("WAL contains duplicate Start/Stop identity events")
+        if len(post_properties) > 1 or len(cleanups) > 1 or len(unit_gc) > 1:
+            raise JournalIntegrityError("WAL contains duplicate post-stop/cleanup events")
+
+        if stop_intents:
+            stop = stop_intents[0].body
+            if (
+                len(start_jobs) != 1
+                or dict(stop.get("run_start_intent", {})) != dict(start)
+                or stop.get("start_intent_sha256") != start.get("start_intent_sha256")
+                or stop.get("controller_nonce") != start.get("controller_nonce")
+                or stop.get("policy_digest") != start.get("policy_digest")
+                or stop.get("payload_digest") != start.get("payload_digest")
+            ):
+                raise JournalIntegrityError(
+                    "STOP_INTENT is not linked to the anchored start intent and StartUnit job"
+                )
+
+        if stop_jobs:
+            if len(stop_intents) != 1:
+                raise JournalIntegrityError("STOP_JOB_DONE exists without one anchored STOP_INTENT")
+            stop = stop_intents[0].body
+            if post_properties:
+                post = post_properties[0].body
+                if (
+                    post.get("job_path") != stop_jobs[0].body.get("job_path")
+                    or post.get("pre_stop_n_restarts") != stop.get("n_restarts")
+                ):
+                    raise JournalIntegrityError(
+                        "POST_STOP_PROPERTIES does not match the anchored Stop job/STOP_INTENT"
+                    )
+
+        if cleanups:
+            if len(stop_jobs) != 1 or len(post_properties) != 1:
+                raise JournalIntegrityError(
+                    "CLEANUP_VERIFIED exists without exact Stop job and post-stop properties"
+                )
+            cleanup = cleanups[0].body
+            stop = stop_intents[0].body
+            if (
+                cleanup.get("job_path") != stop_jobs[0].body.get("job_path")
+                or cleanup.get("root_dev") != stop.get("cgroup_dev")
+                or cleanup.get("root_ino") != stop.get("cgroup_ino")
+                or cleanup.get("parent_dev") != stop.get("parent_dev")
+                or cleanup.get("parent_ino") != stop.get("parent_ino")
+                or (
+                    type(stop.get("oom_kill_count_before")) is int
+                    and cleanup.get("oom_kill_count") < stop["oom_kill_count_before"]
+                )
+            ):
+                raise JournalIntegrityError(
+                    "CLEANUP_VERIFIED does not match enrolled cgroup/parent/job/OOM provenance"
+                )
+
+        if unit_gc:
+            if len(cleanups) != 1 or len(stop_jobs) != 1:
+                raise JournalIntegrityError("UNIT_GC_VERIFIED exists without cleanup and Stop job")
+            if (
+                unit_gc[0].body.get("job_path") != stop_jobs[0].body.get("job_path")
+                or unit_gc[0].body.get("unit_name") != start.get("unit_name")
+            ):
+                raise JournalIntegrityError("UNIT_GC_VERIFIED does not match the enrolled Stop job")
+
     def verify(self) -> tuple[JournalHead, tuple[JournalEntry, ...]]:
         """Verify every record, sequence link, anchor head, and absence of loose tails."""
         head = self._read_anchor()
@@ -531,6 +610,9 @@ class StopRecoveryJournal:
             if previous != head.digest:
                 raise JournalIntegrityError("WAL records do not match the external monotonic head")
 
+            verified_entries = tuple(entries)
+            self._verify_event_links(verified_entries)
+
             prefix = f"{self.run_id}.stop-wal."
             for name in os.listdir(dir_fd):
                 if name.startswith(prefix):
@@ -539,7 +621,7 @@ class StopRecoveryJournal:
                         raise JournalIntegrityError("WAL directory contains a malformed record name")
                     if int(match.group("seq"), 10) > head.sequence:
                         raise JournalIntegrityError("WAL contains an unanchored tail record")
-            return head, tuple(entries)
+            return head, verified_entries
         finally:
             os.close(dir_fd)
 
@@ -591,6 +673,16 @@ class StopRecoveryJournal:
             "body": dict(body),
         }
         record_digest = hashlib.sha256(self.canonical_bytes(record)).hexdigest()
+        pending_entry = JournalEntry(
+            sequence=sequence,
+            event=event,
+            previous_digest=head.digest,
+            digest=record_digest,
+            body=dict(body),
+        )
+        # Reject semantically disconnected records before creating a file or
+        # advancing the independent high-water anchor.
+        self._verify_event_links(entries + (pending_entry,))
         envelope = self.canonical_bytes({"record": record, "record_sha256": record_digest})
         if not envelope or len(envelope) > _MAX_RECORD_BYTES:
             raise JournalIntegrityError("WAL record size is invalid")
