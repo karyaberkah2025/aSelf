@@ -13,7 +13,17 @@ _SERVICE_IFACE = "org.freedesktop.systemd1.Service"
 
 
 class StopRecoveryBlocked(RuntimeError):
-    """Stop outcome or cleanup cannot be proven for the enrolled invocation."""
+    """Stop outcome or cleanup cannot be proven for the enrolled invocation.
+
+    unit_pin is deliberately exposed to the controller on blocked exits.
+    The controller owns the long-lived handle and must retain the D-Bus Unit
+    reference across an ambiguous Stop/recovery boundary until it can either
+    complete verification or explicitly quarantine and close the handle.
+    """
+
+    def __init__(self, message: str, *, unit_pin: object | None = None) -> None:
+        super().__init__(message)
+        self.unit_pin = unit_pin
 
 
 @dataclass(frozen=True)
@@ -606,22 +616,23 @@ class StopRecoveryCoordinator:
                     raise StopRecoveryBlocked("cgroup termination/cleanup proof timed out")
                 self.sleep(0.05)
         except JournalIntegrityError as exc:
-            if pin is not None:
-                try:
-                    pin.close()
-                except Exception:
-                    pass
+            # A failed verification is not evidence that the unit is gone.
+            # Keep the exact UnitPin alive and return it to the controller so
+            # the same systemd object cannot be collected/replaced while the
+            # run is quarantined. The controller owns final close semantics.
             raise StopRecoveryBlocked(
-                "WAL verification/anchor failed; run is quarantined"
+                "WAL verification/anchor failed; run is quarantined",
+                unit_pin=pin,
             ) from exc
-        except Exception:
-            # The coordinator creates the UnitPin internally. On error it
-            # cannot return ownership to its caller, so release the D-Bus Ref
-            # and connection deterministically; the anchored WAL remains the
-            # recovery authority for the next attempt.
+        except Exception as exc:
+            # The UnitPin factory is supplied by the controller, which stores
+            # the returned object on its run handle. Closing it here would
+            # silently defeat the controller's pending-pin retry mechanism.
+            # Preserve it on every blocked exit; a caller without a run handle
+            # must close StopRecoveryBlocked.unit_pin explicitly.
             if pin is not None:
-                try:
-                    pin.close()
-                except Exception:
-                    pass
+                raise StopRecoveryBlocked(
+                    f"Stop recovery blocked while preserving the pinned Unit: {exc}",
+                    unit_pin=pin,
+                ) from exc
             raise
