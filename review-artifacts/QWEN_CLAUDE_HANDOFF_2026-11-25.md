@@ -1,39 +1,36 @@
 # FRONTIER — Qwen / Claude Adversarial Handoff
 
-Review target: karyaberkah2025/aSelf, branch integration/source-reconciliation-2026-11-23, HEAD 633e04156b83e605b536489ccdad5230fbcd01a2.
+Review target: `karyaberkah2025/aSelf`, branch `integration/source-reconciliation-2026-11-23`, source baseline `633e04156b83e605b536489ccdad5230fbcd01a2`; current review-branch HEAD after this handoff update is recorded in the latest branch ref. `main` remains `f1ee0fa975531f7044e6805f8c71c95ff5b88f8a`.
 
-## Review objective
+## Latest GPT engineering changes (not independently reviewed yet)
 
-Perform an adversarial source review of the current anchored Stop/WAL path and the selectively ported security components. Do not approve based on commit messages, design prose or historical branch tests. Read the exact source at the target commit. Tests added after the 468/35 security-branch snapshot have NOT been run.
+- `34adb6c8de7e3620a32b34adc3b457a2adde97ce` — `StopRecoveryBlocked` now carries the still-live `UnitPin`; the coordinator no longer closes it on blocked exits. Reason: the TCB controller already owns the same handle and stores it in `_pending_unit_pins`; closing it in the coordinator defeated that retry mechanism.
+- `a18ecfeb362096c423d088fda05ab79f6b2536ab`, `0c407e16af2973899c82f7697e652c3a428e9945`, and `c03b9f057dfd48a56f3cfd5d555be1542cdd277b` — Stop-recovery tests now require the pin to remain open on timeout, sender mismatch, non-done result, populated cgroup, and incomplete OOM cleanup; tests also assert that the exception returns the exact live pin.
+- `b7f46c4317a948acc9d68642db7cca5d2c118049` — anchor broker closes every FD installed from an unexpected `SCM_RIGHTS` ancillary message, including descriptors received alongside `MSG_CTRUNC`.
+- `6900dbcb1496087ccf589261bbf81609447e088d` — handler-level regression tests cover ordinary and truncated `SCM_RIGHTS` packets and require every received descriptor to be closed.
+- `a4f3d6a72a5f9cbf62097b3e6a073f0dc4c1faee` — controller explicitly accepts the pin returned by `StopRecoveryBlocked` and transfers it to the pending recovery table.
 
-## Source commits to inspect
+These are narrow fixes, not overall qualification. Do not infer they solve every restart or Unit-GC crash window.
 
-- 8d4599487a3a7f6ad4728c9cfb2f1f654650c756 — first RUN_START_INTENT enforcement, StopRecoveryCoordinator initialization, OOM cleanup gating, UnitPin exception close.
-- 55e02c080c23c11174d74116db9f4537dc0ef1a7 — preserve anchored pre-stop OOM provenance during retry/startup recovery; validate Unit-GC identity.
-- f49491dce7bcd9e7aa81f6b1278ed3417a6921ed — EBADF/ESTALE from pinned cgroup proof FDs becomes UNKNOWN, not DEAD.
-- 9ab17dd91c140fc4e3f129420f5505cdeaa076d9 — persist START_JOB_DONE between RUN_START_INTENT and STOP_INTENT; validate exact sender/job/unit/result.
-- 755d46e766c844c4a955e9ed324188f90353597a — final observation requires StartUnit evidence and the complete six-event direct cleanup WAL.
-- bf624fba0c75b3855488fac8e9bd21607fadd88c — per-message SCM_CREDENTIALS validation in the root WAL anchor broker; rejects passed connected socket FDs from a different process.
-- de1799230ce5cc5eff0118f6140ebaf1dd75fb46, 68f1f9afed6a9cdba1300743d75d50a65fa0815d, ff100f4261e27d0d681d03e3b139272cd4209e1f, e359910609aaaa962b153e59dcc7aa86e2616f89, 70077c99fcc812497e94fe1d4c54348418ad4caf — guarded probes, static gates, FD/clone3 hardening, tests and review artifacts ported from security branch.
+## Local evidence boundary
 
-## Required adversarial questions
+- A standalone local reproduction of the descriptor-close primitive passed for multiple FDs and confirmed that the ancillary packet remains rejected. This is a focused harness of the new primitive, not execution of the repository's complete pytest module.
+- The repository pytest tests added/changed in the commits above have **NOT_RUN** in this environment. Do not describe them as passing.
+- Full pytest, exact node-ID continuity, Pyflakes/static gates, real Jeepney 0.9 D-Bus tests, disposable Ubuntu 24.04/systemd255 runtime tests, RT2-02 and RT-75 reruns remain **NOT_RUN** for the current integration source.
+- No GitHub Actions were run. No changes to `main`, legacy `endoweers-dotcom/aSELF-`, deployment, or paid services.
 
-1. WAL transitions: is RUN_START_INTENT -> START_JOB_DONE -> STOP_INTENT strictly enforced on append and replay? Can any crash window or malformed event bypass the expected order?
-2. Start job proof: are sender, job path, unit name and result bound to the pinned systemd owner? What happens when StartUnit reply or JobRemoved is lost, or systemd restarts between start and stop?
-3. Stop replay: does a retry always reuse the original STOP_INTENT.oom_kill_count_before rather than a later counter read? Are bool, negative, absent and changed counters rejected correctly?
-4. Unit-GC: can NoSuchUnit, absent cgroup path, root/parent inode, Stop job path, post-stop properties and cleanup counter be substituted or raced? Does timeout/AccessDenied/bus loss remain BLOCKED?
-5. Descriptor semantics: does EBADF/ESTALE always remain UNKNOWN? Are any other local FD errors being misclassified as kernel cgroup death?
-6. Anchor broker: does SO_PASSCRED cover the first packet race? Is exactly one SCM_CREDENTIALS required per message? Can SCM_RIGHTS, duplicate credentials, a passed socket, or a process fork bypass the check? Does the fork regression test actually exercise the accepted-connection SO_PEERCRED mismatch?
-7. Threat boundary: distinguish TCB-UID compromise from root compromise and whole-host snapshot rollback. Do not call the file-backed root broker TPM-grade anti-rollback.
-8. Branch reconciliation: compare security/sandbox-hardening-2026-11-25 (e09f23ec...) with integration HEAD. Identify controller/UnitPin/run-envelope semantics that must be merged, not copied wholesale.
-9. Missing paths: failed enrollment after StartUnit still compensates with direct UnitPin stop outside durable STOP WAL; start timeout/lost reply remains RUN_START_INTENT-only and quarantined. Propose a fail-closed recovery state machine without killing ambiguous units.
-10. Tests: identify exact node-ID additions/removals, missing negative controls, mutation tests, and all tests that must be executed before qualification.
+## Required adversarial review
 
-## Evidence and restrictions
+1. Verify UnitPin ownership on every blocked exception: coordinator-to-controller handoff, pending-map retention, retry reuse, and final close. Check for leaked pins when no controller run handle exists.
+2. Verify every SCM_RIGHTS FD is closed for valid credentials plus rights, duplicate credentials plus rights, malformed ancillary records, and truncated ancillary buffers. Ensure no received descriptor is double-closed or confused with a broker-owned descriptor.
+3. Verify WAL append/replay order, STOP_INTENT identity, OOM baseline reuse, duplicate/reordered retry records, CAS failure, unanchored tails and malformed/extra files.
+4. Analyze crash after STOP_JOB_DONE but before POST_STOP_PROPERTIES/CLEANUP_VERIFIED. Current GC recovery requires the anchored post-stop snapshot and cleanup record; determine whether this leaves a permanent BLOCKED window after Unit.Ref disappears. Propose evidence-safe recovery, not guessed properties.
+5. Analyze failed enrollment after StartUnit and StartUnit reply/JobRemoved loss. The active controller still has a compensation path that must be checked against durable Stop WAL semantics.
+6. Audit Unit-GC classification: exact NoSuchUnit versus AccessDenied/timeout/bus loss; pinned root and parent identities; path replacement; and whether post-stop properties are necessary or can be replaced by a separately labeled, fully justified GC proof.
+7. State the broker threat boundary accurately: a root-owned file-backed monotonic anchor protects against WAL rollback by a process lacking broker authority; it is not TPM-grade anti-rollback and does not survive whole-host/root snapshot rollback.
+8. Inspect the current branch at the latest HEAD, not only the earlier `633e041...` snapshot. Use exact path+line references and distinguish CONFIRMED / DISPROVED / INFERRED / NEEDS_EVIDENCE.
+9. Report exact pytest node-ID additions/removals and concrete mutation tests for every new invariant.
 
-- Current integration HEAD has not been tested after the recent source changes. Do not describe the security branch's 468 passed / 35 skipped / 503 node IDs as results for this branch.
-- Static checks, pytest, Jeepney D-Bus tests, disposable Ubuntu 24.04/systemd255 probes, RT2-02 and RT-75 negative-control reruns remain NOT_RUN for this current source tree.
-- No GitHub Actions may be run. Owner authorization is required for every future workflow/runtime execution.
-- No changes to main, branch protection, legacy endoweers repository, deployment or paid services.
+## Review restrictions
 
-Return findings as CONFIRMED / DISPROVED / INFERRED / NEEDS_EVIDENCE, with exact path+line and a concrete counterexample/test proposal. Avoid introducing a replacement architecture unless the existing design is demonstrably unsound.
+Do not run GitHub Actions. Owner authorization is required for any future workflow or runtime qualification. Do not change `main`, branch protection, the historical endoweers repository, or deployment configuration. Avoid replacing the architecture unless source inspection demonstrates that the existing design cannot meet its stated invariants.
