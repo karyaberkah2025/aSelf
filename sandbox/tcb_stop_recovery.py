@@ -126,7 +126,14 @@ class StopRecoveryCoordinator:
         if not isinstance(expected_start, Mapping) or dict(entries[0].body) != dict(expected_start):
             raise StopRecoveryBlocked("WAL RUN_START_INTENT does not match the durable start-intent record")
 
-        stop_entries = entries[1:]
+        start_job_entries = [entry for entry in entries if entry.event == "START_JOB_DONE"]
+        if (
+            len(start_job_entries) != 1
+            or start_job_entries[0].body.get("unit_name") != self.identity.unit_name
+            or start_job_entries[0].body.get("result") != "done"
+        ):
+            raise StopRecoveryBlocked("anchored StartUnit JobRemoved evidence is missing or mismatched")
+        stop_entries = entries[2:]
         if not stop_entries:
             n_restarts = self._restart_count(pre_properties.get("NRestarts"))
             if n_restarts is None:
@@ -230,7 +237,14 @@ class StopRecoveryCoordinator:
         expected_start = self.provenance.get("run_start_intent")
         if not isinstance(expected_start, Mapping) or dict(entries[0].body) != dict(expected_start):
             raise StopRecoveryBlocked("WAL RUN_START_INTENT does not match durable start intent")
-        stop_entries = entries[1:]
+        start_job_entries = [entry for entry in entries if entry.event == "START_JOB_DONE"]
+        if (
+            len(start_job_entries) != 1
+            or start_job_entries[0].body.get("unit_name") != self.identity.unit_name
+            or start_job_entries[0].body.get("result") != "done"
+        ):
+            raise StopRecoveryBlocked("anchored StartUnit JobRemoved evidence is missing or mismatched")
+        stop_entries = entries[2:]
         if not stop_entries or stop_entries[0].event != "STOP_INTENT":
             raise StopRecoveryBlocked("anchored STOP_INTENT is missing")
         stop_body = dict(stop_entries[0].body)

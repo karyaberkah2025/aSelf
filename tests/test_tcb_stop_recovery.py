@@ -109,6 +109,12 @@ def setup(tmp_path, *, pin=None, cgroup=None, path_state="same", loaded=True):
         "controller_nonce": "9" * 64,
     }
     journal.append("RUN_START_INTENT", start_body)
+    journal.append("START_JOB_DONE", {
+        "sender": ":1.42",
+        "job_path": "/org/freedesktop/systemd1/job/42",
+        "unit_name": identity.unit_name,
+        "result": "done",
+    })
     pin = pin or FakeUnitPin()
     snapshot = cgroup or {
         "state": "empty",
@@ -146,9 +152,10 @@ def test_stop_done_and_direct_empty_are_durably_anchored(tmp_path):
     assert result.mode == "DIRECT"
     assert result.job_result == "done"
     assert result.pre_stop_n_restarts == 0
-    assert result.wal_sequence == 5
+    assert result.wal_sequence == 6
     assert [entry.event for entry in journal.verify()[1]] == [
         "RUN_START_INTENT",
+        "START_JOB_DONE",
         "STOP_INTENT",
         "STOP_JOB_DONE",
         "POST_STOP_PROPERTIES",

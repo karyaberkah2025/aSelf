@@ -1020,6 +1020,28 @@ class SystemdTcbController:
             item["unit_name"] for item in self.recover_startup_orphans()
         )
 
+    @staticmethod
+    def _validated_start_job_event(unit_pin: object, unit_name: str) -> dict[str, str]:
+        event = getattr(unit_pin, "last_job_removed", None)
+        owner = getattr(unit_pin, "systemd_owner", None)
+        path = getattr(unit_pin, "last_job_path", None)
+        if not isinstance(event, Mapping):
+            raise TcbBlocked("StartUnit omitted its correlated JobRemoved event")
+        sender = event.get("sender")
+        job_path = event.get("job_path")
+        event_unit = event.get("unit_name")
+        result = event.get("result")
+        if (
+            type(sender) is not str or sender != owner or re.fullmatch(r":[0-9]+\.[0-9]+", sender) is None
+            or type(job_path) is not str
+            or re.fullmatch(r"/org/freedesktop/systemd1/job/[1-9][0-9]*", job_path) is None
+            or job_path != path
+            or event_unit != unit_name
+            or result != "done"
+        ):
+            raise TcbBlocked("StartUnit JobRemoved does not bind systemd owner/job/unit/result")
+        return {"sender": sender, "job_path": job_path, "unit_name": event_unit, "result": result}
+
     def begin_run(
         self, *, run_id: str, policy_manifest: Mapping[str, Any],
         payload_fd: int, peer_pid: int, peer_uid: int, peer_gid: int,
@@ -1102,6 +1124,10 @@ class SystemdTcbController:
             start_result = unit_pin.start_and_wait(timeout=15.0)
             if start_result != "done":
                 raise TcbBlocked(f"systemd StartUnit result is not done: {start_result!r}")
+            journal.append(
+                "START_JOB_DONE",
+                self._validated_start_job_event(unit_pin, unit),
+            )
             start_properties = unit_pin.read_properties(
                 ("InvocationID", "ControlGroup", "ActiveState"),
                 interfaces={"InvocationID": SERVICE_IFACE},

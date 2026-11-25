@@ -72,7 +72,8 @@ class StopRecoveryJournal:
 
     _ALLOWED_NEXT = {
         None: {"RUN_START_INTENT"},
-        "RUN_START_INTENT": {"STOP_INTENT"},
+        "RUN_START_INTENT": {"START_JOB_DONE"},
+        "START_JOB_DONE": {"STOP_INTENT"},
         "STOP_INTENT": {"STOP_RETRY_INTENT", "STOP_JOB_DONE", "STOP_JOB_FAILED"},
         "STOP_RETRY_INTENT": {"STOP_RETRY_INTENT", "STOP_JOB_DONE", "STOP_JOB_FAILED"},
         "STOP_JOB_FAILED": {"STOP_RETRY_INTENT"},
@@ -204,6 +205,18 @@ class StopRecoveryJournal:
                     or _SHA256_RE.fullmatch(body["controller_nonce"]) is None
                 ):
                     raise ValueError("first record is not a complete canonical RUN_START_INTENT")
+            if record["event"] == "START_JOB_DONE":
+                body = record["body"]
+                if (
+                    set(body) != {"sender", "job_path", "unit_name", "result"}
+                    or type(body.get("sender")) is not str
+                    or re.fullmatch(r":[0-9]+\.[0-9]+", body["sender"]) is None
+                    or type(body.get("job_path")) is not str
+                    or re.fullmatch(r"/org/freedesktop/systemd1/job/[1-9][0-9]*", body["job_path"]) is None
+                    or body.get("unit_name") != f"frontier-run@{self.run_id}.service"
+                    or body.get("result") != "done"
+                ):
+                    raise ValueError("START_JOB_DONE is not bound to canonical systemd job evidence")
             return JournalEntry(
                 sequence=sequence,
                 event=record["event"],
@@ -277,6 +290,16 @@ class StopRecoveryJournal:
             or _SHA256_RE.fullmatch(body["controller_nonce"]) is None
         ):
             raise JournalIntegrityError("RUN_START_INTENT body is incomplete or non-canonical")
+        if event == "START_JOB_DONE" and (
+            set(body) != {"sender", "job_path", "unit_name", "result"}
+            or type(body.get("sender")) is not str
+            or re.fullmatch(r":[0-9]+\.[0-9]+", body["sender"]) is None
+            or type(body.get("job_path")) is not str
+            or re.fullmatch(r"/org/freedesktop/systemd1/job/[1-9][0-9]*", body["job_path"]) is None
+            or body.get("unit_name") != f"frontier-run@{self.run_id}.service"
+            or body.get("result") != "done"
+        ):
+            raise JournalIntegrityError("START_JOB_DONE is not bound to canonical systemd job evidence")
         head, entries = self.verify()
         previous_event = entries[-1].event if entries else None
         if event not in self._ALLOWED_NEXT.get(previous_event, set()):
