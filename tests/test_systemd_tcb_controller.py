@@ -594,3 +594,90 @@ def test_start_intent_rejects_mismatched_unit_name(tmp_path):
             backend_start_time="456",
             backend_boot_id="11111111-2222-3333-4444-555555555555",
         )
+
+
+def test_close_run_attempts_parent_and_unitpin_after_root_pin_close_error(tmp_path):
+    from types import SimpleNamespace
+
+    run_id = "run-" + "c" * 24
+    calls = []
+
+    class FaultingPin:
+        def __init__(self, name, *, raises=False):
+            self.name = name
+            self.raises = raises
+
+        def close(self):
+            calls.append(self.name)
+            if self.raises:
+                raise OSError(f"{self.name} close failed")
+
+    class UnitPin:
+        _closed = False
+
+        def close(self):
+            calls.append("unit")
+            self._closed = True
+
+    read_fd, write_fd = os.pipe()
+    unit_pin = UnitPin()
+    handle = SimpleNamespace(
+        identity=SimpleNamespace(run_id=run_id),
+        cgroup_proof_fds={},
+        leaf_fd=read_fd,
+        root_pin=FaultingPin("root", raises=True),
+        parent_pin=FaultingPin("parent"),
+        systemd_pin=unit_pin,
+    )
+    controller = object.__new__(SystemdTcbController)
+    controller._runs = {run_id: handle}
+    controller._pending_unit_pins = {}
+
+    try:
+        with pytest.raises(RuntimeError, match="cgroup root"):
+            controller.close_run(handle)
+        assert calls == ["root", "parent", "unit"]
+        assert run_id not in controller._runs
+        assert controller._pending_unit_pins == {}
+        assert handle.leaf_fd == -1
+        with pytest.raises(OSError):
+            os.fstat(read_fd)
+        assert handle.systemd_pin is None
+    finally:
+        os.close(write_fd)
+        try:
+            os.close(read_fd)
+        except OSError:
+            pass
+
+
+def test_close_run_retains_unitpin_when_connection_close_is_uncertain():
+    from types import SimpleNamespace
+
+    run_id = "run-" + "d" * 24
+
+    class ClosedStateUncertainUnitPin:
+        _closed = False
+
+        def close(self):
+            raise OSError("bus connection close acknowledgement failed")
+
+    unit_pin = ClosedStateUncertainUnitPin()
+    handle = SimpleNamespace(
+        identity=SimpleNamespace(run_id=run_id),
+        cgroup_proof_fds={},
+        leaf_fd=-1,
+        root_pin=SimpleNamespace(close=lambda: None),
+        parent_pin=SimpleNamespace(close=lambda: None),
+        systemd_pin=unit_pin,
+    )
+    controller = object.__new__(SystemdTcbController)
+    controller._runs = {run_id: handle}
+    controller._pending_unit_pins = {}
+
+    with pytest.raises(RuntimeError, match="systemd UnitPin"):
+        controller.close_run(handle)
+
+    assert run_id not in controller._runs
+    assert controller._pending_unit_pins[run_id] is unit_pin
+    assert handle.systemd_pin is None
