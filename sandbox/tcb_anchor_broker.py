@@ -479,9 +479,14 @@ class AnchorBroker:
                 raise RuntimeError("refusing to replace non-owned anchor socket path")
             self.socket_path.unlink()
 
+        if not hasattr(socket, "SO_PASSCRED") or not hasattr(socket, "SCM_CREDENTIALS"):
+            raise RuntimeError("Linux per-message UNIX socket credentials are required")
         server = socket.socket(
             socket.AF_UNIX, socket.SOCK_SEQPACKET | getattr(socket, "SOCK_CLOEXEC", 0)
         )
+        # Set on the listener as well as each accepted socket so a client
+        # cannot race an initial packet ahead of SO_PASSCRED setup.
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         server.bind(str(self.socket_path))
         os.chown(self.socket_path, 0, self.tcb_gid)
         os.chmod(self.socket_path, 0o660)

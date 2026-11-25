@@ -213,6 +213,7 @@ def test_anchor_broker_rejects_connected_socket_passed_to_another_process(tmp_pa
         store=store(tmp_path),
     )
     server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
     pid = os.fork()
     if pid == 0:
         try:
