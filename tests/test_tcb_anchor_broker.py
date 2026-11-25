@@ -242,3 +242,72 @@ def test_anchor_broker_rejects_connected_socket_passed_to_another_process(tmp_pa
     assert os.WEXITSTATUS(status) == 0
 
 
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "pidfd_open") or not hasattr(socket, "SCM_RIGHTS")
+    or not hasattr(socket, "SCM_CREDENTIALS"),
+    reason="Linux pidfd and UNIX ancillary credentials are required",
+)
+@pytest.mark.parametrize(
+    ("flags", "expected_error"),
+    [
+        (0, "UNEXPECTED_SCM_RIGHTS"),
+        (getattr(socket, "MSG_CTRUNC", 0), "ANCILLARY_DATA_REJECTED"),
+    ],
+)
+def test_anchor_handler_closes_received_rights_even_on_rejected_or_truncated_packet(
+    tmp_path, monkeypatch, flags, expected_error
+):
+    broker = object.__new__(AnchorBroker)
+    broker.tcb_uid = os.getuid()
+    broker.tcb_gid = os.getgid()
+    broker.tcb_cgroup = "/system.slice/frontier-tcb.service"
+    broker.timeout_seconds = 1.0
+    broker._peer_is_authorized = lambda _pid, _uid, _gid: (True, "777")
+
+    pid, uid, gid = os.getpid(), os.getuid(), os.getgid()
+    packet = json.dumps({
+        "op": "read",
+        "run_id": "run-" + "a" * 24,
+    }).encode("utf-8")
+    read_fd, write_fd = os.pipe()
+    credentials = struct.pack("3i", pid, uid, gid)
+    ancillary = [
+        (socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials),
+        (socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", read_fd)),
+    ]
+
+    class FakeConnection:
+        def __init__(self):
+            self.response = None
+
+        def getsockopt(self, *_args):
+            return struct.pack("3i", pid, uid, gid)
+
+        def setsockopt(self, *_args):
+            return None
+
+        def settimeout(self, *_args):
+            return None
+
+        def recvmsg(self, *_args):
+            return packet, ancillary, flags, None
+
+        def send(self, payload):
+            self.response = json.loads(payload.decode("utf-8"))
+            return len(payload)
+
+    connection = FakeConnection()
+    try:
+        broker._handle(connection)
+        assert connection.response == {"ok": False, "error": expected_error}
+        with pytest.raises(OSError):
+            os.fstat(read_fd)
+    finally:
+        os.close(write_fd)
+        try:
+            os.close(read_fd)
+        except OSError:
+            pass
+
