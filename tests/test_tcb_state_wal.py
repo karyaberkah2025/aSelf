@@ -334,3 +334,61 @@ def test_post_stop_snapshot_rejects_boolean_restart_counter(tmp_path):
     malformed["properties"]["NRestarts"] = False
     with pytest.raises(JournalIntegrityError, match="POST_STOP_PROPERTIES"):
         j.append("POST_STOP_PROPERTIES", malformed)
+
+
+def test_stop_intent_must_embed_exact_anchored_start_intent(tmp_path):
+    j = journal(tmp_path)
+    append_start_intent(j)
+    malformed = stop_intent_body(j)
+    malformed["run_start_intent"] = dict(malformed["run_start_intent"])
+    malformed["run_start_intent"]["backend_owner"] = {
+        "pid": 999,
+        "uid": 1001,
+        "gid": 1001,
+        "process_start_time": "456",
+        "boot_id": "11111111-2222-3333-4444-555555555555",
+    }
+    with pytest.raises(JournalIntegrityError, match="not linked"):
+        j.append("STOP_INTENT", malformed)
+    assert j.verify()[0].sequence == 2
+
+
+def test_post_stop_properties_must_bind_exact_stop_job(tmp_path):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    malformed = post_stop_body(j)
+    malformed["job_path"] = "/org/freedesktop/systemd1/job/78"
+    with pytest.raises(JournalIntegrityError, match="does not match"):
+        j.append("POST_STOP_PROPERTIES", malformed)
+    assert j.verify()[0].sequence == 4
+
+
+def test_cleanup_must_bind_inode_and_nonregressing_oom_counter(tmp_path):
+    j = journal(tmp_path)
+    append_start_intent(j)
+    intent = stop_intent_body(j)
+    intent["oom_kill_count_before"] = 5
+    j.append("STOP_INTENT", intent)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    j.append("POST_STOP_PROPERTIES", post_stop_body(j))
+    malformed = direct_cleanup_body(j)
+    malformed["oom_kill_count"] = 4
+    with pytest.raises(JournalIntegrityError, match="does not match enrolled"):
+        j.append("CLEANUP_VERIFIED", malformed)
+    assert j.verify()[0].sequence == 5
+
+
+def test_unit_gc_must_bind_same_stop_job_as_cleanup(tmp_path):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    j.append("POST_STOP_PROPERTIES", post_stop_body(j))
+    j.append("CLEANUP_VERIFIED", direct_cleanup_body(j))
+    with pytest.raises(JournalIntegrityError, match="does not match the enrolled Stop job"):
+        j.append("UNIT_GC_VERIFIED", {
+            "unit_name": f"frontier-run@{j.run_id}.service",
+            "nosuchunit": True,
+            "job_path": "/org/freedesktop/systemd1/job/78",
+        })
+    assert j.verify()[0].sequence == 6
