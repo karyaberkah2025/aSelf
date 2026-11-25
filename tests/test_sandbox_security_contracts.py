@@ -76,7 +76,8 @@ def test_apparmor_worker_layer_is_stacked_and_path_limited():
     assert "owner /proc/proc/[0-9]*/fd/ r," in policy
     assert "/usr/bin/python3 ix," in policy
     assert "/usr/bin/python3.12 ix," in policy
-    assert "change_profile -> &frontier-ci-bwrap-worker," in policy
+    assert "change_profile /usr/bin/python3 -> &frontier-ci-bwrap-worker," in policy
+    assert "change_profile /usr/bin/python3.12 -> &frontier-ci-bwrap-worker," in policy
     assert "pix -> &frontier-ci-bwrap-worker" not in policy
     assert not re.search(r"\baudit\b", policy, re.IGNORECASE)
 

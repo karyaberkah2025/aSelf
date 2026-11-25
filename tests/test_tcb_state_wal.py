@@ -230,6 +230,7 @@ def test_unanchored_replayed_sequence_is_rejected(tmp_path):
 def test_journal_rejects_symlinked_record(tmp_path):
     j = journal(tmp_path)
     append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
     path = tmp_path / (j.run_id + ".stop-wal.00000004.json")
     original = path.read_bytes()
     path.unlink()

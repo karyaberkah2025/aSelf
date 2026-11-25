@@ -64,6 +64,22 @@ jobs:
             -r requirements-tcb-crypto.txt
           python -m pip freeze
 
+      - name: Provision disposable Bubblewrap and AppArmor test prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap apparmor-utils
+          sudo install -D -o root -g root -m 0555 \
+            sandbox/worker_bootstrap.py /usr/libexec/frontier/worker_bootstrap.py
+          source_sha="$(sha256sum sandbox/worker_bootstrap.py | cut -d ' ' -f 1)"
+          installed_sha="$(sudo sha256sum /usr/libexec/frontier/worker_bootstrap.py | cut -d ' ' -f 1)"
+          test "${source_sha}" = "${installed_sha}"
+          test "$(sudo stat -c '%u:%g:%a' /usr/libexec/frontier/worker_bootstrap.py)" = "0:0:555"
+          sudo apparmor_parser -r -W policy/frontier-ci-userns.apparmor
+          sudo grep -Fx 'frontier-ci-bwrap (enforce)' /sys/kernel/security/apparmor/profiles
+          bwrap --version
+          aa-exec --version
+
       - name: Compile Python source and embedded test helpers
         run: python -m compileall -q -f ci sandbox tests
 

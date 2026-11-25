@@ -7,7 +7,7 @@
 
 ## Scope
 
-The workflow runs only on pushes to this dedicated branch. It does not run on pull requests, forks, tags, `main`, or other branches. Both jobs use GitHub-hosted runners, have finite timeouts, set `contents: read`, and check out the triggering commit with persisted credentials disabled. Third-party Actions are pinned to full commit SHAs. Python dependencies are hash-pinned and installed as wheels only.
+The workflow runs only on pushes to this dedicated branch. It does not run on pull requests, forks, tags, `main`, or other branches. Both jobs use GitHub-hosted runners, have finite timeouts, set `contents: read`, and check out the triggering commit with persisted credentials disabled. Third-party Actions are pinned to full commit SHAs. Python dependencies are hash-pinned and installed as wheels only. The test job temporarily installs signed Ubuntu `bubblewrap` and `apparmor-utils` packages, places the repository bootstrap at `/usr/libexec/frontier/worker_bootstrap.py` as root-owned mode `0555` after checking its SHA-256, and loads the branch AppArmor profiles into that disposable runner for the profiled worker test.
 
 The test job executes these cleanup cases explicitly before the full test suite:
 
@@ -23,7 +23,7 @@ The cleanup tests declare their `Path` and `SimpleNamespace` bindings at module 
 
 ## Security boundary
 
-This is a source/unit-regression lane, not a hostile-worker execution lab. It does not grant `sudo`, install self-hosted runners, expose repository secrets, modify repository settings, or claim cgroup/namespace/AppArmor enforcement. The standard hosted runner is treated as ephemeral CI, not as a production trust anchor. Strict lifecycle tests that lack kernel prerequisites must remain visibly skipped or blocked; skipped tests never count as passes.
+This is a source/unit-regression lane, not a hostile-worker execution lab. It does not install self-hosted runners, expose repository secrets, or modify repository settings. The test job uses the hosted runner's temporary `sudo` only to install the two Ubuntu packages, install and hash-check the read-only root-owned bootstrap, and load the named AppArmor profiles. These changes disappear with the hosted runner. The standard hosted runner is treated as ephemeral CI, not as a production trust anchor. Strict lifecycle tests that lack kernel prerequisites must remain visibly skipped or blocked; skipped tests never count as passes.
 
 No workflow is allowed to weaken sandbox gates to turn a result green. A green result here means only that the selected source tests and static checks passed on this runner and commit.
 

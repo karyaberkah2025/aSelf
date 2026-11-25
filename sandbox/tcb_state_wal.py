@@ -315,7 +315,7 @@ class StopRecoveryJournal:
                 or type(properties.get("Result")) is not str
                 or not properties["Result"]
             ):
-                raise JournalIntegrityError("POST_STOP_PROPERTIES snapshot is incomplete or unstable")
+                raise JournalIntegrityError("POST_STOP_PROPERTIES does not match a complete stable snapshot")
             return
 
         if event == "CLEANUP_VERIFIED":
@@ -564,7 +564,7 @@ class StopRecoveryJournal:
                 or stop_jobs[0].body.get("sender") != start_jobs[0].body.get("sender")
             ):
                 raise JournalIntegrityError(
-                    "Stop job sender differs from the anchored StartUnit systemd owner"
+                    "STOP_JOB_DONE sender differs from the anchored StartUnit systemd owner"
                 )
             if post_properties:
                 post = post_properties[0].body

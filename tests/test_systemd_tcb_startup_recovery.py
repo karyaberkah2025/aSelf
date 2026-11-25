@@ -512,7 +512,7 @@ def test_startup_recovery_quarantines_start_intent_with_unverifiable_anchor(tmp_
 
 
 @pytest.mark.parametrize("owner_live", [True, False])
-def test_startup_retry_reuses_existing_handle_and_preserves_exact_unit_pin(
+def test_startup_retry_quarantines_unverified_handle_without_stopping_or_closing_pin(
     tmp_path, owner_live
 ):
     system_slice = tmp_path / "system.slice"
@@ -546,12 +546,11 @@ def test_startup_retry_reuses_existing_handle_and_preserves_exact_unit_pin(
 
     assert result[0]["run_id"] == run_id
     assert result[0]["unit_name"] == unit
-    if owner_live:
-        assert result[0]["status"] == "PRESERVED_PENDING_LIVE_OWNER"
-        assert stop_calls == []
-    else:
-        assert result[0]["status"] == "QUARANTINED"
-        assert stop_calls == [identity]
-        assert controller._pending_unit_pins[run_id] is pin
-        assert pin._closed is False
+    # Liveness by itself does not make a fabricated in-memory handle
+    # recoverable. Missing durable start-intent/nonce/WAL proof must quarantine
+    # the handle and preserve the UnitPin without issuing StopUnit.
+    assert result[0]["status"] == "QUARANTINED"
+    assert stop_calls == []
+    assert controller._pending_unit_pins[run_id] is pin
+    assert pin._closed is False
     assert controller._runs[run_id] is handle

@@ -76,6 +76,12 @@ def observation(identity):
         unit_result="signal",
         oom_kill_count=0,
         finalizer_kill_attributed=True,
+        control_group_current=identity.control_group,
+        stop_wal_verified=True,
+        stop_job_done=True,
+        post_stop_properties_verified=True,
+        cgroup_snapshot_verified=True,
+        termination_mode="DIRECT",
     )
 
 
