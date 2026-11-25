@@ -1430,6 +1430,58 @@ class SystemdTcbController:
             handle = None
             keep_handle = False
 
+            # A previous begin_run/finalize attempt in this same daemon may
+            # have retained an identity-bearing handle and UnitPin after an
+            # ambiguous Stop result. Reuse that exact object; never replace it
+            # with a fresh GetUnit reference before the anchored retry resolves.
+            existing_handle = self._runs.get(run_id)
+            if existing_handle is not None:
+                try:
+                    if self._backend_owner_is_live(existing_handle.identity):
+                        recovered.append({
+                            "run_id": run_id,
+                            "unit_name": unit_name,
+                            "status": "PRESERVED_PENDING_LIVE_OWNER",
+                        })
+                        continue
+                    self.stop_exact_invocation(
+                        existing_handle.identity, float(timeout_seconds)
+                    )
+                    observation = self.observe_after_stop(existing_handle.identity)
+                    bundle = self.attest_after_stop(
+                        existing_handle.identity, observation
+                    )
+                    from sandbox.run_envelope import evaluate_run_envelope
+                    verdict = evaluate_run_envelope(
+                        existing_handle.identity,
+                        observation,
+                        enrollment_signature=bundle.enrollment_signature,
+                        observation_signature=bundle.observation_signature,
+                        attestation_public_key=bundle.public_key,
+                        expected_key_id=bundle.key_id,
+                        expected_public_key_fingerprint=self.expected_public_key_fingerprint,
+                    )
+                    self.close_run(existing_handle)
+                    recovered.append({
+                        "run_id": run_id,
+                        "unit_name": unit_name,
+                        "status": (
+                            "TERMINATED_ORPHAN_VERIFIED"
+                            if verdict.verified else "TERMINATED_ORPHAN_INCOMPLETE"
+                        ),
+                    })
+                except Exception as exc:
+                    pending_pin = getattr(existing_handle, "systemd_pin", None)
+                    if pending_pin is not None and not getattr(pending_pin, "_closed", False):
+                        self._pending_unit_pins[run_id] = pending_pin
+                    recovered.append({
+                        "run_id": run_id,
+                        "unit_name": unit_name,
+                        "status": "QUARANTINED",
+                        "reason": f"{type(exc).__name__}: {str(exc)[:240]}",
+                    })
+                continue
+
             try:
                 # Read the enrollment through a non-following descriptor and
                 # require a private immutable record before parsing it.
