@@ -185,6 +185,7 @@ def test_populated_cgroup_after_stop_remains_blocked(tmp_path):
     _identity, journal, _pin, coordinator = setup(tmp_path, cgroup=snapshot)
     with pytest.raises(StopRecoveryBlocked, match="timed out"):
         coordinator.execute()
+    assert _pin.closed is True
     events = [entry.event for entry in journal.verify()[1]]
     assert "STOP_JOB_DONE" in events
     assert "POST_STOP_PROPERTIES" in events
@@ -197,6 +198,7 @@ def test_wrong_sender_never_creates_stop_job_done(tmp_path):
     )
     with pytest.raises(StopRecoveryBlocked, match="not positively observed"):
         coordinator.execute()
+    assert _pin.closed is True
     events = [entry.event for entry in journal.verify()[1]]
     assert "STOP_JOB_DONE" not in events
     assert "STOP_JOB_FAILED" in events
@@ -209,6 +211,7 @@ def test_non_done_systemd_result_never_creates_cleanup(tmp_path):
     )
     with pytest.raises(StopRecoveryBlocked, match="not positively observed"):
         coordinator.execute()
+    assert _pin.closed is True
     events = [entry.event for entry in journal.verify()[1]]
     assert "STOP_JOB_DONE" not in events
     assert "CLEANUP_VERIFIED" not in events
@@ -219,12 +222,12 @@ def test_timeout_can_be_retried_without_losing_prior_wal(tmp_path):
     _identity, journal, _pin, coordinator = setup(tmp_path, pin=pin)
     with pytest.raises(StopRecoveryBlocked):
         coordinator.execute()
+    assert pin.closed is True
     assert journal.verify()[1][-1].event == "STOP_JOB_FAILED"
 
-    pin.error = None
-    pin.read_count = 0
+    retry_pin = FakeUnitPin()
     _identity, _journal, _pin, retry = setup_existing(
-        tmp_path, journal, pin
+        tmp_path, journal, retry_pin
     )
     result = retry.execute()
     events = [entry.event for entry in journal.verify()[1]]
@@ -264,6 +267,21 @@ def setup_existing(tmp_path, journal, pin):
         sleep=lambda _seconds: None,
     )
     return identity, journal, pin, coordinator
+
+
+def test_missing_oom_counter_blocks_cleanup_and_closes_unit_pin(tmp_path):
+    snapshot = {
+        "state": "empty", "populated": 0, "procs_empty": True,
+        "pids_current": 0, "oom_kill_count": None,
+        "root_dev": 11, "root_ino": 22, "parent_dev": 33, "parent_ino": 44,
+    }
+    _identity, journal, pin, coordinator = setup(tmp_path, cgroup=snapshot)
+    with pytest.raises(StopRecoveryBlocked, match="OOM counter"):
+        coordinator.execute()
+    assert pin.closed is True
+    events = [entry.event for entry in journal.verify()[1]]
+    assert events[-1] == "POST_STOP_PROPERTIES"
+    assert "CLEANUP_VERIFIED" not in events
 
 
 def test_unit_gc_recovery_requires_saved_stop_and_poststop_wal(tmp_path):
@@ -327,6 +345,8 @@ def test_unit_gc_recovery_requires_saved_stop_and_poststop_wal(tmp_path):
         "path_state": "absent",
         "root_dev": identity.cgroup_dev,
         "root_ino": identity.cgroup_ino,
+        "parent_dev": identity.parent_dev,
+        "parent_ino": identity.parent_ino,
         "job_path": job["job_path"],
         "oom_kill_count": 0,
     })

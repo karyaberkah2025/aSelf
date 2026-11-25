@@ -409,7 +409,6 @@ class StopRecoveryCoordinator:
                 raise StopRecoveryBlocked("recovered pinned InvocationID/ControlGroup mismatch")
 
             head, entries = self.journal.verify()
-            n_restarts = self._verify_wal_identity(entries)
             had_prior_stop_wal = any(
                 entry.event in {
                     "STOP_INTENT", "STOP_RETRY_INTENT", "STOP_JOB_FAILED",
@@ -418,6 +417,9 @@ class StopRecoveryCoordinator:
                 }
                 for entry in entries
             )
+            # Verify an existing STOP_INTENT or durably create the first one
+            # from the pinned pre-stop property snapshot before StopUnit.
+            head, entries, n_restarts = self._journal_state(before)
 
             if not has_done:
                 if had_prior_stop_wal:
@@ -510,6 +512,11 @@ class StopRecoveryCoordinator:
                     path_state == "absent",
                 ))
                 if direct_empty:
+                    oom_count = snapshot.get("oom_kill_count")
+                    if type(oom_count) is not int or oom_count < 0:
+                        raise StopRecoveryBlocked(
+                            "direct cleanup proof omitted a valid pinned OOM counter"
+                        )
                     head, entries = self.journal.verify()
                     if entries[-1].event not in {"CLEANUP_VERIFIED", "UNIT_GC_VERIFIED"}:
                         head = self.journal.append(
@@ -526,7 +533,7 @@ class StopRecoveryCoordinator:
                                 "parent_dev": self.identity.parent_dev,
                                 "parent_ino": self.identity.parent_ino,
                                 "job_path": job["job_path"],
-                                "oom_kill_count": snapshot.get("oom_kill_count"),
+                                "oom_kill_count": oom_count,
                             },
                         )
                     return StopRecoveryResult(
@@ -534,6 +541,11 @@ class StopRecoveryCoordinator:
                         head.sequence, head.digest, n_restarts, pin,
                     )
                 if dead_gc_candidate:
+                    oom_count = snapshot.get("oom_kill_count")
+                    if type(oom_count) is not int or oom_count < 0:
+                        raise StopRecoveryBlocked(
+                            "Unit-GC cleanup proof omitted a valid pinned OOM counter"
+                        )
                     pin.close()
                     pin = None
                     try:
@@ -559,7 +571,7 @@ class StopRecoveryCoordinator:
                                 "parent_dev": self.identity.parent_dev,
                                 "parent_ino": self.identity.parent_ino,
                                 "job_path": job["job_path"],
-                                "oom_kill_count": snapshot.get("oom_kill_count"),
+                                "oom_kill_count": oom_count,
                             },
                         )
                         head, entries = self.journal.verify()
@@ -580,11 +592,22 @@ class StopRecoveryCoordinator:
                     raise StopRecoveryBlocked("cgroup termination/cleanup proof timed out")
                 self.sleep(0.05)
         except JournalIntegrityError as exc:
+            if pin is not None:
+                try:
+                    pin.close()
+                except Exception:
+                    pass
             raise StopRecoveryBlocked(
                 "WAL verification/anchor failed; run is quarantined"
             ) from exc
         except Exception:
-            # The caller owns this UnitPin. A timeout or lost method response
-            # does not prove that StopUnit failed, so do not discard the held
-            # reference or erase the caller's ability to retry/reconcile.
+            # The coordinator creates the UnitPin internally. On error it
+            # cannot return ownership to its caller, so release the D-Bus Ref
+            # and connection deterministically; the anchored WAL remains the
+            # recovery authority for the next attempt.
+            if pin is not None:
+                try:
+                    pin.close()
+                except Exception:
+                    pass
             raise

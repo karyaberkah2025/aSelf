@@ -71,7 +71,7 @@ class StopRecoveryJournal:
     """Immutable per-run WAL whose visible head is pinned outside state_dir."""
 
     _ALLOWED_NEXT = {
-        None: {"RUN_START_INTENT", "STOP_INTENT"},
+        None: {"RUN_START_INTENT"},
         "RUN_START_INTENT": {"STOP_INTENT"},
         "STOP_INTENT": {"STOP_RETRY_INTENT", "STOP_JOB_DONE", "STOP_JOB_FAILED"},
         "STOP_RETRY_INTENT": {"STOP_RETRY_INTENT", "STOP_JOB_DONE", "STOP_JOB_FAILED"},
@@ -191,6 +191,19 @@ class StopRecoveryJournal:
                 raise ValueError("previous digest is invalid")
             if type(record["body"]) is not dict:
                 raise ValueError("body is invalid")
+            if sequence == 1:
+                body = record["body"]
+                if (
+                    record["event"] != "RUN_START_INTENT"
+                    or body.get("schema") != "frontier-tcb-run-start-intent-v1"
+                    or body.get("run_id") != self.run_id
+                    or body.get("unit_name") != f"frontier-run@{self.run_id}.service"
+                    or type(body.get("start_intent_sha256")) is not str
+                    or _SHA256_RE.fullmatch(body["start_intent_sha256"]) is None
+                    or type(body.get("controller_nonce")) is not str
+                    or _SHA256_RE.fullmatch(body["controller_nonce"]) is None
+                ):
+                    raise ValueError("first record is not a complete canonical RUN_START_INTENT")
             return JournalEntry(
                 sequence=sequence,
                 event=record["event"],
@@ -254,6 +267,16 @@ class StopRecoveryJournal:
             raise ValueError("WAL event must be a non-empty string")
         if not isinstance(body, Mapping):
             raise ValueError("WAL body must be a mapping")
+        if event == "RUN_START_INTENT" and (
+            body.get("schema") != "frontier-tcb-run-start-intent-v1"
+            or body.get("run_id") != self.run_id
+            or body.get("unit_name") != f"frontier-run@{self.run_id}.service"
+            or type(body.get("start_intent_sha256")) is not str
+            or _SHA256_RE.fullmatch(body["start_intent_sha256"]) is None
+            or type(body.get("controller_nonce")) is not str
+            or _SHA256_RE.fullmatch(body["controller_nonce"]) is None
+        ):
+            raise JournalIntegrityError("RUN_START_INTENT body is incomplete or non-canonical")
         head, entries = self.verify()
         previous_event = entries[-1].event if entries else None
         if event not in self._ALLOWED_NEXT.get(previous_event, set()):
