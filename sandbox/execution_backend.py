@@ -38,6 +38,7 @@ from sandbox.seccomp_policy import (
 )
 from sandbox.policy_manifest import build_policy_digest
 from sandbox.clone3_enrollment import launch_with_native_clone3
+from sandbox.worker_process_identity import open_worker_pidfd
 from sandbox.systemd_tcb_client import RemoteTcbRun, SystemdTcbClient
 from sandbox.run_envelope import CgroupDirectoryPin, classify_envelope_termination
 from sandbox.supervisor_ipc import SupervisorReportCodec
@@ -1010,6 +1011,54 @@ class SandboxExecutionBackend:
         poller = select.poll()
         poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
         return bool(poller.poll(0))
+
+    def _open_worker_identity(
+        self, bwrap_status_pid: int, cgroup_leaf: Path
+    ) -> tuple[int, dict[str, Any]]:
+        """Resolve Bubblewrap status PID and pin the actual application worker."""
+        worker_pidfd, worker_identity = open_worker_pidfd(
+            bwrap_status_pid, cgroup_leaf
+        )
+        try:
+            if self._pidfd_is_readable(worker_pidfd):
+                raise SandboxUnavailable(
+                    "actual worker exited before independent evidence collection"
+                )
+        except Exception as exc:
+            try:
+                os.close(worker_pidfd)
+            except OSError:
+                pass
+            if isinstance(exc, SandboxUnavailable):
+                raise
+            raise SandboxUnavailable(
+                "actual worker pidfd readiness could not be verified"
+            ) from exc
+        return worker_pidfd, worker_identity
+
+    def _collect_worker_os_evidence(
+        self,
+        worker_pidfd: int,
+        worker_identity: dict[str, Any],
+        cgroup_leaf: Path,
+        run_id: str,
+    ) -> dict[str, Any]:
+        """Collect evidence against the procfs PID bound to the pinned worker pidfd."""
+        procfs_pid = worker_identity.get("procfs_pid")
+        if type(procfs_pid) is not int or procfs_pid <= 1:
+            raise SandboxUnavailable("verified worker identity lacks a procfs PID")
+        evidence = self.evidence_collector.collect(
+            procfs_pid,
+            cgroup_leaf,
+            self.limits,
+            run_id,
+        )
+        if self._pidfd_is_readable(worker_pidfd):
+            raise SandboxUnavailable(
+                "actual worker exited during independent evidence collection"
+            )
+        evidence["worker_process_identity"] = dict(worker_identity)
+        return evidence
 
     @staticmethod
     def _current_process_start_time(pid: int) -> str | None:
@@ -2227,6 +2276,7 @@ class SandboxExecutionBackend:
         interpreter_fd: int | None = None,
         native_launcher_fd: int | None = None,
         process_pidfd: int | None = None,
+        worker_pidfd: int | None = None,
     ) -> dict[str, Any]:
         """Finalize one run exactly once and return supervisor-owned observations.
 
@@ -2243,6 +2293,7 @@ class SandboxExecutionBackend:
         tcb_attestation: dict[str, Any] | None = None
         tcb_verdict_status: str | None = None
         tcb_verdict_code: str | None = None
+        worker_pidfd_readable: bool | None = None
 
         if tcb_run is not None and self.tcb_client is not None:
             if cgroup_leaf is not None:
@@ -2461,6 +2512,24 @@ class SandboxExecutionBackend:
                     except Exception:
                         pass
 
+        if worker_pidfd is not None:
+            try:
+                worker_pidfd_readable = self._pidfd_is_readable(worker_pidfd)
+            except Exception:
+                worker_pidfd_readable = False
+            if not worker_pidfd_readable:
+                termination_verified = False
+                worker_pidfd_error = (
+                    "actual worker pidfd remains live or unreadable after "
+                    "run-envelope finalization"
+                )
+                cleanup_error = (
+                    f"{cleanup_error}; {worker_pidfd_error}"
+                    if cleanup_error else worker_pidfd_error
+                )
+                if cgroup_leaf is not None:
+                    orphan_cgroup_path = str(cgroup_leaf)
+
         # Close supervisor-owned descriptors after the worker has been stopped
         # (or marked as an orphan); tolerate a descriptor already closed earlier.
         for fd in {
@@ -2474,6 +2543,7 @@ class SandboxExecutionBackend:
                 worker_bootstrap_fd,
                 interpreter_fd,
                 native_launcher_fd,
+                worker_pidfd,
             )
             if item is not None
         }:
@@ -2534,6 +2604,7 @@ class SandboxExecutionBackend:
             "tcb_attestation": tcb_attestation,
             "tcb_verdict_status": tcb_verdict_status,
             "tcb_verdict_code": tcb_verdict_code,
+            "worker_pidfd_readable": worker_pidfd_readable,
         }
 
     def execute_artifacts(
@@ -2578,6 +2649,8 @@ class SandboxExecutionBackend:
         status_w: int | None = None
         process: subprocess.Popen[bytes] | None = None
         process_pidfd: int | None = None
+        worker_pidfd: int | None = None
+        worker_identity: dict[str, Any] | None = None
         selector: selectors.BaseSelector | None = None
         cleanup_done = False
         stdout = bytearray()
@@ -3026,10 +3099,14 @@ class SandboxExecutionBackend:
                         if child_pid and not evidence_attempted:
                             evidence_attempted = True
                             try:
-                                collected_evidence = self.evidence_collector.collect(
-                                    child_pid,
+                                assert cgroup_leaf is not None
+                                worker_pidfd, worker_identity = self._open_worker_identity(
+                                    child_pid, cgroup_leaf
+                                )
+                                collected_evidence = self._collect_worker_os_evidence(
+                                    worker_pidfd,
+                                    worker_identity,
                                     cgroup_leaf,
-                                    self.limits,
                                     run_id,
                                 )
                                 collected_evidence["seccomp_bpf_sha256"] = seccomp_hash
@@ -3091,6 +3168,7 @@ class SandboxExecutionBackend:
                 interpreter_fd=interpreter_fd,
                 native_launcher_fd=native_launcher_fd,
                 process_pidfd=process_pidfd,
+                worker_pidfd=worker_pidfd,
             )
             cleanup_done = True
             exit_code = cleanup_evidence["process_exit_code"]
@@ -3201,4 +3279,5 @@ class SandboxExecutionBackend:
                     interpreter_fd=interpreter_fd,
                     native_launcher_fd=native_launcher_fd,
                     process_pidfd=process_pidfd,
+                    worker_pidfd=worker_pidfd,
                 )
