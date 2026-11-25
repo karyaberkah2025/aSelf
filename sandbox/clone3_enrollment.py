@@ -154,6 +154,7 @@ class NativeEnrolledProcess:
         self._launcher_process = launcher_process
         self.pid = pid
         self.pidfd = pidfd
+        self.stdin = launcher_process.stdin
         self.stdout = launcher_process.stdout
         self.stderr = launcher_process.stderr
 
@@ -252,6 +253,7 @@ def launch_with_native_clone3(
     gid: int,
     keep_fds: Sequence[int],
     env: Mapping[str, str],
+    stdin=subprocess.DEVNULL,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
     launcher_fd: int | None = None,
@@ -298,7 +300,7 @@ def launch_with_native_clone3(
         process = subprocess.Popen(
             command,
             executable=(f"/proc/self/fd/{launcher_fd}" if launcher_fd is not None else None),
-            stdin=subprocess.DEVNULL,
+            stdin=stdin,
             start_new_session=start_new_session,
             stdout=stdout,
             stderr=stderr,

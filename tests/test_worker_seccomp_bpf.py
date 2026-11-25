@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import stat
+import struct
 import shutil
 import site
 import subprocess
@@ -182,8 +183,8 @@ def test_worker_workspace_does_not_contain_seccomp_policy_source(tmp_path):
     try:
         assert not (workspace / "_frontier_bootstrap.py").exists()
         assert not (workspace / "seccomp_policy.py").exists()
-        assert (workspace / "worker.py").is_file()
-        assert (workspace / "input.json").is_file()
+        assert not (workspace / "worker.py").exists()
+        assert not (workspace / "input.json").exists()
     finally:
         backend._remove_readonly_workspace(workspace)
 
@@ -203,6 +204,8 @@ def test_bwrap_mounts_worker_filter_from_reserved_fd_read_only(tmp_path):
         worker_bootstrap_fd=19,
         worker_bootstrap_sha256="b" * 64,
         worker_bootstrap_size=4096,
+        worker_payload_sha256="c" * 64,
+        worker_payload_size=1234,
     )
     data_indices = [i for i, token in enumerate(command) if token == "--ro-bind-data"]
     assert len(data_indices) == 2
@@ -224,9 +227,10 @@ def test_bwrap_mounts_worker_filter_from_reserved_fd_read_only(tmp_path):
         "/run/frontier/worker_bootstrap.py",
     ]
     assert "--preserve-fds" not in command
-    assert command[-4:] == [
+    assert command[-5:] == [
         "/workspace/worker.py",
-        "/workspace/input.json",
+        "c" * 64,
+        "1234",
         "a" * 64,
         "128",
     ]
@@ -496,19 +500,39 @@ def test_bwrap_bootstrap_installs_filter_before_first_payload_instruction(tmp_pa
             "/run/frontier/worker_bootstrap.py",
             "/workspace/worker.py",
             "/workspace/input.json",
+            hashlib.sha256(
+                struct.pack(">II", len(Store().get("worker-source", "source")["source"].encode()), 2)
+                + Store().get("worker-source", "source")["source"].encode()
+                + b"{}"
+            ).hexdigest(),
+            str(8 + len(Store().get("worker-source", "source")["source"].encode()) + 2),
             worker_digest,
             str(worker_size),
         ]
-        result = subprocess.run(
+        source_bytes = Store().get("worker-source", "source")["source"].encode()
+        payload_frame = struct.pack(">II", len(source_bytes), 2) + source_bytes + b"{}"
+        process = subprocess.Popen(
             args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             pass_fds=(worker_fd, bootstrap_fd),
-            capture_output=True,
-            text=True,
-            timeout=15,
         )
-        assert result.returncode == 0, result.stderr + result.stdout
-        assert "CGROUP_CONTROL_PLANE_UNREACHABLE" in result.stdout
-        assert "FIRST_PAYLOAD_FORK_BLOCKED" in result.stdout
+        try:
+            assert process.stdout is not None
+            ready = process.stdout.readline()
+            assert ready == b"FRONTIER_WORKER_WAITING_V1\\n", ready
+            assert process.poll() is None, "worker exited before supervisor released payload"
+            stdout_tail, stderr = process.communicate(payload_frame, timeout=15)
+            stdout = stdout_tail.decode("utf-8", "replace")
+            stderr_text = stderr.decode("utf-8", "replace")
+            assert process.returncode == 0, stderr_text + stdout
+            assert "CGROUP_CONTROL_PLANE_UNREACHABLE" in stdout
+            assert "FIRST_PAYLOAD_FORK_BLOCKED" in stdout
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=3)
     finally:
         os.close(worker_fd)
         os.close(bootstrap_fd)

@@ -21,6 +21,7 @@ import select
 import signal
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -59,6 +60,9 @@ _BWRAP_OPTION_PATTERN = re.compile(
 )
 
 _SANDBOX_PYTHON = "/usr/bin/python3"
+_WORKER_READY_MARKER = b"FRONTIER_WORKER_WAITING_V1\n"
+_MAX_WORKER_PAYLOAD_BYTES = 12 * 1024 * 1024
+_EXPECTED_WORKER_APPARMOR_LABEL = "frontier-ci-bwrap//&frontier-ci-bwrap-worker (enforce)"
 
 # Distinct option tokens emitted by SandboxExecutionBackend._bwrap_command().
 # This is a syntax-recognition contract, not a runtime behavior attestation.
@@ -716,6 +720,29 @@ class LinuxOSEvidenceCollector:
         normalized = "/" + expected.as_posix().lstrip("/")
         return normalized if normalized != "//" else "/"
 
+    @staticmethod
+    def _payload_gate_waiting(pid: int) -> bool:
+        read_syscall = {"x86_64": 0, "aarch64": 63, "riscv64": 63}.get(platform.machine())
+        if read_syscall is None:
+            return False
+        deadline = time.monotonic() + 0.75
+        path = Path(f"/proc/{pid}/syscall")
+        while time.monotonic() < deadline:
+            try:
+                fields = path.read_text(encoding="ascii").split()
+            except (OSError, UnicodeError):
+                return False
+            if len(fields) >= 2 and fields[0] != "running":
+                try:
+                    syscall_number = int(fields[0], 0)
+                    descriptor = int(fields[1], 0)
+                except ValueError:
+                    return False
+                if syscall_number == read_syscall and descriptor == 0:
+                    return True
+            time.sleep(0.005)
+        return False
+
     def collect(
         self,
         pid: int,
@@ -769,6 +796,13 @@ class LinuxOSEvidenceCollector:
             "cpu.max": (cgroup_leaf / "cpu.max").read_text().strip(),
         }
         credential_boundary = self._credential_boundary(status)
+        try:
+            apparmor_profile = Path(f"/proc/{pid}/attr/current").read_text(
+                encoding="ascii", errors="strict"
+            ).strip()
+        except (OSError, UnicodeError):
+            apparmor_profile = ""
+        payload_gate_waiting = self._payload_gate_waiting(pid)
         uid_fields = status.get("Uid", "").split()
         gid_fields = status.get("Gid", "").split()
         uid_dropped = (
@@ -791,6 +825,8 @@ class LinuxOSEvidenceCollector:
                 status.get("Seccomp_filters", "0").isdigit()
                 and int(status["Seccomp_filters"]) >= 2
             ),
+            "apparmor_profile_enforced": apparmor_profile == _EXPECTED_WORKER_APPARMOR_LABEL,
+            "payload_gate_waiting": payload_gate_waiting,
             "no_supplementary_groups": credential_boundary["no_supplementary_groups"],
             "all_capabilities_dropped": credential_boundary["all_capabilities_dropped"],
             "workspace_mount_readonly": mount_ro,
@@ -814,6 +850,8 @@ class LinuxOSEvidenceCollector:
             "no_new_privs": status.get("NoNewPrivs"),
             "seccomp_mode": status.get("Seccomp"),
             "seccomp_filters": status.get("Seccomp_filters"),
+            "apparmor_profile": apparmor_profile,
+            "payload_gate_waiting": payload_gate_waiting,
             "cap_eff": status.get("CapEff"),
             "capability_sets": credential_boundary["capability_sets"],
             "supplementary_groups": credential_boundary["supplementary_groups"],
@@ -846,6 +884,8 @@ _WORKER_EVIDENCE_CHECKS = frozenset({
     "worker_gid_non_root",
     "no_new_privs",
     "seccomp_filter_active",
+    "apparmor_profile_enforced",
+    "payload_gate_waiting",
     "seccomp_filter_layers_at_least_two",
     "no_supplementary_groups",
     "all_capabilities_dropped",
@@ -2117,8 +2157,8 @@ class SandboxExecutionBackend:
                 raise ValueError("preallocated workspace must be an empty real directory")
             workspace.chmod(0o700)
         try:
-            self._write_file(workspace / "worker.py", source_bytes)
-            self._write_file(workspace / "input.json", input_bytes)
+            # Empty read-only mountpoint: source and input stay supervisor-owned
+            # until independent kernel evidence passes and the payload pipe opens.
             workspace.chmod(0o555)
             return workspace
         except Exception:
@@ -2160,6 +2200,8 @@ class SandboxExecutionBackend:
         worker_bootstrap_fd: int | None = None,
         worker_bootstrap_sha256: str | None = None,
         worker_bootstrap_size: int | None = None,
+        worker_payload_sha256: str | None = None,
+        worker_payload_size: int | None = None,
     ) -> list[str]:
         if not self.bwrap:
             raise SandboxUnavailable("bubblewrap is unavailable")
@@ -2278,6 +2320,15 @@ class SandboxExecutionBackend:
                 ]
             )
         else:
+            if (
+                type(worker_payload_sha256) is not str
+                or len(worker_payload_sha256) != 64
+                or any(ch not in "0123456789abcdef" for ch in worker_payload_sha256)
+                or type(worker_payload_size) is not int
+                or worker_payload_size < 9
+                or worker_payload_size > _MAX_WORKER_PAYLOAD_BYTES
+            ):
+                raise SandboxUnavailable("one-shot worker payload digest and bounded size are required")
             command.extend(
                 [
                     "--",
@@ -2287,7 +2338,8 @@ class SandboxExecutionBackend:
                     "-B",
                     "/run/frontier/worker_bootstrap.py",
                     "/workspace/worker.py",
-                    "/workspace/input.json",
+                    worker_payload_sha256,
+                    str(worker_payload_size),
                     worker_seccomp_sha256,
                     str(worker_seccomp_size),
                 ]
@@ -2569,7 +2621,7 @@ class SandboxExecutionBackend:
                 except OSError:
                     pass
 
-            for stream_name in ("stdout", "stderr"):
+            for stream_name in ("stdin", "stdout", "stderr"):
                 try:
                     stream = getattr(process, stream_name)
                 except Exception:
@@ -2739,8 +2791,15 @@ class SandboxExecutionBackend:
         try:
             if self.tcb_client is None:
                 cgroup_leaf = self.cgroup.create(run_id, self.limits)
+                worker_source_bytes, worker_input_bytes = self._load_worker_payload(
+                    source_artifact_id, input_artifact_id
+                )
                 workspace = self._prepare_workspace(
-                    source_artifact_id, input_artifact_id, run_id
+                    source_artifact_id,
+                    input_artifact_id,
+                    run_id,
+                    source_bytes=worker_source_bytes,
+                    input_bytes=worker_input_bytes,
                 )
             else:
                 # Read immutable artifact bytes before enrollment, seal their
@@ -2759,6 +2818,17 @@ class SandboxExecutionBackend:
                 workspace.chmod(0o700)
             if self.tcb_client is not None and workspace is not None:
                 self._write_workspace_owner_marker(workspace, run_id)
+            if worker_source_bytes is None or worker_input_bytes is None:
+                raise SandboxUnavailable("worker payload bytes are unavailable before enrollment")
+            payload_frame = (
+                struct.pack(">II", len(worker_source_bytes), len(worker_input_bytes))
+                + worker_source_bytes
+                + worker_input_bytes
+            )
+            if len(payload_frame) > _MAX_WORKER_PAYLOAD_BYTES:
+                raise SandboxUnavailable("worker payload frame exceeds the bounded admission limit")
+            payload_frame_sha256 = hashlib.sha256(payload_frame).hexdigest()
+            payload_frame_size = len(payload_frame)
             worker_seccomp_fd, worker_seccomp_hash, worker_seccomp_rules = build_worker_filter_fd()
             seccomp_fd, seccomp_hash, installed_rules = build_bwrap_filter_fd()
             worker_seccomp_fd, seccomp_fd = self._reserve_worker_seccomp_fd(
@@ -2796,6 +2866,8 @@ class SandboxExecutionBackend:
                 worker_bootstrap_fd=worker_bootstrap_fd,
                 worker_bootstrap_sha256=worker_bootstrap_hash,
                 worker_bootstrap_size=worker_bootstrap_size,
+                worker_payload_sha256=payload_frame_sha256,
+                worker_payload_size=payload_frame_size,
             )
             python_path = Path(_SANDBOX_PYTHON).resolve(strict=True)
             interpreter_fd, interpreter_hash, _interpreter_size = (
@@ -2910,7 +2982,8 @@ class SandboxExecutionBackend:
                     "-B",
                     "/run/frontier/worker_bootstrap.py",
                     "/workspace/worker.py",
-                    "/workspace/input.json",
+                    payload_frame_sha256,
+                    str(payload_frame_size),
                     worker_seccomp_hash,
                     str(worker_seccomp_size),
                 ],
@@ -2925,6 +2998,8 @@ class SandboxExecutionBackend:
                 "gid": 65534,
                 "seccomp_bwrap_sha256": seccomp_hash,
                 "seccomp_worker_sha256": worker_seccomp_hash,
+                "worker_payload_frame_sha256": payload_frame_sha256,
+                "worker_payload_frame_size": payload_frame_size,
                 "seccomp_filter_mode": "SECCOMP_MODE_FILTER",
                 "seccomp_layers": ["bubblewrap-base", "worker-lockdown"],
                 "no_new_privs": True,
@@ -2963,12 +3038,13 @@ class SandboxExecutionBackend:
                     "cgroup_controller_readback": "VERIFIED_AT_CREATE",
                     "rlimit_readback": "VERIFIED_BEFORE_EXEC",
                     "no_new_privs_and_seccomp": "INSTALL_REQUIRED_BEFORE_PAYLOAD",
-                    "apparmor": "UNVERIFIED",
+                    "apparmor": "REQUIRED_AND_CHECKED_AT_ADMISSION",
                     "cgroup_bpf": "UNVERIFIED",
                 },
                 # These enforcement inputs are not yet read back from a live,
                 # independently controlled host policy observer.
-                "apparmor_profile": "UNVERIFIED",
+                "apparmor_profile": _EXPECTED_WORKER_APPARMOR_LABEL,
+                "payload_gate": "SUPERVISOR_RELEASES_AFTER_LIVE_KERNEL_EVIDENCE",
                 "cgroup_bpf_policy_sha256": "UNVERIFIED",
                 "helper_sha256": helper_hash,
                 "worker_bootstrap_sha256": worker_bootstrap_hash,
@@ -2993,6 +3069,13 @@ class SandboxExecutionBackend:
                 )
                 from sandbox.payload_binding import inspect_sealed_payload_fd
                 verified_payload = inspect_sealed_payload_fd(payload_fd, payload_binding)
+                verified_frame = (
+                    struct.pack(">II", len(verified_payload["source"]), len(verified_payload["input"]))
+                    + verified_payload["source"]
+                    + verified_payload["input"]
+                )
+                if verified_frame != payload_frame:
+                    raise SandboxUnavailable("sealed TCB payload differs from supervisor-held admission frame")
                 if tcb_run.identity.payload_digest != verified_payload["payload_digest"]:
                     raise SandboxUnavailable(
                         "TCB enrollment payload digest differs from the sealed artifact bundle"
@@ -3079,13 +3162,14 @@ class SandboxExecutionBackend:
                     gid=os.getgid(),
                     keep_fds=inherited_fds,
                     env=launch_env,
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
             else:
                 process = subprocess.Popen(
                     helper_command,
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     pass_fds=inherited_fds,
@@ -3093,9 +3177,9 @@ class SandboxExecutionBackend:
                     start_new_session=True,
                     env=launch_env,
                 )
-            # Strict clone3 returns the worker pidfd atomically. Generic mode
-            # opens a pidfd for its direct helper. Neither path uses poll() to
-            # observe process exit before the finalizer seals evidence.
+            # clone3 pins the trusted helper; the actual application worker
+            # is separately pinned from Bubblewrap's status and live PID tree.
+            # Neither path reaps a process before evidence is sealed.
             process_pidfd = getattr(process, "pidfd", None)
             if process_pidfd is None:
                 if not hasattr(os, "pidfd_open"):
@@ -3105,7 +3189,8 @@ class SandboxExecutionBackend:
             status_w = None
 
             assert (
-                process.stdout is not None
+                process.stdin is not None
+                and process.stdout is not None
                 and process.stderr is not None
                 and status_r is not None
             )
@@ -3119,9 +3204,12 @@ class SandboxExecutionBackend:
             selector.register(status_r, selectors.EVENT_READ, "status")
             child_pid: int | None = None
             evidence_attempted = False
+            worker_gate_ready = False
+            worker_ready_buffer = bytearray()
+            payload_released = False
             open_streams = {"stdout", "stderr", "status"}
             evidence_deadline = time.monotonic() + min(
-                2.0, self.limits.wall_time_seconds
+                3.0, self.limits.wall_time_seconds
             )
 
             while open_streams or not self._pidfd_is_readable(process_pidfd):
@@ -3151,10 +3239,22 @@ class SandboxExecutionBackend:
                         open_streams.discard(source)
                         continue
                     if source == "stdout":
-                        stdout.extend(block)
-                        if len(stdout) > self.limits.output_max_bytes_per_stream:
-                            output_limit_exceeded = True
-                            break
+                        if not worker_gate_ready:
+                            worker_ready_buffer.extend(block)
+                            current = bytes(worker_ready_buffer)
+                            if current == _WORKER_READY_MARKER:
+                                worker_gate_ready = True
+                                worker_ready_buffer.clear()
+                            elif not _WORKER_READY_MARKER.startswith(current):
+                                evidence_policy_violation = (
+                                    "worker emitted stdout before the fixed admission-ready marker"
+                                )
+                                break
+                        else:
+                            stdout.extend(block)
+                            if len(stdout) > self.limits.output_max_bytes_per_stream:
+                                output_limit_exceeded = True
+                                break
                     elif source == "stderr":
                         stderr.extend(block)
                         if len(stderr) > self.limits.output_max_bytes_per_stream:
@@ -3165,49 +3265,59 @@ class SandboxExecutionBackend:
                         child_pid, _ = self._parse_cgroup_status_lines(
                             bytes(status_buffer)
                         )
-                        if child_pid and not evidence_attempted:
-                            evidence_attempted = True
-                            try:
-                                assert cgroup_leaf is not None
-                                worker_pidfd, worker_identity = self._open_worker_identity(
-                                    child_pid, cgroup_leaf
-                                )
-                                collected_evidence = self._collect_worker_os_evidence(
-                                    worker_pidfd,
-                                    worker_identity,
-                                    cgroup_leaf,
-                                    run_id,
-                                )
-                                collected_evidence["seccomp_bpf_sha256"] = seccomp_hash
-                                collected_evidence["seccomp_denied_syscalls"] = list(
-                                    installed_rules
-                                )
-                                collected_evidence["worker_seccomp_bpf_sha256"] = worker_seccomp_hash
-                                collected_evidence["worker_seccomp_denied_syscalls"] = list(
-                                    worker_seccomp_rules
-                                )
-                                collected_evidence["policy_manifest"] = policy_manifest
-                                collected_evidence["policy_digest"] = policy_digest
-                                os_evidence_id = self.store.put(
-                                    "sandbox-os-evidence",
-                                    canonicalize_to_bytes(collected_evidence),
-                                )
-                                if not _worker_os_evidence_complete(collected_evidence):
-                                    evidence_policy_violation = (
-                                        "worker OS evidence is incomplete or violates "
-                                        "the credential/confinement contract"
-                                    )
-                                    break
-                            except Exception as exc:
-                                collected_evidence = {
-                                    "collection_status": "COLLECTION_FAILED",
-                                    "reason": f"{type(exc).__name__}: {exc}",
-                                    "trust_status": "UNAUTHENTICATED",
-                                }
-                                evidence_policy_violation = (
-                                    "worker OS evidence collection failed"
-                                )
-                                break
+                if (
+                    child_pid is not None
+                    and worker_gate_ready
+                    and not evidence_attempted
+                    and evidence_policy_violation is None
+                ):
+                    evidence_attempted = True
+                    try:
+                        assert cgroup_leaf is not None
+                        worker_pidfd, worker_identity = self._open_worker_identity(
+                            child_pid, cgroup_leaf
+                        )
+                        collected_evidence = self._collect_worker_os_evidence(
+                            worker_pidfd,
+                            worker_identity,
+                            cgroup_leaf,
+                            run_id,
+                        )
+                        collected_evidence["seccomp_bpf_sha256"] = seccomp_hash
+                        collected_evidence["seccomp_denied_syscalls"] = list(installed_rules)
+                        collected_evidence["worker_seccomp_bpf_sha256"] = worker_seccomp_hash
+                        collected_evidence["worker_seccomp_denied_syscalls"] = list(
+                            worker_seccomp_rules
+                        )
+                        collected_evidence["policy_manifest"] = policy_manifest
+                        collected_evidence["policy_digest"] = policy_digest
+                        os_evidence_id = self.store.put(
+                            "sandbox-os-evidence",
+                            canonicalize_to_bytes(collected_evidence),
+                        )
+                        if not _worker_os_evidence_complete(collected_evidence):
+                            raise SandboxUnavailable(
+                                "worker OS evidence is incomplete or fails the "
+                                "AppArmor/seccomp/credential/pre-payload contract"
+                            )
+                        if process.stdin is None or process.stdin.closed:
+                            raise SandboxUnavailable("supervisor payload-only channel is unavailable")
+                        written = process.stdin.write(payload_frame)
+                        if written != len(payload_frame):
+                            raise OSError("short write on supervisor payload-only channel")
+                        process.stdin.flush()
+                        process.stdin.close()
+                        payload_released = True
+                    except Exception as exc:
+                        collected_evidence = {
+                            "collection_status": "COLLECTION_FAILED",
+                            "reason": f"{type(exc).__name__}: {exc}",
+                            "trust_status": "UNAUTHENTICATED",
+                        }
+                        evidence_policy_violation = (
+                            "worker admission denied; payload bytes were not released: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
                 if timed_out or output_limit_exceeded or evidence_policy_violation:
                     break
                 if self._pidfd_is_readable(process_pidfd) and not selector.get_map():
@@ -3217,8 +3327,10 @@ class SandboxExecutionBackend:
             selector = None
             if not evidence_attempted and evidence_policy_violation is None:
                 evidence_policy_violation = (
-                    "trusted worker identity observation was not received"
+                    "worker readiness and Bubblewrap status identity were not both observed"
                 )
+            if evidence_attempted and not payload_released and evidence_policy_violation is None:
+                evidence_policy_violation = "payload channel was not released after admission"
 
             # One finalizer owns resource sampling, cgroup.kill, populated=0
             # verification, conditional cgroup removal, descriptor closure and workspace handling.

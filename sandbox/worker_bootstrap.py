@@ -6,7 +6,9 @@ import errno
 import hashlib
 import json
 import os
+import struct
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -103,6 +105,68 @@ def _install_worker_filter_from_fd(
         )
 
 
+def _read_exact(fd: int, size: int) -> bytes:
+    if type(fd) is not int or fd < 0 or type(size) is not int or size < 0:
+        raise ValueError("payload read descriptor/size is invalid")
+    result = bytearray()
+    while len(result) < size:
+        block = os.read(fd, min(65536, size - len(result)))
+        if not block:
+            raise RuntimeError(
+                "supervisor closed payload channel before the complete frame arrived"
+            )
+        result.extend(block)
+    return bytes(result)
+
+
+def _read_payload_frame(
+    fd: int,
+    *,
+    expected_sha256: str,
+    expected_size: int,
+) -> tuple[bytes, bytes]:
+    """Read one bounded payload-only frame after external admission."""
+    if (
+        type(expected_sha256) is not str
+        or len(expected_sha256) != 64
+        or any(ch not in "0123456789abcdef" for ch in expected_sha256)
+        or type(expected_size) is not int
+        or expected_size < 9
+        or expected_size > 12 * 1024 * 1024
+    ):
+        raise ValueError("expected payload digest/size is malformed or exceeds the limit")
+    raw = _read_exact(fd, expected_size)
+    if os.read(fd, 1):
+        raise RuntimeError("payload channel contained bytes beyond the one-shot frame")
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise RuntimeError("payload frame digest differs from supervisor pin")
+    source_size, input_size = struct.unpack(">II", raw[:8])
+    if (
+        source_size <= 0
+        or source_size > 1024 * 1024
+        or input_size > 10 * 1024 * 1024
+        or source_size + input_size + 8 != len(raw)
+    ):
+        raise RuntimeError("payload frame lengths are invalid")
+    return raw[8 : 8 + source_size], raw[8 + source_size :]
+
+
+def _write_payload_file(path: Path, content: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags, 0o400)
+    try:
+        os.fchmod(fd, 0o400)
+        view = memoryview(content)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write while materializing admitted payload")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _close_inherited_fds() -> tuple[int, ...]:
     """Close every descriptor above stdio before untrusted code runs.
 
@@ -149,7 +213,7 @@ _EXPECTED_WORKER_LABEL = "frontier-ci-bwrap//&frontier-ci-bwrap-worker (enforce)
 
 def _ensure_worker_profile_stacked() -> None:
     """Require an explicit kernel stack transition before bootstrap or payload work."""
-    if len(sys.argv) == 6 and sys.argv[-1] == _STACKED_MARKER:
+    if len(sys.argv) == 7 and sys.argv[-1] == _STACKED_MARKER:
         label = Path("/proc/self/attr/current").read_text(encoding="ascii").strip()
         if label != _EXPECTED_WORKER_LABEL:
             raise RuntimeError(
@@ -157,9 +221,9 @@ def _ensure_worker_profile_stacked() -> None:
                 + repr(label)
             )
         return
-    if len(sys.argv) != 5:
+    if len(sys.argv) != 6:
         raise SystemExit(
-            "bootstrap expects worker.py, input.json, worker BPF SHA-256 and size"
+            "bootstrap expects worker.py, payload SHA-256/size and worker BPF SHA-256/size"
         )
     try:
         library = ctypes.CDLL("libapparmor.so.1", use_errno=True)
@@ -195,38 +259,58 @@ def _ensure_worker_profile_stacked() -> None:
 
 def main() -> int:
     _ensure_worker_profile_stacked()
-    if len(sys.argv) != 6 or sys.argv[-1] != _STACKED_MARKER:
+    if len(sys.argv) != 7 or sys.argv[-1] != _STACKED_MARKER:
         raise SystemExit("worker bootstrap stack-transition marker is missing")
-    worker_path = Path(sys.argv[1])
-    input_path = Path(sys.argv[2])
-    expected_sha256 = sys.argv[3]
+    worker_name = Path(sys.argv[1]).name
+    if worker_name != "worker.py":
+        raise SystemExit("worker payload entrypoint name is invalid")
+    expected_payload_sha256 = sys.argv[2]
     try:
-        expected_size = int(sys.argv[4], 10)
+        expected_payload_size = int(sys.argv[3], 10)
+        expected_bpf_size = int(sys.argv[5], 10)
     except ValueError as exc:
-        raise SystemExit("worker BPF size argument is invalid") from exc
+        raise SystemExit("worker payload/BPF size argument is invalid") from exc
+    expected_bpf_sha256 = sys.argv[4]
 
-    # The bootstrap itself is supplied from a root-owned, digest-checked FD by
-    # the trusted supervisor. Bubblewrap materializes the sealed BPF as a
-    # read-only file. Verify its complete size and digest before prctl; a zero
-    # length/partial copy must never become an empty/default policy.
+    # Verify the root-owned, digest-pinned worker filter before advertising
+    # readiness. The untrusted source and input are not mounted in the worker.
     with Path("/run/frontier/worker-seccomp.bpf").open("rb") as filter_file:
         _install_worker_filter_from_fd(
             filter_file.fileno(),
-            expected_sha256=expected_sha256,
-            expected_size=expected_size,
+            expected_sha256=expected_bpf_sha256,
+            expected_size=expected_bpf_size,
         )
 
-    # The workspace is read-only and contains only the worker entrypoint and
-    # immutable input; expose it for intentional sibling imports without
-    # re-enabling site packages or environment-derived import paths.
-    sys.path.insert(0, str(worker_path.resolve().parent))
+    # This marker is emitted only after AppArmor stacking and kernel lockdown.
+    # The worker then blocks on a one-way payload pipe until the supervisor
+    # independently verifies the live process and releases source/input bytes.
+    os.write(1, b"FRONTIER_WORKER_WAITING_V1\n")
+    source_bytes, input_bytes = _read_payload_frame(
+        0,
+        expected_sha256=expected_payload_sha256,
+        expected_size=expected_payload_size,
+    )
 
-    raw_input = input_path.read_bytes()
-    frontier_input = json.loads(raw_input.decode("utf-8", "strict"))
-    source = worker_path.read_text(encoding="utf-8", errors="strict")
-    # Compile the only worker source after the filter is active. The worker
-    # intentionally runs in this interpreter's address space; this bootstrap
-    # is not a memory-isolation boundary and must never retain secrets.
+    # Close the one-shot supervisor channel before user code starts. User code
+    # sees ordinary EOF on stdin, never a reusable control or credential FD.
+    os.close(0)
+    null_fd = os.open("/dev/null", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    if null_fd != 0:
+        os.dup2(null_fd, 0)
+        os.close(null_fd)
+
+    source = source_bytes.decode("utf-8", "strict")
+    frontier_input = json.loads(input_bytes.decode("utf-8", "strict"))
+    payload_dir = Path(tempfile.mkdtemp(prefix="frontier-payload-", dir="/tmp"))
+    worker_path = payload_dir / worker_name
+    input_path = payload_dir / "input.json"
+    _write_payload_file(worker_path, source_bytes)
+    _write_payload_file(input_path, input_bytes)
+    os.chmod(payload_dir, 0o500)
+    sys.path.insert(0, str(payload_dir))
+
+    # This bootstrap is not a memory-isolation boundary. It passes no
+    # supervisor token, nonce, signing key, or general control channel.
     payload_code = compile(source, str(worker_path), "exec")
     payload_namespace = {
         "__name__": "__main__",
@@ -234,9 +318,9 @@ def main() -> int:
         "FRONTIER_INPUT": frontier_input,
         "FRONTIER_INPUT_PATH": str(input_path),
     }
-    # Drop redundant local references before handing control to untrusted code.
-    del raw_input, frontier_input, source, worker_path, input_path
-    del expected_sha256, expected_size
+    del source_bytes, input_bytes, source, frontier_input
+    del expected_payload_sha256, expected_payload_size, expected_bpf_sha256, expected_bpf_size
+    del worker_name, payload_dir, worker_path, input_path
     _close_inherited_fds()
     exec(payload_code, payload_namespace, payload_namespace)
     return 0
