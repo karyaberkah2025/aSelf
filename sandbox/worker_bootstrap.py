@@ -216,13 +216,26 @@ def _assert_only_stdio_open() -> None:
         names = os.listdir("/proc/self/fd")
     except OSError as exc:
         raise RuntimeError("cannot verify worker descriptor allowlist") from exc
-    extra = sorted(
-        int(name)
-        for name in names
-        if name.isascii() and name.isdecimal() and int(name) > 2
-    )
+    extra: list[int] = []
+    for name in names:
+        if not name.isascii() or not name.isdecimal():
+            continue
+        fd = int(name)
+        if fd <= 2:
+            continue
+        try:
+            os.fstat(fd)
+        except OSError as exc:
+            # /proc/self/fd can include the short-lived descriptor used by
+            # listdir(); it is already closed when listdir returns.
+            if exc.errno == errno.EBADF:
+                continue
+            raise RuntimeError(
+                f"cannot verify inherited worker descriptor {fd}: {exc}"
+            ) from exc
+        extra.append(fd)
     if extra:
-        raise RuntimeError(f"worker inherited unexpected descriptors before admission: {extra}")
+        raise RuntimeError(f"worker inherited unexpected descriptors before admission: {sorted(extra)}")
 
 
 def _verify_payload_channel(fd: int) -> None:
