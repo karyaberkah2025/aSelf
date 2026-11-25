@@ -153,3 +153,11 @@ The latest incremental work closes additional descriptor ownership gaps:
 
 A focused local Python harness returned `FOCUSED_RESOURCE_CLOSE_HARNESS=PASS` for late-close/reused-FD and multi-resource close ordering. This was a standalone semantic harness, not the repository pytest suite.
 
+
+
+## systemd255 ExecStopPost witness research
+
+`docs/SYSTEMD_EXEC_STOP_POST_WITNESS_RESEARCH_2026-11-25.md` records a candidate for the crash window after Stop job completion but before post-stop property snapshot. Official systemd255 docs expose `INVOCATION_ID`, `SERVICE_RESULT`, `EXIT_CODE`, and `EXIT_STATUS` to `ExecStopPost=` and state that the command is invoked after stop and for partial-start failures. The docs do not establish equivalence with every post-stop property/cleanup predicate currently required by the evaluator. Accordingly, this is supplemental research only, not an implementation or a pass condition. Qwen/Claude are asked to attack the trust boundary and positive/negative test matrix before any source integration.
+
+Sources: https://www.freedesktop.org/software/systemd/man/255/systemd.exec.html and https://www.freedesktop.org/software/systemd/man/255/systemd.service.html
+
