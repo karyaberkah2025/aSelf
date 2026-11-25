@@ -486,6 +486,7 @@ def test_bwrap_bootstrap_installs_filter_before_first_payload_instruction(tmp_pa
             "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
             "--proc", "/proc",
             "--dev", "/dev",
+            "--tmpfs", "/tmp",
             "--dir", "/workspace",
             "--ro-bind", str(workspace), "/workspace",
             "--dir", "/run",

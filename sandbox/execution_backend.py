@@ -1171,7 +1171,6 @@ class SandboxExecutionBackend:
         evidence["worker_process_identity"] = dict(worker_identity)
         return evidence
 
-    @staticmethod
     def _release_payload_after_admission(
         self,
         process: subprocess.Popen[bytes],
