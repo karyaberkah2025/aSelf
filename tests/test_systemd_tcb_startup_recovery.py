@@ -44,6 +44,38 @@ def _controller(tmp_path: Path, *, invocation: str, control_group: str):
     return controller, root, unit, calls
 
 
+
+def test_stop_oom_provenance_reuses_anchored_snapshot_on_retry():
+    entry = SimpleNamespace(
+        event="STOP_INTENT",
+        body={"oom_kill_count_before": 7},
+    )
+    assert SystemdTcbController._stop_oom_kill_count_before((entry,), 12) == 7
+
+
+def test_stop_oom_provenance_accepts_explicit_unavailable_snapshot():
+    entry = SimpleNamespace(
+        event="STOP_INTENT",
+        body={"oom_kill_count_before": None},
+    )
+    assert SystemdTcbController._stop_oom_kill_count_before((entry,), 12) is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"oom_kill_count_before": True},
+        {"oom_kill_count_before": -1},
+        {"oom_kill_count_before": "7"},
+    ],
+)
+def test_stop_oom_provenance_rejects_missing_or_malformed_snapshot(body):
+    entry = SimpleNamespace(event="STOP_INTENT", body=body)
+    with pytest.raises(TcbBlocked, match="pre-stop OOM counter"):
+        SystemdTcbController._stop_oom_kill_count_before((entry,), 12)
+
+
 def test_startup_recovery_quarantines_missing_enrollment_record_without_stopping(tmp_path):
     run_id = "run-" + "a" * 24
     unit = f"frontier-run@{run_id}.service"
