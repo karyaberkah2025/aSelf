@@ -288,7 +288,7 @@ def test_finalizer_fails_closed_on_controller_stop_failure():
 
 def test_blank_invocation_id_requires_complete_anchored_stop_proof():
     item = identity()
-    baseline = observation(item)
+    baseline = replace(observation(item), invocation_id_current="")
     assert baseline.invocation_id_current == ""
     verdict = evaluate_run_envelope(item, baseline)
     assert "invocation_id_current_matches" not in verdict.reasons

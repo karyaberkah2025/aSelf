@@ -448,7 +448,7 @@ def test_stop_job_from_different_systemd_bus_owner_is_rejected(tmp_path):
     job["sender"] = ":9.999"
     with pytest.raises(
         JournalIntegrityError,
-        match="Stop job sender differs from the anchored StartUnit systemd owner",
+        match="STOP_JOB_DONE sender differs from the anchored StartUnit systemd owner",
     ):
         j.append("STOP_JOB_DONE", job)
     assert j.verify()[0].sequence == 3

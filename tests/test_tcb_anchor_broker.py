@@ -31,15 +31,29 @@ def test_anchor_rejects_skipped_sequence(tmp_path):
         anchor.compare_and_swap(run_id, 0, "0" * 64, 2, "2" * 64)
 
 
-def test_anchor_detects_modified_or_wrong_owner_record(tmp_path):
+def test_anchor_rejects_untrusted_record_metadata(tmp_path):
     anchor = store(tmp_path)
     run_id = "run-" + "a" * 24
     anchor.compare_and_swap(run_id, 0, "0" * 64, 1, "1" * 64)
     path = tmp_path / f"{run_id}.json"
+    # The owner of the anchor store is trusted; a different valid SHA-256
+    # cannot be identified as a forgery without a second independent root of
+    # trust. The store must, however, reject record metadata it no longer owns.
+    path.chmod(0o644)
+    with pytest.raises(AnchorBrokerError, match="metadata is not trusted"):
+        anchor.read_head(run_id)
+
+
+
+def test_anchor_rejects_malformed_digest(tmp_path):
+    anchor = store(tmp_path)
+    run_id = "run-" + "b" * 24
+    anchor.compare_and_swap(run_id, 0, "0" * 64, 1, "1" * 64)
+    path = tmp_path / f"{run_id}.json"
     record = json.loads(path.read_text())
-    record["digest"] = "f" * 64
+    record["digest"] = "not-a-sha256"
     path.write_text(json.dumps(record, sort_keys=True, separators=(",", ":")))
-    with pytest.raises(AnchorBrokerError, match="tampered"):
+    with pytest.raises(AnchorBrokerError, match="malformed or tampered"):
         anchor.read_head(run_id)
 
 

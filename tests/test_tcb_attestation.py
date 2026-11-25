@@ -222,7 +222,7 @@ def test_evaluator_requires_both_authenticated_enrollment_and_observation():
         expected_key_id=KEY_ID,
     )
     assert rejected.status == "INCOMPLETE"
-    assert rejected.code == "ERR_RUN_ENVELOPE_NOT_CLOSED"
+    assert rejected.code == "ERR_TCB_ATTESTATION_INVALID"
 
 
 def test_evaluator_rejects_invalid_tcb_observation_mac():

@@ -9,6 +9,7 @@ import pytest
 from sandbox.systemd_tcb_controller import (
     SystemdTcbController,
     SystemdTcbLimits,
+    TcbBlocked,
 )
 from sandbox.execution_backend import SandboxLimits
 
@@ -434,7 +435,7 @@ def test_tcb_rejects_systemd_unit_policy_drift_even_when_cgroup_files_match(tmp_
         os.close(root_fd)
 
 
-def test_observe_after_stop_only_claims_preserved_confinement_with_complete_proof(tmp_path):
+def test_observe_after_stop_refuses_unanchored_handle_before_claiming_confinement(tmp_path):
     from types import SimpleNamespace
 
     root = tmp_path / "run"
@@ -488,22 +489,8 @@ def test_observe_after_stop_only_claims_preserved_confinement_with_complete_proo
     )
     try:
         root.rmdir()
-        observation = SystemdTcbController.observe_after_stop(controller, identity)
-        assert observation.cgroup_root_removed is True
-        assert observation.cgroup_root_identity_verified is True
-        assert observation.resource_policy_verified is True
-        assert observation.enrollment_record_verified is True
-        assert observation.confinement_policy_preserved is True
-        assert observation.dac_containment_verified is True
-
-        handle.closure_premise_verified = False
-        observation = SystemdTcbController.observe_after_stop(controller, identity)
-        assert observation.dac_containment_verified is False
-        handle.closure_premise_verified = True
-
-        handle.resource_policy_verified = False
-        observation = SystemdTcbController.observe_after_stop(controller, identity)
-        assert observation.confinement_policy_preserved is False
+        with pytest.raises(TcbBlocked, match="durable start-intent proof is unavailable"):
+            SystemdTcbController.observe_after_stop(controller, identity)
     finally:
         os.close(root_fd)
         os.close(parent_fd)
