@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import struct
 import threading
 
 import pytest
@@ -178,3 +180,65 @@ def test_anchor_peer_rejects_wrong_uid_gid_or_cgroup(tmp_path, monkeypatch, uid,
         store=store(tmp_path),
     )
     assert broker._peer_is_authorized(321, 1001, 1002) == (False, None)
+
+def test_anchor_broker_parses_exact_per_message_credentials():
+    if not hasattr(socket, "SCM_CREDENTIALS"):
+        pytest.skip("Linux SCM_CREDENTIALS is required")
+    credentials = struct.pack("3i", 321, 1001, 1002)
+    assert AnchorBroker._message_credentials([
+        (socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials)
+    ]) == (321, 1001, 1002)
+    assert AnchorBroker._message_credentials([]) is None
+    assert AnchorBroker._message_credentials([
+        (socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials),
+        (socket.SOL_SOCKET, socket.SCM_CREDENTIALS, credentials),
+    ]) is None
+    assert AnchorBroker._message_credentials([
+        (socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", 7))
+    ]) is None
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "fork") or not hasattr(socket, "SO_PASSCRED")
+    or not hasattr(socket, "SCM_CREDENTIALS"),
+    reason="Linux per-message UNIX socket credentials required",
+)
+def test_anchor_broker_rejects_connected_socket_passed_to_another_process(tmp_path):
+    broker = AnchorBroker(
+        {
+            "tcb_uid": os.getuid(),
+            "tcb_gid": os.getgid(),
+            "tcb_cgroup": "/system.slice/frontier-tcb.service",
+        },
+        store=store(tmp_path),
+    )
+    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            server.close()
+            client.send(json.dumps({
+                "op": "read",
+                "run_id": "run-" + "a" * 24,
+            }).encode("utf-8"))
+            response = json.loads(client.recv(4096).decode("utf-8"))
+            os._exit(0 if response.get("error") == "MESSAGE_SENDER_IDENTITY_MISMATCH" else 1)
+        except BaseException:
+            os._exit(2)
+    client.close()
+    original_authorizer = broker._peer_is_authorized
+    broker._peer_is_authorized = lambda peer_pid, peer_uid, peer_gid: (
+        peer_pid == os.getpid() and peer_uid == os.getuid() and peer_gid == os.getgid(),
+        str(os.getpid()),
+    )
+    try:
+        broker._handle(server)
+    finally:
+        broker._peer_is_authorized = original_authorizer
+        server.close()
+    _pid, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status)
+    assert os.WEXITSTATUS(status) == 0
+
+

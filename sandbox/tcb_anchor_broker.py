@@ -351,6 +351,30 @@ class AnchorBroker:
         poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
         return not bool(poller.poll(0))
 
+    @staticmethod
+    def _message_credentials(ancillary: list[tuple[int, int, bytes]]) -> tuple[int, int, int] | None:
+        """Return exactly one per-message SCM_CREDENTIALS tuple.
+
+        SO_PEERCRED authenticates the process that established a connection.
+        It does not identify a different process after the connected socket FD
+        is passed. SO_PASSCRED binds each received packet to its actual sender.
+        """
+        if not hasattr(socket, "SCM_CREDENTIALS"):
+            return None
+        credentials = []
+        for level, kind, data in ancillary:
+            if (
+                level == socket.SOL_SOCKET
+                and kind == socket.SCM_CREDENTIALS
+                and len(data) == struct.calcsize("3i")
+            ):
+                credentials.append(struct.unpack("3i", data))
+            else:
+                return None
+        if len(credentials) != 1:
+            return None
+        return credentials[0]
+
     def _handle(self, conn: socket.socket) -> None:
         raw = conn.getsockopt(
             socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
@@ -374,17 +398,27 @@ class AnchorBroker:
                 conn.send(_canonical({"ok": False, "error": "UNAUTHORIZED_PEER"}))
                 return
 
+            if not hasattr(socket, "SO_PASSCRED") or not hasattr(socket, "SCM_CREDENTIALS"):
+                conn.send(_canonical({"ok": False, "error": "PER_MESSAGE_CREDENTIALS_UNAVAILABLE"}))
+                return
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             conn.settimeout(float(self.timeout_seconds))
+            ancillary_space = (
+                socket.CMSG_SPACE(struct.calcsize("3i"))
+                + socket.CMSG_SPACE(4 * struct.calcsize("i"))
+            )
             packet, ancillary, flags, _address = conn.recvmsg(
                 _MAX_PACKET + 1,
-                socket.CMSG_SPACE(4 * struct.calcsize("i")),
+                ancillary_space,
             )
+            message_credentials = self._message_credentials(ancillary)
             if (
-                ancillary
-                or flags & getattr(socket, "MSG_CTRUNC", 0)
+                flags & getattr(socket, "MSG_CTRUNC", 0)
                 or flags & getattr(socket, "MSG_TRUNC", 0)
             ):
                 response = {"ok": False, "error": "ANCILLARY_DATA_REJECTED"}
+            elif message_credentials != (peer_pid, peer_uid, peer_gid):
+                response = {"ok": False, "error": "MESSAGE_SENDER_IDENTITY_MISMATCH"}
             elif not packet or len(packet) > _MAX_PACKET:
                 response = {"ok": False, "error": "INVALID_PACKET_SIZE"}
             else:
@@ -444,9 +478,14 @@ class AnchorBroker:
                 raise RuntimeError("refusing to replace non-owned anchor socket path")
             self.socket_path.unlink()
 
+        if not hasattr(socket, "SO_PASSCRED") or not hasattr(socket, "SCM_CREDENTIALS"):
+            raise RuntimeError("Linux per-message UNIX socket credentials are required")
         server = socket.socket(
             socket.AF_UNIX, socket.SOCK_SEQPACKET | getattr(socket, "SOCK_CLOEXEC", 0)
         )
+        # Configure the listener too, so a first packet cannot race the
+        # SO_PASSCRED setup on the accepted socket.
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         server.bind(str(self.socket_path))
         os.chown(self.socket_path, 0, self.tcb_gid)
         os.chmod(self.socket_path, 0o660)
