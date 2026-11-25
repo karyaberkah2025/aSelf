@@ -217,6 +217,8 @@ def validate_launch_fd_contract(
             raise ValueError("FD 3 is reserved by the native launcher protocol")
         if fd < 0:
             raise ValueError(f"{role} must be a non-negative exact FD")
+        if fd < 4:
+            raise ValueError(f"{role} must be an FD >= 4")
     core_values = [fd for _role, fd in core]
     if len(set(core_values)) != len(core_values):
         raise ValueError("cgroup, executable, and launcher FDs must be distinct")
@@ -231,6 +233,8 @@ def validate_launch_fd_contract(
             raise ValueError("FD 3 is reserved by the native launcher protocol")
         if fd < 0:
             raise ValueError("keep_fds contains a negative descriptor")
+        if fd < 4:
+            raise ValueError("keep_fds must contain only FDs >= 4")
     if len(set(values)) != len(values):
         raise ValueError("keep_fds contains duplicate descriptors")
     if any(fd in set(core_values) for fd in values):
