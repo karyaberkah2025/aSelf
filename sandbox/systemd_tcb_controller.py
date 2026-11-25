@@ -1275,7 +1275,7 @@ class SystemdTcbController:
                 identity, handle.start_intent_sha256, handle.controller_nonce
             )
             return handle
-        except Exception:
+        except Exception as exc:
             # If a complete signed identity exists, compensate only through the
             # same anchored Stop WAL used by normal finalization. This writes
             # STOP_INTENT before StopUnit, validates JobRemoved, captures the
@@ -1310,17 +1310,32 @@ class SystemdTcbController:
                 self._pending_unit_pins[run_id] = unit_pin
 
             if not keep_handle:
+                cleanup_errors: list[str] = []
                 if handle is not None:
-                    self._close_cgroup_proof_files(handle)
+                    cleanup_errors.extend(self._close_cgroup_proof_files(handle))
                 if leaf_fd >= 0:
+                    fd = leaf_fd
+                    leaf_fd = -1
                     try:
-                        os.close(leaf_fd)
-                    except OSError:
-                        pass
-                if root_pin is not None:
-                    root_pin.close()
-                if parent_pin is not None:
-                    parent_pin.close()
+                        os.close(fd)
+                    except OSError as cleanup_exc:
+                        cleanup_errors.append(
+                            f"leaf fd: {type(cleanup_exc).__name__}: {cleanup_exc}"
+                        )
+                for label, pin in (("cgroup root", root_pin), ("cgroup parent", parent_pin)):
+                    if pin is None:
+                        continue
+                    try:
+                        pin.close()
+                    except Exception as cleanup_exc:
+                        cleanup_errors.append(
+                            f"{label}: {type(cleanup_exc).__name__}: {cleanup_exc}"
+                        )
+                if cleanup_errors and hasattr(exc, "add_note"):
+                    exc.add_note(
+                        "partial begin_run cleanup was incomplete: "
+                        + "; ".join(cleanup_errors)
+                    )
             raise
 
     def _verify_pending_handle_start_chain(
@@ -1822,25 +1837,47 @@ class SystemdTcbController:
                         self._pending_unit_pins[run_id] = unit_pin
             finally:
                 if not keep_handle:
+                    cleanup_errors: list[str] = []
                     if handle is not None:
-                        try:
-                            self._close_cgroup_proof_files(handle)
-                        except Exception:
-                            pass
+                        cleanup_errors.extend(self._close_cgroup_proof_files(handle))
                     if leaf_fd >= 0:
+                        fd = leaf_fd
+                        leaf_fd = -1
                         try:
-                            os.close(leaf_fd)
-                        except OSError:
-                            pass
-                    if root_pin is not None:
-                        root_pin.close()
-                    if parent_pin is not None:
-                        parent_pin.close()
+                            os.close(fd)
+                        except OSError as cleanup_exc:
+                            cleanup_errors.append(
+                                f"leaf fd: {type(cleanup_exc).__name__}: {cleanup_exc}"
+                            )
+                    for label, pin in (("cgroup root", root_pin), ("cgroup parent", parent_pin)):
+                        if pin is None:
+                            continue
+                        try:
+                            pin.close()
+                        except Exception as cleanup_exc:
+                            cleanup_errors.append(
+                                f"{label}: {type(cleanup_exc).__name__}: {cleanup_exc}"
+                            )
                     if unit_pin is not None:
                         try:
                             unit_pin.close()
-                        except Exception:
-                            pass
+                        except Exception as cleanup_exc:
+                            cleanup_errors.append(
+                                f"systemd UnitPin: {type(cleanup_exc).__name__}: {cleanup_exc}"
+                            )
+                        if getattr(unit_pin, "_closed", None) is not True:
+                            self._pending_unit_pins[run_id] = unit_pin
+                    if cleanup_errors:
+                        for result in reversed(recovered):
+                            if result.get("run_id") == run_id:
+                                previous_status = result.get("status", "UNKNOWN")
+                                result["status"] = (
+                                    "TERMINATED_ORPHAN_CLEANUP_INCOMPLETE"
+                                    if previous_status == "TERMINATED_ORPHAN_VERIFIED"
+                                    else "ORPHAN_RESOURCE_CLOSE_INCOMPLETE"
+                                )
+                                result["cleanup_errors"] = "; ".join(cleanup_errors)
+                                break
         return recovered
 
     def verify_prelaunch_policy(self, handle: TcbRunHandle) -> Mapping[str, Any]:
