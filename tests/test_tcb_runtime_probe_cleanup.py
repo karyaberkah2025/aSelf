@@ -309,6 +309,9 @@ def test_cleanup_refuses_parent_owner_change_when_root_can_chown(tmp_path: Path)
         assert changed.st_gid == before.st_gid
         assert (changed.st_dev, changed.st_ino) == (before.st_dev, before.st_ino)
 
+        pinned_entry = registry[owned]
+        pinned_object_fd = pinned_entry.object_fd
+        pinned_parent_fd = pinned_entry.parent_fd
         errors: list[str] = []
         _remove_owned_path(owned, registry, errors)
 
@@ -316,8 +319,12 @@ def test_cleanup_refuses_parent_owner_change_when_root_can_chown(tmp_path: Path)
         assert after_refusal.st_uid == 65534
         assert owned.is_dir(), "cleanup removed the path after parent-owner drift"
         assert sentinel.read_text(encoding="utf-8") == "preserve-on-parent-owner-drift"
-        assert owned in registry, "refused cleanup discarded the pinned ownership record"
         assert errors and "parent directory identity/permissions changed" in errors[0]
+        # Refusal preserves the untrusted path but disposes the registry entry
+        # and closes both pins, avoiding descriptor leaks on fail-closed exit.
+        assert owned not in registry, "refused cleanup retained a stale ownership registry entry"
+        assert pinned_object_fd > 2 and pinned_parent_fd > 2
+        assert pinned_entry.object_fd == -1 and pinned_entry.parent_fd == -1
     finally:
         try:
             os.chown(parent, before.st_uid, before.st_gid)
