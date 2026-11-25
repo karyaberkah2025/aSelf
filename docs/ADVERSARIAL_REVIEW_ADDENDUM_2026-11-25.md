@@ -108,6 +108,6 @@ Commit 9ab17dd91c140fc4e3f129420f5505cdeaa076d9 adds a START_JOB_DONE event betw
 
 The same commit updates WAL and stop-recovery test fixtures for the new transition. Tests are NOT_RUN.
 
-Commit c6f1f5d4 (see source history) also corrected cgroup proof FD handling: EBADF and ESTALE now produce UNKNOWN rather than DEAD. A closed local descriptor is not kernel evidence that the cgroup was removed. The adversarial regression test is committed but NOT_RUN.
+Commit f49491dce7bcd9e7aa81f6b1278ed3417a6921ed (see source history) also corrected cgroup proof FD handling: EBADF and ESTALE now produce UNKNOWN rather than DEAD. A closed local descriptor is not kernel evidence that the cgroup was removed. The adversarial regression test is committed but NOT_RUN.
 
 Remaining: StartUnit timeout/lost reply still leaves only RUN_START_INTENT and is quarantined; failed-enrollment compensation still uses a direct UnitPin stop outside the anchored STOP WAL. Do not mark these paths closed.
