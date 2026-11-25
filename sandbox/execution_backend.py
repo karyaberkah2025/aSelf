@@ -40,6 +40,7 @@ from sandbox.seccomp_policy import (
 from sandbox.policy_manifest import build_policy_digest
 from sandbox.clone3_enrollment import launch_with_native_clone3
 from sandbox.worker_process_identity import open_worker_pidfd
+from sandbox.process_hardening import set_dumpable
 from sandbox.systemd_tcb_client import RemoteTcbRun, SystemdTcbClient
 from sandbox.run_envelope import CgroupDirectoryPin, classify_envelope_termination
 from sandbox.supervisor_ipc import SupervisorReportCodec
@@ -2795,6 +2796,10 @@ class SandboxExecutionBackend:
         source_artifact_id: str,
         input_artifact_id: str,
     ) -> SandboxRunResult:
+        # The supervisor must not be a ptrace/process_vm/mem target for the
+        # same-UID sandbox worker. Worker dumpability is configured separately
+        # so the supervisor can still collect the worker's prelaunch evidence.
+        set_dumpable(0)
         if self.tcb_client is not None:
             self.recover_startup_workspaces()
         preflight = self.preflight()

@@ -251,6 +251,29 @@ def _verify_payload_channel(fd: int) -> None:
         raise RuntimeError("worker payload channel must be read-only")
 
 
+def _set_dumpable(value: int) -> int:
+    libc = ctypes.CDLL(None, use_errno=True)
+    prctl = libc.prctl
+    prctl.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    prctl.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    if prctl(4, value, 0, 0, 0) < 0:
+        error_number = ctypes.get_errno() or errno.EIO
+        raise OSError(error_number, f"PR_SET_DUMPABLE({value}) failed")
+    actual = prctl(3, 0, 0, 0, 0)
+    if actual != value:
+        raise RuntimeError(
+            f"worker dumpability read-back mismatch: expected={value} actual={actual}"
+        )
+    return int(actual)
+
+
 def _announce_worker_ready() -> None:
     """Close inherited control descriptors and validate stdin before readiness."""
     _verify_payload_channel(0)
@@ -334,6 +357,10 @@ def main() -> int:
             expected_sha256=expected_bpf_sha256,
             expected_size=expected_bpf_size,
         )
+
+    # Keep the worker readable to its trusted supervisor for prelaunch
+    # evidence. The supervisor and TCB daemon are independently non-dumpable.
+    _set_dumpable(1)
 
     # This marker is emitted only after AppArmor stacking and kernel lockdown.
     # The worker then blocks on a one-way payload pipe until the supervisor

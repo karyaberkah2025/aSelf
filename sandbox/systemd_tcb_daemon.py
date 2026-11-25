@@ -265,6 +265,10 @@ class SystemdTcbDaemon:
                     pass
 
     def serve_forever(self) -> None:
+        # The TCB process holds signing/monotonic-anchor authority. Never allow
+        # same-UID peers to inspect its memory through procfs or ptrace.
+        from sandbox.process_hardening import set_dumpable
+        set_dumpable(0)
         self.socket_path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
         parent_fd = os.open(
             self.socket_path.parent,
