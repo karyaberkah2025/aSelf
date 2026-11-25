@@ -509,3 +509,49 @@ def test_startup_recovery_quarantines_start_intent_with_unverifiable_anchor(tmp_
     assert result[0]["status"] == "QUARANTINED_UNTRUSTED_START_CHAIN"
     assert "anchor" in result[0]["reason"].lower()
 
+
+
+@pytest.mark.parametrize("owner_live", [True, False])
+def test_startup_retry_reuses_existing_handle_and_preserves_exact_unit_pin(
+    tmp_path, owner_live
+):
+    system_slice = tmp_path / "system.slice"
+    system_slice.mkdir()
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    run_id = "run-" + "f" * 24
+    unit = f"frontier-run@{run_id}.service"
+    (state / f"{run_id}.enrollment.json").write_text("existing enrollment marker")
+
+    pin = SimpleNamespace(_closed=False)
+    identity = SimpleNamespace(run_id=run_id)
+    handle = SimpleNamespace(identity=identity, systemd_pin=pin)
+    controller = object.__new__(SystemdTcbController)
+    controller.cgroup_root = tmp_path
+    controller.state_dir = state
+    controller.tcb_uid = os.getuid()
+    controller.tcb_gid = os.getgid()
+    controller._runs = {run_id: handle}
+    controller._pending_unit_pins = {}
+    controller._backend_owner_is_live = lambda _identity: owner_live
+    stop_calls = []
+
+    def stop(current_identity, _timeout):
+        stop_calls.append(current_identity)
+        raise TcbBlocked("Stop outcome remains ambiguous")
+
+    controller.stop_exact_invocation = stop
+
+    result = controller.recover_startup_orphans(timeout_seconds=0.2)
+
+    assert result[0]["run_id"] == run_id
+    assert result[0]["unit_name"] == unit
+    if owner_live:
+        assert result[0]["status"] == "PRESERVED_PENDING_LIVE_OWNER"
+        assert stop_calls == []
+    else:
+        assert result[0]["status"] == "QUARANTINED"
+        assert stop_calls == [identity]
+        assert controller._pending_unit_pins[run_id] is pin
+        assert pin._closed is False
+    assert controller._runs[run_id] is handle
