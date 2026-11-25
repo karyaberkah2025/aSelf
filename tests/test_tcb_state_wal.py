@@ -392,3 +392,62 @@ def test_unit_gc_must_bind_same_stop_job_as_cleanup(tmp_path):
             "job_path": "/org/freedesktop/systemd1/job/78",
         })
     assert j.verify()[0].sequence == 6
+
+
+def test_start_intent_rejects_malformed_boot_uuid(tmp_path):
+    j = journal(tmp_path)
+    body = {
+        "schema": "frontier-tcb-run-start-intent-v1",
+        "run_id": j.run_id,
+        "unit_name": f"frontier-run@{j.run_id}.service",
+        "start_intent_sha256": "f" * 64,
+        "controller_nonce": "9" * 64,
+        "boot_id": "not-a-boot-id",
+        "policy_digest": "1" * 64,
+        "payload_digest": "2" * 64,
+        "backend_owner": {
+            "pid": 123,
+            "uid": 1001,
+            "gid": 1001,
+            "process_start_time": "456",
+            "boot_id": "not-a-boot-id",
+        },
+    }
+    with pytest.raises(JournalIntegrityError, match="RUN_START_INTENT"):
+        j.append("RUN_START_INTENT", body)
+
+
+def test_start_intent_rejects_backend_boot_identity_mismatch(tmp_path):
+    j = journal(tmp_path)
+    body = {
+        "schema": "frontier-tcb-run-start-intent-v1",
+        "run_id": j.run_id,
+        "unit_name": f"frontier-run@{j.run_id}.service",
+        "start_intent_sha256": "f" * 64,
+        "controller_nonce": "9" * 64,
+        "boot_id": "11111111-2222-3333-4444-555555555555",
+        "policy_digest": "1" * 64,
+        "payload_digest": "2" * 64,
+        "backend_owner": {
+            "pid": 123,
+            "uid": 1001,
+            "gid": 1001,
+            "process_start_time": "456",
+            "boot_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        },
+    }
+    with pytest.raises(JournalIntegrityError, match="RUN_START_INTENT"):
+        j.append("RUN_START_INTENT", body)
+
+
+def test_stop_job_from_different_systemd_bus_owner_is_rejected(tmp_path):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    job = stop_job_body(j)
+    job["sender"] = ":9.999"
+    with pytest.raises(
+        JournalIntegrityError,
+        match="Stop job sender differs from the anchored StartUnit systemd owner",
+    ):
+        j.append("STOP_JOB_DONE", job)
+    assert j.verify()[0].sequence == 3
