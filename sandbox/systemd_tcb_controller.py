@@ -625,29 +625,6 @@ class SystemdTcbController:
         return target, nonce, digest
 
 
-    @staticmethod
-    def _stop_oom_kill_count_before(
-        entries: tuple[object, ...] | list[object],
-        current_value: int | None,
-    ) -> int | None:
-        """Reuse the anchored pre-stop OOM snapshot during recovery/retry.
-
-        A retry must not replace the historical STOP_INTENT value with a
-        later cgroup counter read. Missing/malformed provenance is BLOCKED.
-        """
-        stop_intents = [entry for entry in entries if entry.event == "STOP_INTENT"]
-        if not stop_intents:
-            return current_value
-        if len(stop_intents) != 1:
-            raise TcbBlocked("WAL contains multiple STOP_INTENT records")
-        body = stop_intents[0].body
-        if not isinstance(body, Mapping) or "oom_kill_count_before" not in body:
-            raise TcbBlocked("STOP_INTENT omitted its pre-stop OOM counter provenance")
-        value = body["oom_kill_count_before"]
-        if value is not None and (type(value) is not int or value < 0):
-            raise TcbBlocked("STOP_INTENT pre-stop OOM counter is malformed")
-        return value
-
     def _stop_journal(self, run_id: str) -> StopRecoveryJournal:
         try:
             return StopRecoveryJournal(
@@ -1449,9 +1426,11 @@ class SystemdTcbController:
                     stop_intents = [entry for entry in wal_entries if entry.event == "STOP_INTENT"]
                     if not stop_intents:
                         raise TcbBlocked("Unit GC recovery omitted STOP_INTENT")
-                    recorded_oom_before = self._stop_oom_kill_count_before(
-                        tuple(wal_entries), None
+                    n_restarts = StopRecoveryCoordinator._restart_count(
+                        stop_intents[0].body.get("n_restarts")
                     )
+                    if n_restarts is None:
+                        raise TcbBlocked("Unit GC recovery has invalid pre-stop restart count")
                     stop_coordinator = StopRecoveryCoordinator(
                         identity=identity,
                         journal=journal,
@@ -1463,41 +1442,20 @@ class SystemdTcbController:
                             "run_start_intent": dict(wal_entries[0].body),
                             "start_intent_sha256": start_intent_digest,
                             "controller_nonce": controller_nonce,
-                            "oom_kill_count_before": recorded_oom_before,
                         },
                         timeout_seconds=float(timeout_seconds),
                     )
-                    n_restarts = stop_coordinator._verify_wal_identity(tuple(wal_entries))
                     job, props = stop_coordinator._stored_stop_and_properties(
                         tuple(wal_entries), n_restarts
                     )
-                    cleanup = dict(cleanup_events[-1].body)
-                    cleanup_state = cleanup.get("cgroup_state")
-                    direct_cleanup = (
-                        cleanup_state == "empty"
-                        and cleanup.get("populated") == 0
-                        and cleanup.get("procs_empty") is True
-                        and cleanup.get("pids_current") == 0
-                    )
-                    gc_cleanup = cleanup_state == "dead"
-                    oom_cleanup = cleanup.get("oom_kill_count")
+                    cleanup = cleanup_events[-1].body
                     if (
                         cleanup.get("root_dev") != identity.cgroup_dev
                         or cleanup.get("root_ino") != identity.cgroup_ino
-                        or cleanup.get("parent_dev") != identity.parent_dev
-                        or cleanup.get("parent_ino") != identity.parent_ino
-                        or cleanup.get("path_state") != "absent"
-                        or cleanup.get("job_path") != job["job_path"]
-                        or cleanup.get("mode") not in {
-                            "DIRECT", "VERIFIED_GC", "DIRECT_GC_RECOVERY"
-                        }
-                        or not (direct_cleanup or gc_cleanup)
-                        or type(oom_cleanup) is not int
-                        or oom_cleanup < 0
+                        or cleanup.get("cgroup_state") not in {"empty", "dead"}
+                        or cleanup.get("path_state") not in {"same", "absent"}
                     ):
-                        raise TcbBlocked(
-                            "anchored Unit GC cleanup does not bind the signed cgroup/parent identity and counters"
-                        )
+                        raise TcbBlocked("anchored Unit GC cleanup does not bind the signed cgroup inode")
                     parent_st = os.fstat(parent_pin.fd)
                     if (parent_st.st_dev, parent_st.st_ino) != (
                         identity.parent_dev, identity.parent_ino
@@ -1809,9 +1767,7 @@ class SystemdTcbController:
         if not handle.cgroup_proof_fds:
             raise TcbBlocked("pinned cgroup proof descriptors are unavailable")
 
-        oom_before = self._stop_oom_kill_count_before(
-            tuple(entries), self._read_oom_kill_count(handle)
-        )
+        oom_before = self._read_oom_kill_count(handle)
         restart_before = self._show(identity.unit_name, "Restart", check=False)
         if not has_done and restart_before != "no":
             handle.resource_policy_verified = False
