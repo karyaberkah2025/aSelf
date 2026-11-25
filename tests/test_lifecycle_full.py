@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import selectors
+import select
 import subprocess
 import sys
 import time
@@ -19,6 +20,7 @@ import pytest
 
 from sandbox.execution_backend import LinuxOSEvidenceCollector, SandboxExecutionBackend
 from sandbox.seccomp_policy import build_bwrap_filter_fd, build_worker_filter_fd
+from sandbox.worker_process_identity import open_worker_pidfd
 
 
 def _read_until_ready(
@@ -131,6 +133,7 @@ def test_full_sandbox_lifecycle_via_bubblewrap():
     status_r: int | None = None
     status_w: int | None = None
     proc: subprocess.Popen[bytes] | None = None
+    worker_pidfd: int | None = None
     termination_verified = False
 
     try:
@@ -208,6 +211,29 @@ def test_full_sandbox_lifecycle_via_bubblewrap():
         status_w = None
 
         ready, stdout, stderr, status_bytes = _read_until_ready(proc, status_r)
+        status_records = []
+        for raw_line in status_bytes.splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                status_records.append(json.loads(raw_line.decode("utf-8", "strict")))
+            except (UnicodeError, ValueError) as exc:
+                raise AssertionError(f"malformed Bubblewrap JSON status line: {raw_line!r}") from exc
+        child_records = [
+            item for item in status_records
+            if isinstance(item, dict) and type(item.get("child-pid")) is int
+        ]
+        assert len(child_records) == 1, (
+            f"expected one Bubblewrap child-pid status record, got {status_records!r}"
+        )
+        bwrap_child_pid = child_records[0]["child-pid"]
+        worker_pidfd, worker_identity = open_worker_pidfd(bwrap_child_pid, cgroup_leaf)
+        pidfd_poll = select.poll()
+        pidfd_poll.register(worker_pidfd, select.POLLIN)
+        assert not pidfd_poll.poll(0), (
+            f"Bubblewrap command process exited before evidence collection: {worker_identity!r}"
+        )
+        print("BWRAP_WORKER_PIDFD_IDENTITY=PASS", worker_identity, flush=True)
         assert ready is not None and ready.startswith(b"HARNESS_READY: descendant_pid="), (
             "fixed lifecycle harness did not start; "
             f"stdout={stdout!r}; stderr={stderr.decode('utf-8', 'replace')!r}; status={status_bytes!r}"
@@ -296,6 +322,11 @@ def test_full_sandbox_lifecycle_via_bubblewrap():
             directory_pin=leaf_pin,
         )
         assert termination_verified, f"cgroup.kill did not verify populated=0: {cgroup_leaf}"
+        assert worker_pidfd is not None
+        assert pidfd_poll.poll(3000), (
+            f"pidfd did not become readable after cgroup.kill: {worker_identity!r}"
+        )
+        print("BWRAP_WORKER_PIDFD_EXIT=PASS", flush=True)
         events = (cgroup_leaf / "cgroup.events").read_text(encoding="ascii")
         assert "populated 0" in events.splitlines(), events
         backend.cgroup.remove(cgroup_leaf)
@@ -303,6 +334,11 @@ def test_full_sandbox_lifecycle_via_bubblewrap():
         cgroup_leaf = None
         proc.wait(timeout=3.0)
     finally:
+        if worker_pidfd is not None:
+            try:
+                os.close(worker_pidfd)
+            except OSError:
+                pass
         if status_r is not None:
             try:
                 os.close(status_r)

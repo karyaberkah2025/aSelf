@@ -166,6 +166,11 @@ def _assert_unprivileged_runner_identity() -> dict[str, int]:
     }
 
 
+def _strict_preflight_ready(report: Any) -> bool:
+    """Accept only an explicit boolean strict_ready claim from validated evidence."""
+    return isinstance(report, dict) and report.get("strict_ready") is True
+
+
 def _write_failure_evidence(exc: Exception) -> None:
     from ci import gha_sandbox_preflight
 
@@ -376,7 +381,7 @@ def main() -> int:
     report_path = evidence_dir / "github_actions_preflight.json"
     try:
         report = json.loads(report_path.read_text(encoding="utf-8"))
-        strict_ready = report.get("strict_ready") is True
+        strict_ready = _strict_preflight_ready(report)
     except Exception as exc:
         print(
             f"BLOCKED: preflight report could not be read after validation: "
@@ -387,9 +392,10 @@ def main() -> int:
 
     if not strict_ready:
         print(
-            "STRICT_LIFECYCLE_STATUS=BLOCKED; fixed lifecycle canaries were NOT_RUN"
+            "STRICT_LIFECYCLE_STATUS=BLOCKED; fixed lifecycle canaries were NOT_RUN",
+            file=sys.stderr,
         )
-        return 0
+        return 2
 
     lifecycle_junit = evidence_dir / "github_actions_lifecycle.junit.xml"
     lifecycle_log = evidence_dir / "github_actions_lifecycle.log"

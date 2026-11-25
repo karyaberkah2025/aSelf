@@ -116,6 +116,26 @@ def test_runner_identity_rejects_privileged_or_mismatched_identity(
         _assert_unprivileged_runner_identity()
 
 
+@pytest.mark.parametrize("report", [
+    {},
+    {"strict_ready": False},
+    {"strict_ready": "true"},
+    {"strict_ready": 1},
+    None,
+    [],
+])
+def test_strict_lifecycle_requires_explicit_boolean_ready(report):
+    from ci.gha_delegated_lifecycle import _strict_preflight_ready
+
+    assert _strict_preflight_ready(report) is False
+
+
+def test_strict_lifecycle_accepts_only_explicit_true():
+    from ci.gha_delegated_lifecycle import _strict_preflight_ready
+
+    assert _strict_preflight_ready({"strict_ready": True}) is True
+
+
 def test_main_refuses_non_github_context_before_creating_evidence(monkeypatch, tmp_path):
     monkeypatch.setattr("ci.gha_delegated_lifecycle.REPO_ROOT", tmp_path)
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
