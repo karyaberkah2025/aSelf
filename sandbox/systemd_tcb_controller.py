@@ -2456,31 +2456,44 @@ class SystemdTcbController:
             raise RuntimeError("run resource cleanup was incomplete: " + "; ".join(errors))
 
     def close(self) -> None:
-        """Close daemon-local descriptors without terminating enrolled runs.
+        """Close daemon-local resources without treating daemon shutdown as cancellation.
 
-        A TCB daemon restart must not be interpreted as worker cancellation.
-        Durable signed enrollment records, the external WAL anchor, and
-        systemd-owned units survive this process; the next daemon instance
-        authenticates every start-intent/enrollment/WAL chain before adoption
-        or stop recovery.
+        Every descriptor and UnitPin receives a close attempt even when another
+        close fails. Pins whose connection state remains uncertain are retained
+        in the pending map rather than silently discarded.
         """
+        errors: list[str] = []
         for handle in list(self._runs.values()):
             try:
                 self.close_run(handle)
-            except Exception:
-                # Continue closing other process-local resources. The durable
-                # WAL remains authoritative across this daemon shutdown.
-                pass
+            except Exception as exc:
+                errors.append(f"run {handle.identity.run_id}: {type(exc).__name__}: {exc}")
+
         pending_unit_pins = getattr(self, "_pending_unit_pins", {})
-        for unit_pin in list(pending_unit_pins.values()):
+        retained_pins: dict[str, object] = {}
+        for run_id, unit_pin in list(pending_unit_pins.items()):
             try:
                 unit_pin.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                errors.append(f"pending UnitPin {run_id}: {type(exc).__name__}: {exc}")
+            if getattr(unit_pin, "_closed", None) is not True:
+                retained_pins[run_id] = unit_pin
         if hasattr(self, "_pending_unit_pins"):
             self._pending_unit_pins.clear()
+            self._pending_unit_pins.update(retained_pins)
+
         for name in ("launcher_fd", "private_key_fd"):
             fd = getattr(self, name, -1)
             if type(fd) is int and fd >= 0:
-                os.close(fd)
+                # Invalidate before close(2), because a late close error can
+                # still mean the numeric FD was released and reused.
                 setattr(self, name, -1)
+                try:
+                    os.close(fd)
+                except OSError as exc:
+                    errors.append(f"{name}: {type(exc).__name__}: {exc}")
+
+        if errors:
+            raise RuntimeError(
+                "TCB shutdown resource cleanup was incomplete: " + "; ".join(errors)
+            )
