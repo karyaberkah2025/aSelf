@@ -100,7 +100,7 @@ def test_clone3_rejects_domain_invalid_target(tmp_path):
     finally:
         os.close(fd)
 
-def test_native_launcher_fails_closed_when_kernel_rejects_non_cgroup_fd(tmp_path):
+def test_native_launcher_fails_closed_before_unsafe_clone3_enrollment(tmp_path):
     launcher = Path(".venv/bin/frontier-clone3-launcher").resolve()
     if not launcher.is_file():
         pytest.skip("native clone3 launcher was not compiled in this environment")
