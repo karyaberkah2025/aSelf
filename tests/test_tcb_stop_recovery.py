@@ -192,7 +192,8 @@ def test_populated_cgroup_after_stop_remains_blocked(tmp_path):
     _identity, journal, _pin, coordinator = setup(tmp_path, cgroup=snapshot)
     with pytest.raises(StopRecoveryBlocked, match="timed out"):
         coordinator.execute()
-    assert _pin.closed is True
+    assert _pin.closed is False
+    _pin.close()
     events = [entry.event for entry in journal.verify()[1]]
     assert "STOP_JOB_DONE" in events
     assert "POST_STOP_PROPERTIES" in events
@@ -229,8 +230,9 @@ def test_timeout_can_be_retried_without_losing_prior_wal(tmp_path):
     _identity, journal, _pin, coordinator = setup(tmp_path, pin=pin)
     with pytest.raises(StopRecoveryBlocked):
         coordinator.execute()
-    assert pin.closed is True
+    assert pin.closed is False
     assert journal.verify()[1][-1].event == "STOP_JOB_FAILED"
+    pin.close()
 
     retry_pin = FakeUnitPin()
     _identity, _journal, _pin, retry = setup_existing(
@@ -285,7 +287,8 @@ def test_missing_oom_counter_blocks_cleanup_and_closes_unit_pin(tmp_path):
     _identity, journal, pin, coordinator = setup(tmp_path, cgroup=snapshot)
     with pytest.raises(StopRecoveryBlocked, match="OOM counter"):
         coordinator.execute()
-    assert pin.closed is True
+    assert pin.closed is False
+    pin.close()
     events = [entry.event for entry in journal.verify()[1]]
     assert events[-1] == "POST_STOP_PROPERTIES"
     assert "CLEANUP_VERIFIED" not in events
@@ -385,3 +388,14 @@ def test_unit_gc_recovery_requires_saved_stop_and_poststop_wal(tmp_path):
     assert result.mode == "VERIFIED_GC"
     assert result.unit_pin is None
     assert journal.verify()[1][-1].event == "UNIT_GC_VERIFIED"
+
+
+
+def test_blocked_stop_returns_the_live_unit_pin_to_its_controller(tmp_path):
+    pin = FakeUnitPin(error=TimeoutError("method reply lost"))
+    _identity, _journal, _pin, coordinator = setup(tmp_path, pin=pin)
+    with pytest.raises(StopRecoveryBlocked) as captured:
+        coordinator.execute()
+    assert captured.value.unit_pin is pin
+    assert pin.closed is False
+    pin.close()
