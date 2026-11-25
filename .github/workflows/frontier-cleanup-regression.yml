@@ -78,7 +78,7 @@ jobs:
           sudo apparmor_parser -r -W policy/frontier-ci-userns.apparmor
           sudo grep -Fx 'frontier-ci-bwrap (enforce)' /sys/kernel/security/apparmor/profiles
           bwrap --version
-          env -u LD_LIBRARY_PATH aa-exec --version
+          env -u LD_LIBRARY_PATH aa-exec -h >/dev/null
 
       - name: Compile Python source and embedded test helpers
         run: python -m compileall -q -f ci sandbox tests
