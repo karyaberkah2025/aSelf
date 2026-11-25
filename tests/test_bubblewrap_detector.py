@@ -214,6 +214,8 @@ def test_required_option_contract_matches_actual_production_builder():
         worker_bootstrap_fd=19,
         worker_bootstrap_sha256="b" * 64,
         worker_bootstrap_size=4096,
+        worker_payload_sha256="c" * 64,
+        worker_payload_size=1234,
     )
 
     emitted = _extract_builder_options(command)

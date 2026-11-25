@@ -499,7 +499,6 @@ def test_bwrap_bootstrap_installs_filter_before_first_payload_instruction(tmp_pa
             "-I", "-S", "-B",
             "/run/frontier/worker_bootstrap.py",
             "/workspace/worker.py",
-            "/workspace/input.json",
             hashlib.sha256(
                 struct.pack(">II", len(Store().get("worker-source", "source")["source"].encode()), 2)
                 + Store().get("worker-source", "source")["source"].encode()
@@ -531,8 +530,16 @@ def test_bwrap_bootstrap_installs_filter_before_first_payload_instruction(tmp_pa
             assert "FIRST_PAYLOAD_FORK_BLOCKED" in stdout
         finally:
             if process.poll() is None:
-                process.kill()
-                process.wait(timeout=3)
+                if process.stdin is not None and not process.stdin.closed:
+                    process.stdin.close()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        process.kill()
+                    except PermissionError:
+                        pass
+                    process.wait(timeout=3)
     finally:
         os.close(worker_fd)
         os.close(bootstrap_fd)
