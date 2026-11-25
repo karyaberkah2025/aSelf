@@ -1,8 +1,10 @@
-"""Atomic Linux clone3 enrollment into a pinned cgroup-v2 directory.
+"""Atomic Linux clone3 enrollment of the trusted launcher into a pinned cgroup.
 
 This primitive deliberately has no fork/Popen fallback. Callers must treat
 ENOSYS, EPERM, EINVAL, and unsupported kernels as a hard admission failure.
-The returned pidfd is acquired atomically with process creation.
+The returned pidfd identifies the clone3 child (the trusted launcher/helper),
+not Bubblewrap's later sandbox worker. Worker identity must be established
+separately from Bubblewrap status and independently checked procfs evidence.
 """
 from __future__ import annotations
 

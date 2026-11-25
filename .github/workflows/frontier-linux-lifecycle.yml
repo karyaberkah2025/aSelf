@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - integration/actions-cleanup-regression-2026-11-25
+      - integration/worker-pidfd-identity-2026-11-25
 
 permissions:
   contents: read

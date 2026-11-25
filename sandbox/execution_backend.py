@@ -38,6 +38,7 @@ from sandbox.seccomp_policy import (
 )
 from sandbox.policy_manifest import build_policy_digest
 from sandbox.clone3_enrollment import launch_with_native_clone3
+from sandbox.worker_process_identity import open_worker_pidfd
 from sandbox.systemd_tcb_client import RemoteTcbRun, SystemdTcbClient
 from sandbox.run_envelope import CgroupDirectoryPin, classify_envelope_termination
 from sandbox.supervisor_ipc import SupervisorReportCodec
@@ -3023,12 +3024,32 @@ class SandboxExecutionBackend:
                         if child_pid and not evidence_attempted:
                             evidence_attempted = True
                             try:
-                                collected_evidence = self.evidence_collector.collect(
-                                    child_pid,
-                                    cgroup_leaf,
-                                    self.limits,
-                                    run_id,
+                                # The clone3 pidfd identifies the trusted launcher/helper.
+                                # Pin Bubblewrap's reported child separately before trusting
+                                # procfs evidence; a PID number alone is not process identity.
+                                worker_pidfd, worker_identity = open_worker_pidfd(
+                                    child_pid, cgroup_leaf
                                 )
+                                try:
+                                    if self._pidfd_is_readable(worker_pidfd):
+                                        raise SandboxUnavailable(
+                                            "worker exited before independent evidence collection"
+                                        )
+                                    collected_evidence = self.evidence_collector.collect(
+                                        child_pid,
+                                        cgroup_leaf,
+                                        self.limits,
+                                        run_id,
+                                    )
+                                    if self._pidfd_is_readable(worker_pidfd):
+                                        raise SandboxUnavailable(
+                                            "worker exited during independent evidence collection"
+                                        )
+                                    collected_evidence["worker_process_identity"] = (
+                                        worker_identity
+                                    )
+                                finally:
+                                    os.close(worker_pidfd)
                                 collected_evidence["seccomp_bpf_sha256"] = seccomp_hash
                                 collected_evidence["seccomp_denied_syscalls"] = list(
                                     installed_rules
