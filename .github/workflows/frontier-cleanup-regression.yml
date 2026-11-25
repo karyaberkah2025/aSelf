@@ -113,6 +113,11 @@ jobs:
           test -x .venv/bin/frontier-clone3-launcher
           test "$(stat -c '%a' .venv/bin/frontier-clone3-launcher)" = "555"
 
+      - name: Test worker PID namespace and pidfd identity resolver
+        run: |
+          set -euo pipefail
+          python -m pytest -q tests/test_worker_process_identity.py tests/test_capture_bubblewrap_identity.py
+
       - name: Run delegated systemd cgroup-v2 and strict sandbox lifecycle
         env:
           GITHUB_ACTIONS: "true"
