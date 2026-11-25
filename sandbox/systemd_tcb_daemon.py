@@ -473,14 +473,29 @@ class SystemdTcbDaemon:
                             max_packet_bytes=self.max_request_bytes,
                             nonblocking=True,
                         )
+                    except BlockingIOError:
+                        # Readiness may become stale; keep the bounded client
+                        # registered and let its original absolute deadline win.
+                        continue
+                    except Exception as exc:
+                        try:
+                            _send(conn, {
+                                "ok": False,
+                                "error": "TCB_REQUEST_FAILED",
+                                "detail": f"{type(exc).__name__}: {exc}",
+                            })
+                        except Exception:
+                            pass
+                        close_client(conn)
+                        continue
+
+                    try:
                         if packet:
                             self._handle_packet(
                                 conn, peer_credentials, packet, received_fds
                             )
                         # Empty records and EOF are both terminal for this
                         # one-request-per-connection protocol.
-                    except BlockingIOError:
-                        continue
                     except Exception as exc:
                         try:
                             _send(conn, {

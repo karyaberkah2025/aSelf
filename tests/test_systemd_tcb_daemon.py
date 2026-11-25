@@ -326,7 +326,7 @@ def test_tcb_request_receive_closes_received_fd_on_credential_mismatch():
     received_fd = os.dup(read_fd)
     fake = _FakeRecvmsgSocket(
         [
-            _rights([received_fd])[0],
+            _rights([received_fd]),
             _credentials_message((124, 456, 789)),
         ]
     )
@@ -515,8 +515,17 @@ def test_tcb_selector_rejects_connections_above_active_limit(tmp_path: Path):
         idle = _connect_seqpacket(socket_path)
         time.sleep(0.05)
         excess = _connect_seqpacket(socket_path)
-        excess.send(b'{"op":"ping"}')
-        assert excess.recv(1) == b""
+        try:
+            excess.send(b'{"op":"ping"}')
+            try:
+                response = excess.recv(1)
+            except ConnectionResetError:
+                response = b""
+            assert response == b""
+        except (BrokenPipeError, ConnectionResetError):
+            # Closing a SOCK_SEQPACKET peer with an unread record may surface
+            # as RST instead of a clean EOF; either is an explicit rejection.
+            pass
     finally:
         for client in (idle, excess):
             if client is not None:
