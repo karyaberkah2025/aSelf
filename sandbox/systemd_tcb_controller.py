@@ -2146,8 +2146,21 @@ class SystemdTcbController:
 
         # Re-verify all independent and durable sources; no live property alone
         # is permitted to substitute for the Stop job and cleanup evidence.
-        _intent_record, run_start_body = self._verify_start_intent_for_identity(
-            identity, handle.start_intent_sha256, handle.controller_nonce
+        verify_start_intent = getattr(self, "_verify_start_intent_for_identity", None)
+        start_intent_sha256 = getattr(handle, "start_intent_sha256", None)
+        controller_nonce = getattr(handle, "controller_nonce", None)
+        if (
+            not callable(verify_start_intent)
+            or type(start_intent_sha256) is not str
+            or _SHA256_RE.fullmatch(start_intent_sha256) is None
+            or type(controller_nonce) is not str
+            or _SHA256_RE.fullmatch(controller_nonce) is None
+        ):
+            raise TcbBlocked(
+                "durable start-intent proof is unavailable for final observation"
+            )
+        _intent_record, run_start_body = verify_start_intent(
+            identity, start_intent_sha256, controller_nonce
         )
         journal = self._stop_journal(identity.run_id)
         head, entries = journal.verify()
