@@ -89,3 +89,34 @@ The root-owned file-backed anchor can prevent a process without broker authority
 Qwen and Claude should review the exact current branch, especially the new exception handoff and descriptor closure, then attack the three P0 crash windows above. Return findings with exact path/line, a concrete adversarial sequence, and a test that distinguishes the expected accept case from the expected reject case.
 
 **Disposition:** additional fixes are committed, but Phase 11.1 remains PARTIAL / BLOCKED. The branch is not ready for overall Actions or systemd255 lifecycle qualification.
+
+
+## 6. Resource-close hardening addendum (25 November 2026)
+
+The following defects and cleanup paths were addressed after the initial Stop/WAL review:
+
+- `CgroupDirectoryPin.close()` invalidates its stored descriptor (`fd=-1`, `_closed=True`) before calling `os.close()`. This prevents a second close from acting on an unrelated descriptor if a late close error is reported after the original FD number was released.
+- The cgroup proof-FD registry is snapshotted and cleared before close attempts. Duplicate references to the same integer are attempted once; failures are returned to the caller rather than silently swallowed.
+- `close_run()` independently attempts proof FDs, leaf FD, root cgroup pin, parent cgroup pin, and UnitPin. It aggregates cleanup errors only after all resources receive a close attempt. UnitPins whose closed state is not proven are retained in `_pending_unit_pins`.
+- Partial cleanup in `begin_run()` and startup recovery now attempts leaf/root/parent/proof-FD cleanup independently. Startup recovery status is changed to an incomplete cleanup status if resource closure fails after an otherwise positive termination result.
+- Controller shutdown independently attempts all active run handles, pending UnitPins, launcher FD and private-key FD. It preserves uncertain pending pins, invalidates launcher/key FD fields before close, and reports aggregated failures only after all close attempts.
+
+Relevant commits:
+- `797832844c9d86c022811823cfcb7e907727430d` — safe CgroupDirectoryPin close state
+- `67c77539a9498cb03086c09a6961e89a6d0536c8` — exhaustive close_run
+- `b51fd81e565f43f50c9593f43e45bdb9a138b20a` — close_run fault-injection tests
+- `cc2dee863f76d8107226248297d5496a5a3e03cf` — descriptor-number reuse regression
+- `d40767da3dae05233aaa6c529135f290bb1e60e1` and `444bb43c78d9b3444b311ebbe935705e9dc44f35` — proof-FD registry handling and fault-injection coverage
+- `f33fa2a64e20d7bc01739a34b5bc1e7dbfc59fa9` — partial cleanup exhaustiveness
+- `2e9fe5555a67faafdb1d9c91d302af8fe95abaca` — malformed registry entries reported without skipping other descriptors
+- `131deb5cdef65cc2f2fb188009389386ba5350a9` and `23c79a578f3ec91fa87ec9fd05809e93926a56e5` — controller shutdown hardening and tests
+
+A focused local Python harness returned `FOCUSED_RESOURCE_CLOSE_HARNESS=PASS` for late-close descriptor reuse, proof-FD close iteration and multi-resource cleanup ordering. This is not the repository pytest run.
+
+Qualification remains unchanged:
+- Repository pytest for changed modules: **NOT_RUN**
+- Full pytest/node-ID continuity: **NOT_RUN**
+- Static/Pyflakes: **NOT_RUN**
+- Jeepney/real D-Bus and Ubuntu 24.04/systemd255 VM: **NOT_RUN**
+- RT2-02 and RT-75 on current source: **NOT_RUN**
+- GitHub Actions: **NOT RUN**
