@@ -959,9 +959,9 @@ def main():
 
         anchor_wrapper_path = libexec / "anchor-wrapper"
         anchor_wrapper = (
-            "#!/bin/sh\\n"
-            f"cd {repo_path}\\n"
-            "/usr/bin/python3 -m sandbox.tcb_anchor_broker\\n"
+            "#!/bin/sh\n"
+            f"cd {repo_path}\n"
+            "/usr/bin/python3 -m sandbox.tcb_anchor_broker\n"
         ).encode()
         write(anchor_wrapper_path, anchor_wrapper, 0o755, 0, 0)
         anchor_config = {
@@ -989,9 +989,9 @@ def main():
             "ExecStart=/usr/bin/python3 -m sandbox.tcb_anchor_broker",
             f"ExecStart={anchor_wrapper_path}",
         ).replace(
-            "StateDirectory=frontier-wal-anchor\\nStateDirectoryMode=0700\\n", ""
+            "StateDirectory=frontier-wal-anchor\nStateDirectoryMode=0700\n", ""
         ).replace(
-            "RuntimeDirectory=frontier-wal-anchor\\nRuntimeDirectoryMode=0710\\n", ""
+            "RuntimeDirectory=frontier-wal-anchor\nRuntimeDirectoryMode=0710\n", ""
         ).replace(
             "ReadWritePaths=/var/lib/frontier-wal-anchor /run/frontier-wal-anchor",
             f"ReadWritePaths={anchor_state_dir} {anchor_runtime_parent}",
