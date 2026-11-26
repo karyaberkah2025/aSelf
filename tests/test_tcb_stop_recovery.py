@@ -184,6 +184,22 @@ def test_stop_recovery_rejects_malformed_dbus_invocation_id():
     assert properties["InvocationID"] is None
 
 
+def test_stop_recovery_rejects_zero_invocation_id_values():
+    pin = FakeUnitPin()
+    coordinator = StopRecoveryCoordinator.__new__(StopRecoveryCoordinator)
+    pin.before["InvocationID"] = bytes(16)
+    properties = coordinator._read_properties(pin)
+    assert properties["InvocationID"] is None
+
+
+def test_stop_recovery_blocks_empty_enrolled_invocation_id(tmp_path):
+    identity, _journal, pin, coordinator = setup(tmp_path)
+    identity.invocation_id = ""
+    with pytest.raises(StopRecoveryBlocked, match="enrolled InvocationID"):
+        coordinator.execute()
+    assert pin.read_count == 0
+
+
 def test_stop_recovery_reads_invocation_id_from_unit_interface(tmp_path):
     pin = FakeUnitPin()
     coordinator = StopRecoveryCoordinator.__new__(StopRecoveryCoordinator)
