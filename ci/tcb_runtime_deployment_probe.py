@@ -407,7 +407,7 @@ def _termination_mode_is_closed(observation: dict, verdict: dict | None = None) 
         observation.get("unit_result") == "success",
         isinstance(observation.get("unit_name"), str),
         re.fullmatch(
-            r"frontier-run@run-[0-9a-f]{24}\\.service",
+            r"frontier-run@run-[0-9a-f]{24}\.service",
             observation.get("unit_name", ""),
         ) is not None,
         observation.get("control_group")
