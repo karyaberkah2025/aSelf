@@ -109,7 +109,7 @@ def test_run_unit_name_is_strictly_scoped():
         "run-" + "A" * 24,
         "run-" + "a" * 23 + "/",
         "run-" + "a" * 23 + "@",
-        "run-" + "a" * 23 + "\\\\",
+        "run-" + "a" * 23 + "\\",
         "run-" + "a" * 23 + "é",
         "run-" + "a" * 24 + ".service",
     ],
