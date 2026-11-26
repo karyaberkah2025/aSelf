@@ -145,6 +145,33 @@ def test_cgroup_proof_snapshot_reads_pinned_memory_events(tmp_path):
         os.close(parent_fd)
 
 
+def test_oom_counter_uses_the_enrollment_pinned_memory_events_fd(tmp_path):
+    root = tmp_path / "run"
+    root.mkdir()
+    memory_events = root / "memory.events"
+    memory_events.write_text("low 0\\nhigh 0\\noom 0\\noom_kill 4\\n", encoding="ascii")
+    fd = os.open(memory_events, os.O_RDONLY)
+    st = os.fstat(fd)
+    handle = SimpleNamespace(
+        cgroup_proof_fds={"memory.events": (fd, st.st_dev, st.st_ino)},
+        root_pin=SimpleNamespace(
+            open_child=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("must not reopen memory.events by pathname")
+            )
+        ),
+    )
+    try:
+        assert SystemdTcbController._read_oom_kill_count(handle) == 4
+    finally:
+        os.close(fd)
+
+
+def test_oom_counter_fails_closed_when_pinned_memory_events_is_unavailable():
+    handle = SimpleNamespace(cgroup_proof_fds={})
+    with pytest.raises(TcbBlocked, match="pinned memory.events"):
+        SystemdTcbController._read_oom_kill_count(handle)
+
+
 def test_tcb_limits_reject_nonpositive_and_non_integer_values():
     with pytest.raises(ValueError):
         SystemdTcbLimits(tasks_max=0).validate()

@@ -227,23 +227,37 @@ class SystemdTcbController:
             return False
 
     @staticmethod
-    def _read_oom_kill_count(handle: TcbRunHandle) -> int | None:
-        fd = -1
+    def _read_oom_kill_count(handle: TcbRunHandle) -> int:
+        """Read OOM provenance from the enrollment-pinned memory.events FD.
+
+        Reopening by name would add a second pathname resolution and could
+        observe a different object. Missing, stale, malformed, or unreadable
+        pinned evidence is a hard pre-stop failure, never a guessed zero.
+        """
         try:
-            fd = handle.root_pin.open_child("memory.events", os.O_RDONLY)
-            raw = os.read(fd, 4096).decode("ascii", "strict")
-            values = {}
+            descriptor = handle.cgroup_proof_fds["memory.events"]
+            if type(descriptor) is not tuple or len(descriptor) != 3:
+                raise ValueError("pinned memory.events descriptor record is malformed")
+            raw = SystemdTcbController._read_pinned_file(
+                *descriptor, "memory.events"
+            ).decode("ascii", "strict")
+            values: dict[str, int] = {}
             for line in raw.splitlines():
                 fields = line.split()
-                if len(fields) == 2 and fields[1].isdecimal():
-                    values[fields[0]] = int(fields[1], 10)
+                if (
+                    len(fields) != 2 or not fields[0]
+                    or not fields[1].isdecimal() or fields[0] in values
+                ):
+                    raise ValueError("memory.events contains a malformed or duplicate entry")
+                values[fields[0]] = int(fields[1], 10)
             value = values.get("oom_kill")
-            return value if type(value) is int and value >= 0 else None
-        except (OSError, UnicodeError, ValueError):
-            return None
-        finally:
-            if fd >= 0:
-                os.close(fd)
+            if type(value) is not int or value < 0:
+                raise ValueError("memory.events omitted a valid oom_kill counter")
+            return value
+        except (KeyError, OSError, UnicodeError, ValueError, TypeError) as exc:
+            raise TcbBlocked(
+                "pinned memory.events OOM provenance is unavailable or invalid"
+            ) from exc
 
     def _backend_owner_is_live(self, identity: RunEnvelopeIdentity) -> bool:
         if identity.backend_boot_id != self._current_boot_id():

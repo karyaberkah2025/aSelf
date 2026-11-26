@@ -294,42 +294,42 @@ class SystemdTcbDaemon:
     ) -> tuple[int, str, str]:
         """Pin the SO_PEERCRED process; prefer SO_PEERPIDFD and verify starttime."""
         pid, _uid, _gid = peer_credentials
-        before = self._process_start_time(pid)
-        pidfd = -1
-        source = ""
+        # SO_PEERCRED exposes a numeric PID captured at connect time. A later
+        # pidfd_open(pid) cannot prove that the PID still names that peer: PID
+        # reuse may occur before the first /proc read. Require the kernel-issued
+        # peer pidfd so the identity is pinned atomically by the socket layer.
         try:
             raw = conn.getsockopt(
                 socket.SOL_SOCKET, _SO_PEERPIDFD, struct.calcsize("i")
             )
-            if len(raw) != struct.calcsize("i"):
-                raise OSError(errno.EPROTO, "SO_PEERPIDFD returned an invalid descriptor")
-            pidfd = struct.unpack("i", raw)[0]
-            if pidfd < 0:
-                raise OSError(errno.EBADF, "SO_PEERPIDFD returned a negative descriptor")
-            source = "SO_PEERPIDFD"
         except OSError as exc:
-            if exc.errno not in {
+            if exc.errno in {
                 errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP,
                 getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
             }:
-                raise
-            opener = getattr(os, "pidfd_open", None)
-            if opener is None:
-                raise RuntimeError("kernel/Python does not provide pidfd_open") from exc
-            pidfd = opener(pid, 0)
-            source = "PIDFD_OPEN_STARTTIME_BRACKET"
+                raise RuntimeError(
+                    "SO_PEERPIDFD is required; refusing the PID-reuse-prone pidfd_open fallback"
+                ) from exc
+            raise
+        if len(raw) != struct.calcsize("i"):
+            raise OSError(errno.EPROTO, "SO_PEERPIDFD returned an invalid descriptor")
+        pidfd = struct.unpack("i", raw)[0]
+        if pidfd < 0:
+            raise OSError(errno.EBADF, "SO_PEERPIDFD returned a negative descriptor")
         try:
             os.set_inheritable(pidfd, False)
             if os.get_inheritable(pidfd):
                 raise RuntimeError("TCB peer pidfd is unexpectedly inheritable")
-            after = self._process_start_time(pid)
-            if before != after:
-                raise RuntimeError("peer process identity changed while its pidfd was pinned")
             if self._pidfd_target_pid(pidfd) != str(pid):
                 raise RuntimeError("peer pidfd fdinfo does not identify SO_PEERCRED PID")
             if not self._pidfd_alive(pidfd):
                 raise RuntimeError("peer process exited while its identity was being pinned")
-            return pidfd, after, source
+            start_time = self._process_start_time(pid)
+            if not self._pidfd_alive(pidfd):
+                raise RuntimeError("peer process exited while its start time was being read")
+            if self._pidfd_target_pid(pidfd) != str(pid):
+                raise RuntimeError("peer pidfd target changed while its identity was being pinned")
+            return pidfd, start_time, "SO_PEERPIDFD"
         except BaseException:
             os.close(pidfd)
             raise

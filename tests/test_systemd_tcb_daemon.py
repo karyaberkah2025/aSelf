@@ -652,12 +652,32 @@ def test_tcb_peer_identity_is_pinned_to_noninheritable_pidfd():
         assert start_time == daemon._process_start_time(peer[0])
         assert daemon._pidfd_alive(pidfd)
         assert os.get_inheritable(pidfd) is False
-        assert source in {"SO_PEERPIDFD", "PIDFD_OPEN_STARTTIME_BRACKET"}
+        assert source == "SO_PEERPIDFD"
     finally:
         if pidfd >= 0:
             os.close(pidfd)
         peer_socket.close()
         client_socket.close()
+
+
+def test_tcb_peer_pidfd_fails_closed_without_so_peerpidfd(monkeypatch):
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    peer = (os.getpid(), os.getuid(), os.getgid())
+
+    class UnsupportedPeerPidfd:
+        def getsockopt(self, level, option, length):
+            assert level == socket.SOL_SOCKET
+            assert option == systemd_tcb_daemon._SO_PEERPIDFD
+            raise OSError(errno.ENOPROTOOPT, "unsupported")
+
+    def forbidden_pidfd_open(*_args, **_kwargs):
+        raise AssertionError("unsafe pidfd_open fallback must not be attempted")
+
+    monkeypatch.setattr(os, "pidfd_open", forbidden_pidfd_open)
+    with pytest.raises(RuntimeError, match="SO_PEERPIDFD is required"):
+        daemon._pin_peer_pidfd(UnsupportedPeerPidfd(), peer)
 
 
 @pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
