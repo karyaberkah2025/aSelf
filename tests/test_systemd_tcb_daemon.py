@@ -636,8 +636,33 @@ def test_tcb_peer_pidfd_fails_closed_without_so_peerpidfd(monkeypatch):
         raise AssertionError("unsafe pidfd_open fallback must not be attempted")
 
     monkeypatch.setattr(os, "pidfd_open", forbidden_pidfd_open)
-    with pytest.raises(RuntimeError, match="SO_PEERPIDFD is required"):
+    with pytest.raises(RuntimeError, match="SO_PEERPIDFD is unsupported"):
         daemon._pin_peer_pidfd(UnsupportedPeerPidfd(), peer)
+
+
+@pytest.mark.parametrize(
+    ("error_number", "message"),
+    [
+        (errno.EINVAL, "SO_PEERPIDFD rejected the option or descriptor length"),
+        (errno.ESRCH, "SO_PEERPIDFD peer exited before identity pinning"),
+    ],
+)
+def test_tcb_peer_pidfd_classifies_invalid_option_and_exited_peer(
+    error_number, message
+):
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    peer = (os.getpid(), os.getuid(), os.getgid())
+
+    class FailedPeerPidfd:
+        def getsockopt(self, level, option, length):
+            assert level == socket.SOL_SOCKET
+            assert option == systemd_tcb_daemon._SO_PEERPIDFD
+            raise OSError(error_number, "kernel rejected peer pidfd query")
+
+    with pytest.raises(RuntimeError, match=message):
+        daemon._pin_peer_pidfd(FailedPeerPidfd(), peer)
 
 
 @pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
