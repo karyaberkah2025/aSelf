@@ -49,18 +49,18 @@ class CgroupEvidence:
     filesystem_magic: int
 
     def validate(self) -> None:
-        if not self.boot_id or len(self.boot_id) > 64:
-            raise ValueError("invalid boot_id")
-        if not self.unit_name.startswith("frontier-") or len(self.unit_name) > 255:
-            raise ValueError("invalid systemd unit name")
+        if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", self.boot_id, re.ASCII):
+            raise ValueError("invalid Linux boot_id")
+        if not re.fullmatch(r"frontier-run-[0-9a-f]{24}\\.service", self.unit_name, re.ASCII):
+            raise ValueError("invalid FRONTIER systemd unit name")
         if not _INVOCATION_ID.fullmatch(self.invocation_id):
             raise ValueError("invalid systemd InvocationID")
         for name in ("cgroup_device", "cgroup_inode", "cgroup_id"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive exact integer")
-        if type(self.filesystem_magic) is not int or self.filesystem_magic <= 0:
-            raise ValueError("filesystem_magic must be a positive exact integer")
+        if type(self.filesystem_magic) is not int or self.filesystem_magic != 0x63677270:
+            raise ValueError("filesystem_magic must identify cgroup v2")
 
     def canonical(self) -> dict:
         self.validate()
@@ -202,6 +202,9 @@ class ReceiptLedgerModel:
             or peer[0] <= 0
         ):
             raise ValueError("peer identity must be exact (pid, uid, gid)")
+        run_id = request.get("run_id")
+        if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
+            raise ValueError("request must contain a canonical FRONTIER run_id")
         digest = canonical_request_digest(request)
         events = self._events(request_id)
         if events:
@@ -255,6 +258,12 @@ class ReceiptLedgerModel:
             raise ReceiptBlocked("reconciliation returned an unknown state")
 
         evidence.validate()
+        if evidence.unit_name != f"frontier-{run_id}.service":
+            self._append_durable({
+                "kind": "BLOCKED", "request_id": request_id,
+                "request_digest": digest, "reason": "UNIT_IDENTITY_MISMATCH",
+            }, "blocked")
+            raise ReceiptBlocked("cgroup evidence belongs to another run unit")
         if evidence.boot_id != self.expected_boot_id:
             self._append_durable({
                 "kind": "BLOCKED", "request_id": request_id,
