@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import socket
@@ -8,7 +9,9 @@ import threading
 
 import pytest
 
-from sandbox.tcb_anchor_broker import AnchorBroker, AnchorBrokerError, AnchorStore
+from sandbox.tcb_anchor_broker import (
+    AnchorBroker, AnchorBrokerError, AnchorStore, _SO_PEERPIDFD,
+)
 
 
 def store(tmp_path):
@@ -259,10 +262,10 @@ def test_anchor_broker_rejects_connected_socket_passed_to_another_process(tmp_pa
 
 
 @pytest.mark.skipif(
-    not hasattr(os, "pidfd_open") or not hasattr(socket, "SCM_RIGHTS")
+    not hasattr(socket, "SCM_RIGHTS")
     or not hasattr(socket, "SCM_CREDENTIALS")
     or not hasattr(socket, "MSG_CMSG_CLOEXEC"),
-    reason="Linux pidfd, SCM_RIGHTS, SCM_CREDENTIALS and MSG_CMSG_CLOEXEC are required",
+    reason="Linux SCM_RIGHTS, SCM_CREDENTIALS and MSG_CMSG_CLOEXEC are required",
 )
 @pytest.mark.parametrize(
     ("ancillary_mode", "flags", "expected_error"),
@@ -285,6 +288,9 @@ def test_anchor_handler_closes_every_received_rights_fd_on_rejection(
     broker._peer_is_authorized = lambda _pid, _uid, _gid: (True, "777")
 
     pid, uid, gid = os.getpid(), os.getuid(), os.getgid()
+    pidfd = os.open("/dev/null", os.O_RDONLY)
+    broker._pidfd_target_pid = lambda _fd: str(pid)
+    broker._pidfd_alive = lambda _fd: True
     packet = json.dumps({
         "op": "read",
         "run_id": "run-" + "a" * 24,
@@ -310,8 +316,14 @@ def test_anchor_handler_closes_every_received_rights_fd_on_rejection(
             self.response = None
             self.recvmsg_args = None
 
-        def getsockopt(self, *_args):
-            return struct.pack("3i", pid, uid, gid)
+        def getsockopt(self, _level, option, *_args):
+            if option == socket.SO_PEERCRED:
+                return struct.pack("3i", pid, uid, gid)
+            if option == _SO_PEERPIDFD:
+                return struct.pack("i", pidfd)
+            if option == socket.SO_PASSCRED:
+                return 1
+            raise AssertionError(f"unexpected getsockopt option: {option}")
 
         def setsockopt(self, *_args):
             return None
@@ -336,7 +348,7 @@ def test_anchor_handler_closes_every_received_rights_fd_on_rejection(
             with pytest.raises(OSError):
                 os.fstat(descriptor)
     finally:
-        for descriptor in (write_a, write_b, read_a, read_b):
+        for descriptor in (write_a, write_b, read_a, read_b, pidfd):
             try:
                 os.close(descriptor)
             except OSError:
@@ -371,3 +383,68 @@ def test_anchor_rejects_noncanonical_whitespace_record(tmp_path):
     path.write_text(json.dumps(record, sort_keys=True, indent=2), encoding="utf-8")
     with pytest.raises(AnchorBrokerError, match="malformed or tampered"):
         anchor.read_head(run_id)
+
+@pytest.mark.skipif(
+    not hasattr(socket, "SOCK_SEQPACKET"),
+    reason="Linux AF_UNIX SOCK_SEQPACKET is required",
+)
+def test_anchor_broker_pins_socket_peer_without_pidfd_open_fallback(monkeypatch):
+    broker = object.__new__(AnchorBroker)
+    server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    peer_pid = struct.unpack(
+        "3i", server.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    )[0]
+
+    def forbidden_pidfd_open(*_args, **_kwargs):
+        raise AssertionError("anchor broker must not reopen a numeric peer PID")
+
+    monkeypatch.setattr(os, "pidfd_open", forbidden_pidfd_open, raising=False)
+    pidfd = -1
+    try:
+        pidfd = broker._pin_peer_pidfd(server, peer_pid)
+        assert broker._pidfd_target_pid(pidfd) == str(peer_pid)
+        assert broker._pidfd_alive(pidfd)
+        assert os.get_inheritable(pidfd) is False
+    finally:
+        if pidfd >= 0:
+            os.close(pidfd)
+        server.close()
+        client.close()
+
+
+def test_anchor_broker_classifies_invalid_peer_pidfd_option_separately():
+    broker = object.__new__(AnchorBroker)
+
+    class InvalidOptionSocket:
+        def getsockopt(self, *_args):
+            raise OSError(errno.EINVAL, "invalid socket option")
+
+    with pytest.raises(
+        AnchorBrokerError, match="SO_PEERPIDFD_INVALID_OPTION_OR_ABI"
+    ):
+        broker._pin_peer_pidfd(InvalidOptionSocket(), 123)
+
+
+def test_anchor_broker_closes_peer_pidfd_when_kernel_identity_mismatches():
+    broker = object.__new__(AnchorBroker)
+    descriptor = os.open("/dev/null", os.O_RDONLY)
+
+    class MismatchedPeerSocket:
+        def getsockopt(self, *_args):
+            return struct.pack("i", descriptor)
+
+    broker._pidfd_target_pid = lambda _fd: "999999"
+    broker._pidfd_alive = lambda _fd: True
+    try:
+        with pytest.raises(
+            AnchorBrokerError, match="SO_PEERPIDFD_PEER_PID_MISMATCH"
+        ):
+            broker._pin_peer_pidfd(MismatchedPeerSocket(), 123)
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+    finally:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
