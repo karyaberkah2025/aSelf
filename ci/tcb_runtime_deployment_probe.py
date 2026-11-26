@@ -585,11 +585,19 @@ try:
         raise TimeoutError("root test controller did not release backend probe")
 
     ping = client.ping()
-    if run_id not in ping.get("active_run_ids", []):
-        raise RuntimeError("TCB did not retain/adopt the live run after daemon restart")
-    statuses = [item.get("status") for item in ping.get("startup_recovery", [])]
-    if "ADOPTED_LIVE_OWNER" not in statuses:
-        raise RuntimeError("TCB restart did not report ADOPTED_LIVE_OWNER: " + repr(statuses))
+    if ping.get("tcb_authority_present") is not True:
+        raise RuntimeError("TCB health check failed after daemon restart")
+    # This is the critical restart proof: the original backend still holds the
+    # pre-restart bearer token, and the restarted daemon must have rebound its
+    # pidfd to the same live PID/starttime and restored the durable capability
+    # hash from the externally anchored start-intent before authorizing this
+    # real controller operation.
+    post_restart_prelaunch = client.verify_prelaunch(remote)
+    if post_restart_prelaunch.get("verified") is not True:
+        raise RuntimeError(
+            "TCB did not restore the original owner's capability after daemon restart: "
+            + repr(post_restart_prelaunch)
+        )
     poller = select.poll()
     poller.register(worker.pidfd, select.POLLIN)
     if poller.poll(0):
@@ -608,8 +616,8 @@ try:
         "attestation_bundle": final.get("attestation_bundle"),
         "attestation_bundle_present": "attestation_bundle" in final,
         "worker_pidfd_closed_after_finalize": worker.pidfd < 0,
-        "restart_active_run_ids": ping.get("active_run_ids", []),
-        "restart_recovery": ping.get("startup_recovery", []),
+        "restart_health": ping,
+        "restart_prelaunch_verified": post_restart_prelaunch.get("verified") is True,
     }}
     Path({str(final_path)!r}).write_text(json.dumps(result, sort_keys=True), encoding="utf-8")
     if verdict.get("status") != "VERIFIED" or verdict.get("code") != "RUN_ENVELOPE_CLOSED":
@@ -1215,8 +1223,8 @@ def main():
             raise RuntimeError("backend did not persist final TCB attestation")
         final = json.loads(final_path.read_text(encoding="utf-8"))
         evidence["rt66_daemon_restart_adoption"] = {
-            "active_run_ids": final.get("restart_active_run_ids"),
-            "startup_recovery": final.get("restart_recovery"),
+            "restart_health": final.get("restart_health"),
+            "original_owner_capability_restored": final.get("restart_prelaunch_verified") is True,
             "worker_pidfd_closed_after_finalize": final.get("worker_pidfd_closed_after_finalize"),
         }
         evidence["final_observation"] = final.get("observation", {})
@@ -1238,11 +1246,8 @@ def main():
             raise RuntimeError("TCB did not prove confinement policy was preserved")
         if observation.get("enrollment_record_verified") is not True:
             raise RuntimeError("TCB did not authenticate persisted enrollment evidence")
-        if not any(
-            item.get("status") == "ADOPTED_LIVE_OWNER"
-            for item in final.get("restart_recovery", [])
-        ):
-            raise RuntimeError("live backend run was not adopted during daemon restart")
+        if final.get("restart_prelaunch_verified") is not True:
+            raise RuntimeError("original backend capability was not restored after daemon restart")
         evidence["status"] = "PASS"
     finally:
         active_exception = sys.exc_info()[0] is not None
