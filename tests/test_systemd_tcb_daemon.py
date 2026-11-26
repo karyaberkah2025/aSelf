@@ -536,6 +536,103 @@ def test_recovered_capabilities_wait_for_fresh_authenticated_reconnect(monkeypat
     assert run_id not in daemon._operation_capabilities
 
 
+def test_pending_rebind_is_autonomously_reaped_by_tcb_without_backend_capability(monkeypatch):
+    from types import SimpleNamespace
+
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    run_id = "run-" + "9" * 24
+    identity = SimpleNamespace(run_id=run_id)
+    handle = SimpleNamespace(identity=identity)
+    calls = []
+
+    class Controller:
+        def __init__(self):
+            self._runs = {run_id: handle}
+            self.expected_public_key_fingerprint = "a" * 64
+
+        def stop_exact_invocation(self, received, timeout):
+            assert received is identity
+            assert timeout == 8.0
+            calls.append("stop")
+
+        def observe_after_stop(self, received):
+            assert received is identity
+            calls.append("observe")
+            return object()
+
+        def attest_after_stop(self, received, observation):
+            assert received is identity
+            calls.append("attest")
+            return SimpleNamespace(
+                enrollment_signature=object(),
+                observation_signature=object(),
+                public_key=b"public",
+                key_id="test-key",
+            )
+
+        def close_run(self, received):
+            assert received is handle
+            calls.append("close")
+            self._runs.pop(run_id)
+
+        def configure_startup_admission(self, recovery):
+            calls.append(("admission", recovery[0]["status"]))
+
+    daemon.controller = Controller()
+    daemon.startup_recovery = [{
+        "run_id": run_id,
+        "status": "CAPABILITY_REBIND_PENDING",
+    }]
+    daemon._operation_capabilities = {}
+    daemon._pending_reap_retry_at = {}
+    monkeypatch.setattr(
+        systemd_tcb_daemon,
+        "evaluate_run_envelope",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            verified=False, status="QUARANTINED",
+            code="ERR_OOM_EVIDENCE_UNKNOWN",
+        ),
+    )
+
+    daemon._reap_pending_recoveries()
+
+    assert calls[:4] == ["stop", "observe", "attest", "close"]
+    assert daemon.startup_recovery[0]["status"] == "TERMINATED_ORPHAN_INCOMPLETE"
+    assert "QUARANTINED:ERR_OOM_EVIDENCE_UNKNOWN" in daemon.startup_recovery[0]["reason"]
+    assert not daemon._pending_reap_retry_at
+
+
+def test_pending_rebind_reaper_retries_without_restoring_peer_capability():
+    from types import SimpleNamespace
+
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    run_id = "run-" + "e" * 24
+    handle = SimpleNamespace(identity=SimpleNamespace(run_id=run_id))
+
+    class Controller:
+        def __init__(self):
+            self._runs = {run_id: handle}
+
+        def stop_exact_invocation(self, *_args):
+            raise RuntimeError("temporary systemd failure")
+
+    daemon.controller = Controller()
+    daemon.startup_recovery = [{
+        "run_id": run_id,
+        "status": "CAPABILITY_REBIND_PENDING",
+    }]
+    daemon._pending_reap_retry_at = {}
+    daemon._reap_pending_recoveries()
+
+    assert daemon.startup_recovery[0]["status"] == "CAPABILITY_REBIND_PENDING"
+    assert "temporary systemd failure" in daemon.startup_recovery[0]["reason"]
+    assert daemon._pending_reap_retry_at[run_id] > time.monotonic()
+
+
 def test_recovered_capability_rebind_rejects_different_boot_epoch():
     from types import SimpleNamespace
 

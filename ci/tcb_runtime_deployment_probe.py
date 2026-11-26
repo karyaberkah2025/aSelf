@@ -482,6 +482,7 @@ sys.path.insert(0, {str(repo_path)!r})
 from sandbox.execution_backend import SandboxExecutionBackend, CgroupV2Manager
 from sandbox.clone3_enrollment import launch_with_native_clone3
 from sandbox.payload_binding import create_sealed_payload_memfd
+from sandbox.systemd_tcb_client import TcbClientError
 
 runtime = Path({str(runtime)!r})
 backend = SandboxExecutionBackend(
@@ -600,10 +601,26 @@ try:
     # The original backend retains its pre-restart bearer token. The restarted
     # daemon must rebind the same live PID/starttime and restore the durable
     # capability hash from the externally anchored start-intent.
-    post_restart_prelaunch = client.verify_prelaunch(remote)
+    try:
+        post_restart_prelaunch = client.verify_prelaunch(remote)
+    except TcbClientError as exc:
+        if "TCB_OPERATION_CAPABILITY_DENIED" not in str(exc):
+            raise
+        # Expected fail-closed contract: daemon restart invalidates the old
+        # process-local pidfd and bearer token. TCB's startup reaper, not the
+        # backend, owns StopUnit cleanup. Do not call abort with a revoked token.
+        Path({str(final_path)!r}).write_text(json.dumps({{
+            "recovery": "REVOKED_AND_REAPED",
+            "restart_health": ping,
+            "restart_prelaunch_verified": False,
+            "restart_capability_revoked": True,
+            "expected_error": "TCB_OPERATION_CAPABILITY_DENIED",
+        }}, sort_keys=True), encoding="utf-8")
+        run_closed = True
+        raise SystemExit(0)
     if post_restart_prelaunch.get("verified") is not True:
         raise RuntimeError(
-            "TCB did not restore the original owner's capability after daemon restart: "
+            "TCB unexpectedly returned an unverified operation after daemon restart: "
             + repr(post_restart_prelaunch)
         )
 
@@ -1380,6 +1397,36 @@ def main():
         if not final_path.is_file():
             raise RuntimeError("backend did not persist final TCB attestation")
         final = json.loads(final_path.read_text(encoding="utf-8"))
+        if final.get("recovery") == "REVOKED_AND_REAPED":
+            unit_state = ""
+            unit_sub_state = ""
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
+                state = run([
+                    "systemctl", "show", report["unit_name"],
+                    "--property=ActiveState", "--property=SubState", "--value",
+                ], check=False)
+                values = state.stdout.splitlines()
+                if len(values) >= 2:
+                    unit_state, unit_sub_state = values[0].strip(), values[1].strip()
+                if unit_state == "inactive" and unit_sub_state == "dead":
+                    break
+                time.sleep(0.1)
+            if (unit_state, unit_sub_state) != ("inactive", "dead"):
+                raise RuntimeError(
+                    "TCB revoked the old capability but did not autonomously stop the run: "
+                    f"ActiveState={unit_state!r} SubState={unit_sub_state!r}"
+                )
+            evidence["rt66_daemon_restart_adoption"] = {
+                "restart_health": final.get("restart_health"),
+                "original_owner_capability_restored": False,
+                "restart_capability_revoked": final.get("restart_capability_revoked") is True,
+                "autonomous_cleanup": "UNIT_INACTIVE_DEAD",
+                "worker_execution": "NOT_EXERCISED",
+            }
+            evidence["restart_recovery_contract"] = "REVOKE_AND_REAP_QUARANTINED"
+            evidence["status"] = "PASS"
+            return
         evidence["rt66_daemon_restart_adoption"] = {
             "restart_health": final.get("restart_health"),
             "original_owner_capability_restored": final.get("restart_prelaunch_verified") is True,

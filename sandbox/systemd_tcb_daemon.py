@@ -243,6 +243,8 @@ class SystemdTcbDaemon:
         self.startup_recovery = self.controller.recover_startup_orphans()
         self.controller.configure_startup_admission(self.startup_recovery)
         self._restore_recovered_operation_capabilities()
+        self._pending_reap_retry_at: dict[str, float] = {}
+        self._reap_pending_recoveries()
         self.controller.configure_startup_admission(self.startup_recovery)
 
     def _peer_credentials(self, conn: socket.socket) -> tuple[int, int, int]:
@@ -450,8 +452,74 @@ class SystemdTcbDaemon:
             item["status"] = "CAPABILITY_REBIND_PENDING"
             item["reason"] = (
                 "fresh authenticated SO_PEERPIDFD reconnect and durable capability "
-                "epoch rotation are required; saved-PID restoration is disabled"
+                "epoch rotation are unavailable; TCB must autonomously stop and "
+                "quarantine this run; saved-PID restoration is disabled"
             )
+
+    def _reap_pending_recoveries(self) -> None:
+        """Autonomously terminate recovered runs whose bearer capabilities cannot be rebound.
+
+        A daemon restart invalidates the old process-local pidfd and all bearer
+        tokens. Until a durable reconnect/epoch protocol exists, only the TCB
+        may perform cleanup; the backend is not asked to authorize its own abort.
+        This is deliberately destructive to in-flight work but preserves the
+        security invariant that no unproven peer regains run authority.
+        """
+        now = time.monotonic()
+        for item in self.startup_recovery:
+            if type(item) is not dict or item.get("status") != "CAPABILITY_REBIND_PENDING":
+                continue
+            run_id = item.get("run_id")
+            if type(run_id) is not str:
+                item["status"] = "CAPABILITY_REBIND_BLOCKED"
+                item["reason"] = "pending recovery omitted a canonical run ID"
+                continue
+            retry_at = self._pending_reap_retry_at.get(run_id, 0.0)
+            if now < retry_at:
+                continue
+            handle = self.controller._runs.get(run_id)
+            if handle is None:
+                item["status"] = "CAPABILITY_REBIND_BLOCKED"
+                item["reason"] = "pending recovery has no identity-bearing TCB handle"
+                self._pending_reap_retry_at.pop(run_id, None)
+                continue
+            try:
+                self.controller.stop_exact_invocation(handle.identity, 8.0)
+                observation = self.controller.observe_after_stop(handle.identity)
+                bundle = self.controller.attest_after_stop(handle.identity, observation)
+                verdict = evaluate_run_envelope(
+                    handle.identity,
+                    observation,
+                    enrollment_signature=bundle.enrollment_signature,
+                    observation_signature=bundle.observation_signature,
+                    attestation_public_key=bundle.public_key,
+                    expected_key_id=bundle.key_id,
+                    expected_public_key_fingerprint=(
+                        self.controller.expected_public_key_fingerprint
+                    ),
+                )
+                self.controller.close_run(handle)
+                self._revoke_operation_capabilities(run_id)
+                item["status"] = (
+                    "TERMINATED_ORPHAN_VERIFIED"
+                    if verdict.verified
+                    else "TERMINATED_ORPHAN_INCOMPLETE"
+                )
+                item["reason"] = (
+                    "TCB autonomously stopped the recovered run after daemon restart; "
+                    f"trust_verdict={verdict.status}:{verdict.code}"
+                )
+                self._pending_reap_retry_at.pop(run_id, None)
+                self.controller.configure_startup_admission(self.startup_recovery)
+            except Exception as exc:
+                # Keep the identity-bearing handle and UnitPin. The selector
+                # loop retries this idempotent WAL recovery; no peer token is
+                # restored and the affected run remains admission-blocked.
+                item["reason"] = (
+                    "TCB autonomous cleanup is pending retry: "
+                    f"{type(exc).__name__}: {str(exc)[:256]}"
+                )
+                self._pending_reap_retry_at[run_id] = now + 1.0
 
     def _revoke_operation_capabilities(self, run_id: str) -> None:
         record = self._operation_capabilities.pop(run_id, None)
@@ -751,6 +819,7 @@ class SystemdTcbDaemon:
 
         try:
             while stop_event is None or not stop_event.is_set():
+                self._reap_pending_recoveries()
                 now = time.monotonic()
                 for conn, (_peer, deadline, _reserved) in list(clients.items()):
                     if now >= deadline:
@@ -758,6 +827,8 @@ class SystemdTcbDaemon:
 
                 deadlines = [deadline for _peer, deadline, _reserved in clients.values()]
                 timeout = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
+                if self._pending_reap_retry_at:
+                    timeout = 1.0 if timeout is None else min(timeout, 1.0)
                 if stop_event is not None:
                     timeout = 0.05 if timeout is None else min(timeout, 0.05)
                 events = selector.select(timeout)
