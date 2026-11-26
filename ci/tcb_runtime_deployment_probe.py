@@ -1383,7 +1383,16 @@ def main():
         evidence["rt66_daemon_restart_adoption"] = {
             "restart_health": final.get("restart_health"),
             "original_owner_capability_restored": final.get("restart_prelaunch_verified") is True,
-            "worker_pidfd_closed_after_finalize": final.get("worker_pidfd_closed_after_finalize"),
+            "worker_execution": final.get("worker_execution"),
+        }
+        evidence["clone3_worker_launch"] = {
+            "status": "NOT_VALIDATED",
+            "reason": (
+                "The current launcher requires the caller UID/GID to equal the target "
+                "worker UID/GID while the backend is a distinct principal. NoNewPrivileges "
+                "and the empty capability set are intentionally preserved; no privilege "
+                "weakening is used to bypass this architecture mismatch."
+            ),
         }
         evidence["final_observation"] = final.get("observation", {})
         evidence["final_verdict"] = final.get("verdict", {})
