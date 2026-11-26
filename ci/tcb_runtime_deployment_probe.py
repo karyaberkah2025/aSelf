@@ -829,7 +829,7 @@ def main():
                 "pre-existing FRONTIER TCB deployment paths; refusing to overwrite: "
                 + ", ".join(collisions)
             )
-        account_owner_marker = f"FRONTIER_TCB_PROBE_{token}"
+        account_owner_marker = f"FRONTIER_TCB_PROBE_{uuid.uuid4().hex}"
         for name, uid in zip(names, ids):
             account_create(name, uid, account_owner_marker)
             created_accounts.append((name, uid, account_owner_marker))
