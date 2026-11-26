@@ -53,9 +53,11 @@ class FakeUnitPin:
             "Result": "signal",
         }
         self.read_count = 0
+        self.interfaces_seen = []
 
     def read_properties(self, _names, interfaces=None):
         self.read_count += 1
+        self.interfaces_seen.append(dict(interfaces or {}))
         return self.before if self.read_count == 1 else self.after
 
     def stop_and_wait(self, timeout=None):
@@ -160,6 +162,20 @@ def setup(tmp_path, *, pin=None, cgroup=None, path_state="same", loaded=True):
         sleep=lambda _seconds: None,
     )
     return identity, journal, pin, coordinator
+
+
+def test_stop_recovery_reads_invocation_id_from_unit_interface(tmp_path):
+    pin = FakeUnitPin()
+    coordinator = StopRecoveryCoordinator.__new__(StopRecoveryCoordinator)
+
+    properties = coordinator._read_properties(pin)
+
+    assert properties["InvocationID"] == "b" * 32
+    assert pin.interfaces_seen == [{
+        "Restart": "org.freedesktop.systemd1.Service",
+        "NRestarts": "org.freedesktop.systemd1.Service",
+        "Result": "org.freedesktop.systemd1.Service",
+    }]
 
 
 def test_stop_done_and_direct_empty_are_durably_anchored(tmp_path):
