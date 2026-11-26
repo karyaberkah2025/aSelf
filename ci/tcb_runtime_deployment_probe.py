@@ -410,7 +410,7 @@ def _termination_mode_is_closed(observation: dict, verdict: dict | None = None) 
         observation.get("n_restarts") == 0,
         isinstance(observation.get("unit_result"), str) and bool(observation.get("unit_result")),
         isinstance(unit_name, str)
-        and re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\\.service", unit_name) is not None,
+        and re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\.service", unit_name) is not None,
         control_group == "/system.slice/" + unit_name,
         isinstance(invocation_id, str)
         and re.fullmatch(r"[0-9a-f]{32}", invocation_id) is not None,
