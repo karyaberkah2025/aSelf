@@ -172,6 +172,7 @@ def test_stop_recovery_reads_invocation_id_from_unit_interface(tmp_path):
 
     assert properties["InvocationID"] == "b" * 32
     assert pin.interfaces_seen == [{
+        "ControlGroup": "org.freedesktop.systemd1.Service",
         "Restart": "org.freedesktop.systemd1.Service",
         "NRestarts": "org.freedesktop.systemd1.Service",
         "Result": "org.freedesktop.systemd1.Service",
