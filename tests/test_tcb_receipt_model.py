@@ -163,6 +163,34 @@ def test_receipt_mac_detects_evidence_tampering():
     assert not h.ledger.verify_receipt(tampered)
 
 
+def test_receipt_mac_detects_peer_identity_tampering():
+    h = Harness()
+    receipt = h.execute()
+    tampered = copy.deepcopy(receipt)
+    object.__setattr__(tampered, "peer", (4243, 1001, 1001))
+    assert not h.ledger.verify_receipt(tampered)
+
+
+def test_result_fsync_failure_recovers_observed_effect_without_duplicate():
+    def fail(label):
+        if label == "result":
+            raise OSError("simulated result fsync failure")
+    h = Harness(fsync=fail)
+    with pytest.raises(OSError):
+        h.execute()
+    assert h.ledger.poisoned
+    assert h.apply_count == 1
+
+    recovered = ReceiptLedgerModel(mac_key=b"k" * 32, expected_boot_id=BOOT)
+    recovered.journal = copy.deepcopy(h.ledger.journal)
+    recovered.effects = h.ledger.effects
+    h.ledger = recovered
+    receipt = h.execute()
+    assert receipt.outcome == "RECOVERED"
+    assert h.apply_count == 1
+    assert h.ledger.verify_receipt(receipt)
+
+
 @pytest.mark.parametrize(
     "changes",
     [
