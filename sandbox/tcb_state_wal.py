@@ -617,6 +617,7 @@ class StopRecoveryJournal:
                 or cleanup.get("parent_ino") != stop.get("parent_ino")
                 or (
                     type(stop.get("oom_kill_count_before")) is int
+                    and type(cleanup.get("oom_kill_count")) is int
                     and cleanup.get("oom_kill_count") < stop["oom_kill_count_before"]
                 )
             ):
