@@ -9,6 +9,7 @@ import stat
 import struct
 import select
 import shutil
+import signal
 import site
 import subprocess
 import sys
@@ -1062,21 +1063,6 @@ if observed_pid <= 0 or observed_pid != os.getpid():
     )
 print("WORKER_GETPID_ALLOWLIST=PASS")
 
-if os.uname().machine == "x86_64":
-    x32_getpid_nr = getpid_nr | 0x40000000
-    ctypes.set_errno(0)
-    x32_result = libc.syscall(x32_getpid_nr, 0, 0, 0, 0, 0, 0)
-    x32_errno = ctypes.get_errno()
-    if x32_result != -1 or x32_errno not in (errno.EPERM, errno.ENOSYS):
-        raise SystemExit(
-            f"x32 ABI probe was not rejected: result={x32_result} errno={x32_errno}"
-        )
-    print(
-        "WORKER_X32_ABI=DENIED"
-        if x32_errno == errno.EPERM
-        else "WORKER_X32_ABI=KERNEL_UNAVAILABLE"
-    )
-
 for name in sorted(required):
     number = seccomp.seccomp_syscall_resolve_name(name.encode("ascii"))
     if number < 0:
@@ -1134,8 +1120,6 @@ print("WORKER_DEFAULT_DENY=PASS")
     assert "WORKER_FD_CLOEXEC_ALLOWLIST=PASS" in result.stdout
     assert "WORKER_IOCTL_ARGUMENT_FILTER=PASS" in result.stdout
     assert "WORKER_GETPID_ALLOWLIST=PASS" in result.stdout
-    if "WORKER_X32_ABI=DENIED" not in result.stdout:
-        assert "WORKER_X32_ABI=KERNEL_UNAVAILABLE" in result.stdout or sys.platform != "linux"
     assert "WORKER_KERNEL_ESCAPE_SYSCALLS=DENIED" in result.stdout
     assert "WORKER_DEFAULT_DENY=PASS" in result.stdout
 
@@ -1171,6 +1155,62 @@ print("WORKER_FD_CLEANUP=PASS")
     )
     assert result.returncode == 0, result.stderr + result.stdout
     assert "WORKER_FD_CLEANUP=PASS" in result.stdout
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.uname().machine != "x86_64",
+    reason="x32 ABI probe is specific to x86_64 Linux",
+)
+def test_worker_x32_abi_probe_is_rejected_by_filter_or_kernel():
+    """A SIGSYS is an expected security outcome; isolate it from the main probes."""
+    repo_root = Path(__file__).resolve().parents[1]
+    code = r"""
+import ctypes
+import errno
+import sys
+sys.path.insert(0, sys.argv[1])
+from sandbox.seccomp_policy import install_worker_lockdown
+
+seccomp = ctypes.CDLL("libseccomp.so.2")
+seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+seccomp.seccomp_syscall_resolve_name.restype = ctypes.c_int
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.argtypes = [ctypes.c_long] * 7
+libc.syscall.restype = ctypes.c_long
+
+install_worker_lockdown()
+native_getpid = seccomp.seccomp_syscall_resolve_name(b"getpid")
+if native_getpid < 0:
+    raise SystemExit("cannot resolve native getpid")
+x32_getpid = native_getpid | 0x40000000
+ctypes.set_errno(0)
+result = libc.syscall(x32_getpid, 0, 0, 0, 0, 0, 0)
+observed = ctypes.get_errno()
+if result == -1 and observed in (errno.EPERM, errno.ENOSYS):
+    print("WORKER_X32_ABI=DENIED" if observed == errno.EPERM
+          else "WORKER_X32_ABI=KERNEL_UNAVAILABLE")
+    raise SystemExit(0)
+raise SystemExit(
+    f"x32 ABI unexpectedly returned: result={result} errno={observed}"
+)
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", code, str(repo_root)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    # Some libseccomp/kernel combinations use an architecture-dispatch
+    # SECCOMP_RET_KILL_PROCESS guard, which surfaces as SIGSYS (31).
+    assert result.returncode in (0, -signal.SIGSYS), result.stderr + result.stdout
+    if result.returncode == 0:
+        assert (
+            "WORKER_X32_ABI=DENIED" in result.stdout
+            or "WORKER_X32_ABI=KERNEL_UNAVAILABLE" in result.stdout
+        )
+
+
 
 def test_worker_lockdown_denies_inherited_io_uring_ring_fd():
     repo_root = Path(__file__).resolve().parents[1]
