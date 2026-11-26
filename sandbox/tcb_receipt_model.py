@@ -51,7 +51,7 @@ class CgroupEvidence:
     def validate(self) -> None:
         if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", self.boot_id, re.ASCII):
             raise ValueError("invalid Linux boot_id")
-        if not re.fullmatch(r"frontier-run@[0-9a-f]{24}\.service", self.unit_name, re.ASCII):
+        if not re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\.service", self.unit_name, re.ASCII):
             raise ValueError("invalid FRONTIER systemd unit name")
         if not _INVOCATION_ID.fullmatch(self.invocation_id):
             raise ValueError("invalid systemd InvocationID")
