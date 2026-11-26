@@ -241,6 +241,7 @@ class SystemdTcbDaemon:
             wal_anchor=self.wal_anchor,
         )
         self.startup_recovery = self.controller.recover_startup_orphans()
+        self.controller.configure_startup_admission(self.startup_recovery)
 
     def _peer_credentials(self, conn: socket.socket) -> tuple[int, int, int]:
         raw = conn.getsockopt(
@@ -396,36 +397,9 @@ class SystemdTcbDaemon:
         observed = hashlib.sha256(token.encode("ascii")).digest()
         return hmac.compare_digest(observed, expected)
 
-    _STARTUP_RECOVERY_SAFE_STATUSES = frozenset({
-        "ADOPTED_LIVE_OWNER",
-        "PRESERVED_PENDING_LIVE_OWNER",
-        "RECOVERED_VERIFIED_GC",
-        "TERMINATED_ORPHAN_VERIFIED",
-    })
-
-    def _enrollment_admission_blockers(self) -> tuple[str, ...]:
-        """Fail closed when startup reconciliation leaves any unresolved run.
-
-        A name-only orphan is never stopped or adopted. Until an operator or a
-        stronger identity-bearing recovery path resolves it, new enrollments
-        are denied so repeated retries cannot turn an ambiguous side effect
-        into an unbounded systemd-unit/process farm.
-        """
-        recovery = getattr(self, "startup_recovery", None)
-        if type(recovery) not in (list, tuple):
-            return ("STARTUP_RECOVERY_UNTRUSTED",)
-        blockers = []
-        for item in recovery:
-            if type(item) is not dict or type(item.get("status")) is not str:
-                blockers.append("STARTUP_RECOVERY_UNTRUSTED")
-                continue
-            status = item["status"]
-            if status not in self._STARTUP_RECOVERY_SAFE_STATUSES:
-                run_id = item.get("run_id")
-                if type(run_id) is not str or not run_id:
-                    run_id = "unknown"
-                blockers.append(f"{run_id}:{status}")
-        return tuple(blockers)
+    def _enrollment_admission_blockers(self, run_id: str) -> tuple[str, ...]:
+        """Delegate admission decisions to the controller's side-effect guard."""
+        return self.controller.startup_admission_blockers(run_id)
 
     def _handle_packet(
         self,
@@ -449,31 +423,20 @@ class SystemdTcbDaemon:
         if op == "ping":
             if received_fds:
                 raise ValueError("ping request must not carry file descriptors")
+            # Do not disclose run IDs, quarantine reasons, WAL state, policy
+            # bindings, or capability-holder inventory over the health probe.
             _send(conn, {
                 "ok": True,
-                "tcb_uid": os.getuid(),
-                "tcb_gid": os.getgid(),
                 "tcb_authority_present": self.controller.tcb_authority_present,
-                "startup_recovery_complete": True,
-                "startup_recovery": list(self.startup_recovery),
-                "enrollment_admission_allowed": not self._enrollment_admission_blockers(),
-                "enrollment_admission_blockers": list(self._enrollment_admission_blockers()),
-                "active_run_ids": sorted(
-                    run_id for run_id, record in self._operation_capabilities.items()
-                    if record.get("peer_credentials") == tuple(peer_credentials)
-                    and run_id in self.controller._runs
-                ),
-                "public_key_fingerprint": self.controller.expected_public_key_fingerprint,
-                "policy_binding": self.controller.policy_binding(),
             })
             return
         if op == "enroll":
-            blockers = self._enrollment_admission_blockers()
+            run_id = request.get("run_id")
+            blockers = self._enrollment_admission_blockers(run_id)
             if blockers:
                 _send(conn, {
                     "ok": False,
                     "error": "TCB_ENROLLMENT_ADMISSION_BLOCKED",
-                    "blockers": list(blockers),
                 })
                 return
             if len(received_fds) != 1:
