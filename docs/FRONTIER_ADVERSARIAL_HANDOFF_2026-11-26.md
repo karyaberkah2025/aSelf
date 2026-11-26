@@ -132,4 +132,4 @@ Run #72:
 - Artifact frontier-cleanup-regression-evidence, ID 15090173511, expires 2026-12-03
 - Run: https://github.com/karyaberkah2025/aSelf/actions/runs/45762097883
 
-The first-record deadline test was tightened after Run #72 to assert that the idle peer itself observes EOF when the daemon expires the unauthenticated connection. That revision needs its own green workflow run before it can inherit the Run #72 validation evidence.
+The first-record deadline test was tightened after Run #72 to assert that the idle peer itself observes EOF when the daemon expires the unauthenticated connection. This exact source revision was green in Run #73: 711 passed, 1 deselected, 0 failed; static gates SUCCESS; strict lifecycle PASS; runner kernel Linux 7.0.0-1017-azure. Artifact ID 15090640313 (expires 2026-12-03). Run: https://github.com/karyaberkah2025/aSelf/actions/runs/45762286700.
