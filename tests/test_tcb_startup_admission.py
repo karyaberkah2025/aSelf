@@ -138,6 +138,11 @@ def test_controller_begin_run_rechecks_quarantine_before_any_side_effect():
             peer_pid=1234,
             peer_uid=61001,
             peer_gid=61001,
+            operation_capability_hashes={
+                "verify_prelaunch": "1" * 64,
+                "finalize": "2" * 64,
+                "abort": "3" * 64,
+            },
         )
 
 
@@ -153,6 +158,11 @@ def test_controller_begin_run_allows_other_run_past_quarantine_gate():
             peer_pid=1234,
             peer_uid=61001,
             peer_gid=61001,
+            operation_capability_hashes={
+                "verify_prelaunch": "1" * 64,
+                "finalize": "2" * 64,
+                "abort": "3" * 64,
+            },
         )
 
 
