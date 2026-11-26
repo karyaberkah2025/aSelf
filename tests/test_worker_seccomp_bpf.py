@@ -797,6 +797,7 @@ def test_worker_lockdown_denies_executable_memory_transitions_at_runtime():
     code = r"""
 import ctypes
 import errno
+import os
 import sys
 sys.path.insert(0, sys.argv[1])
 from sandbox.seccomp_policy import install_worker_lockdown
