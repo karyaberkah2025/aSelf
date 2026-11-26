@@ -827,8 +827,9 @@ def main():
     runtime_parent_preexisting = runtime_parent.exists() or runtime_parent.is_symlink()
     runtime_parent_identity: tuple[int, int, int, int] | None = None
     socket_path = runtime_parent / "control.sock"
-    repo_path = Path(f"/opt/frontier-tcb-runtime-{token}")
-    venv_path = Path(f"/opt/frontier-tcb-venv-{token}")
+    runtime_install_root = Path(f"/var/lib/frontier-tcb-runtime-{token}")
+    repo_path = runtime_install_root / "source"
+    venv_path = runtime_install_root / "venv"
     libexec = Path(f"/usr/libexec/frontier-tcb-runtime-{token}")
     runtime_scratch = SafeProbeDir(Path("/var/tmp") / f"frontier-tcb-runtime-{token}")
     runtime = runtime_scratch.path
@@ -852,7 +853,7 @@ def main():
         runtime_scratch.__enter__()
         reserved_paths = (
             config_dir, state_dir, runtime_parent, run_template_path,
-            service_path, rule_path, repo_path, venv_path, libexec,
+            service_path, rule_path, runtime_install_root, repo_path, venv_path, libexec,
             anchor_config_dir, anchor_state_dir, anchor_runtime_parent,
             anchor_service_path,
         )
@@ -880,6 +881,10 @@ def main():
         os.chown(state_dir, tcb.pw_uid, tcb.pw_gid)
         os.chmod(state_dir, 0o700)
         _register_owned_path(state_dir, owned_paths)
+        runtime_install_root.mkdir(mode=0o755)
+        os.chown(runtime_install_root, 0, 0)
+        os.chmod(runtime_install_root, 0o755)
+        _register_owned_path(runtime_install_root, owned_paths)
         anchor_config_dir.mkdir(mode=0o755)
         os.chown(anchor_config_dir, 0, 0)
         os.chmod(anchor_config_dir, 0o755)
@@ -1422,7 +1427,7 @@ def main():
             cleanup_errors.append(f"systemd daemon-reload failed: {type(exc).__name__}: {exc}")
         for path in (
             rule_path, service_path, anchor_service_path, run_template_path, libexec,
-            repo_path, venv_path, state_dir, config_dir, anchor_state_dir,
+            repo_path, venv_path, runtime_install_root, state_dir, config_dir, anchor_state_dir,
             anchor_config_dir, runtime,
         ):
             _remove_owned_path(path, owned_paths, cleanup_errors)
