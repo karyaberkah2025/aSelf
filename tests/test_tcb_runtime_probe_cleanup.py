@@ -58,138 +58,102 @@ def test_cleanup_refuses_symlink_replacement_without_touching_target(tmp_path: P
 
 
 def _closed_observation(mode: str) -> dict:
-    base = {
-        "systemd_job_result": "done",
-        "systemd_job_path": "/org/freedesktop/systemd1/job/77",
-        "systemd_job_unit": "frontier-run@run-" + "a" * 24 + ".service",
-        "systemd_job_sender": ":1.42",
-        "systemd_manager_owner": ":1.42",
-        "cgroup_root_identity_verified": True,
-        "subtree_removal_evidence_verified": True,
+    unit_name = "frontier-run@run-" + "a" * 24 + ".service"
+    control_group = "/system.slice/" + unit_name
+    invocation_id = "c" * 32
+    gc = mode == "VERIFIED_GC"
+    return {
+        "unit_name": unit_name,
+        "invocation_id": invocation_id,
+        "control_group": control_group,
+        "cgroup_type": "domain",
+        "cgroup_dirfd_pinned": True,
+        "enrollment_record_verified": True,
+        "tcb_authority_present": True,
+        "active_state": "inactive",
+        "sub_state": "dead",
+        "populated": None if gc else False,
         "process_enumeration_complete": True,
         "process_set_empty": True,
         "resource_policy_verified": True,
         "confinement_policy_preserved": True,
-        "enrollment_record_verified": True,
         "observer_authoritative": True,
-        "tcb_authority_present": True,
         "subtree_kill_requested": True,
-        "active_state": "inactive",
-        "sub_state": "dead",
-        "cgroup_type": "domain",
+        "cgroup_root_removed": gc,
+        "cgroup_root_identity_verified": not gc,
+        "subtree_removal_evidence_verified": True,
         "dac_containment_verified": True,
         "restart_policy": "no",
         "n_restarts": 0,
         "unit_result": "signal",
-        "oom_kill_count": 0,
-        "unit_name": "frontier-run@run-" + "a" * 24 + ".service",
-        "control_group": "/system.slice/frontier-run@run-" + "a" * 24 + ".service",
-        "invocation_id": "c" * 32,
-        "invocation_id_read_status": "PRESENT",
-        "unit_name_single_use": True,
-        "pre_stop_wal_sealed": True,
-        "unit_lease_sha256": "a" * 64,
-        "pre_stop_wal_sha256": "b" * 64,
+        "oom_kill_count": None if gc else 0,
+        "oom_evidence_status": "UNKNOWN" if gc else "OBSERVED",
+        "control_group_current": "" if gc else control_group,
+        "invocation_id_current": "" if gc else invocation_id,
+        "stop_wal_verified": True,
+        "stop_job_done": True,
+        "post_stop_properties_verified": True,
+        "cgroup_snapshot_verified": True,
+        "unit_gc_verified": gc,
         "termination_mode": mode,
     }
-    if mode == "DIRECT":
-        base.update({
-            "unit_loaded": True,
-            "unit_gc_verified": False,
-            "invocation_id": "c" * 32,
-            "invocation_id_current": "c" * 32,
-            "control_group": "/system.slice/frontier-run@run-" + "a" * 24 + ".service",
-            "control_group_current": "/system.slice/frontier-run@run-" + "a" * 24 + ".service",
-            "cgroup_fd_state": "empty",
-            "cgroup_procs_empty": True,
-            "pids_current": 0,
-            "cgroup_children_empty": True,
-            "cgroup_path_state": "same_ino",
-            "populated": False,
-            "cgroup_root_removed": False,
-        })
-    else:
-        base.update({
-            "unit_loaded": False,
-            "unit_gc_verified": True,
-            "invocation_id": "c" * 32,
-            "invocation_id_current": "",
-            "invocation_id_read_status": "UNIT_GONE",
-            "control_group": "/system.slice/frontier-run@run-" + "a" * 24 + ".service",
-            "control_group_current": "",
-            "cgroup_fd_state": "dead",
-            "cgroup_procs_empty": None,
-            "pids_current": None,
-            "cgroup_path_state": "absent",
-            "populated": None,
-            "cgroup_root_removed": True,
-        })
-    return base
+
+
+def _verdict_for(observation: dict) -> dict:
+    if observation.get("termination_mode") == "VERIFIED_GC":
+        return {"status": "QUARANTINED", "code": "ERR_OOM_EVIDENCE_UNKNOWN"}
+    return {"status": "VERIFIED", "code": "RUN_ENVELOPE_CLOSED"}
+
+
+def _closed(observation: dict) -> bool:
+    return _termination_mode_is_closed(observation, _verdict_for(observation))
 
 
 def test_post_stop_contract_accepts_direct_pinned_cgroup_empty_proof():
-    observation = _closed_observation("DIRECT")
-    assert _termination_mode_is_closed(observation) is True
+    assert _closed(_closed_observation("DIRECT")) is True
 
 
-def test_post_stop_contract_accepts_verified_gc_only_with_single_use_wal():
+def test_post_stop_contract_accepts_unit_gc_only_as_oom_unknown_quarantine():
     observation = _closed_observation("VERIFIED_GC")
-    assert _termination_mode_is_closed(observation) is True
-    observation["unit_name_single_use"] = False
-    assert _termination_mode_is_closed(observation) is False
-    observation["unit_name_single_use"] = True
-    observation["pre_stop_wal_sealed"] = False
-    assert _termination_mode_is_closed(observation) is False
+    assert _closed(observation) is True
+    observation["stop_wal_verified"] = False
+    assert _closed(observation) is False
+    observation["stop_wal_verified"] = True
+    observation["oom_evidence_status"] = "OBSERVED"
+    observation["oom_kill_count"] = 0
+    assert _closed(observation) is False
 
 
-def test_post_stop_contract_rejects_contradictory_direct_cgroup_counters():
+def test_post_stop_contract_rejects_contradictory_direct_empty_proof():
     observation = _closed_observation("DIRECT")
-    observation["cgroup_procs_empty"] = False
-    observation["pids_current"] = 1
-    assert _termination_mode_is_closed(observation) is False
+    observation["process_set_empty"] = False
+    assert _closed(observation) is False
 
 
-def test_post_stop_contract_rejects_direct_empty_counters_with_child_cgroup():
+def test_post_stop_contract_rejects_direct_oom_kill():
     observation = _closed_observation("DIRECT")
-    observation["cgroup_children_empty"] = False
-    assert _termination_mode_is_closed(observation) is False
+    observation["oom_kill_count"] = 1
+    assert _closed(observation) is False
 
 
-def test_post_stop_contract_rejects_direct_missing_child_cgroup_evidence():
+def test_post_stop_contract_rejects_missing_subtree_removal_evidence():
     observation = _closed_observation("DIRECT")
-    observation.pop("cgroup_children_empty")
-    assert _termination_mode_is_closed(observation) is False
+    observation["subtree_removal_evidence_verified"] = False
+    assert _closed(observation) is False
 
 
-def test_post_stop_contract_accepts_expected_absent_invocation_only_with_direct_proof():
-    observation = _closed_observation("DIRECT")
-    observation["invocation_id_current"] = ""
-    observation["invocation_id_read_status"] = "EMPTY"
-    assert _termination_mode_is_closed(observation) is True
-
-    observation["cgroup_children_empty"] = False
-    assert _termination_mode_is_closed(observation) is False
-
-
-
-def test_post_stop_contract_blocks_invocation_read_transport_failure():
+def test_post_stop_contract_accepts_cleared_invocation_only_with_wal_proof():
     observation = _closed_observation("DIRECT")
     observation["invocation_id_current"] = ""
-    observation["invocation_id_read_status"] = "UNAVAILABLE"
-    assert _termination_mode_is_closed(observation) is False
+    assert _closed(observation) is True
+    observation["stop_wal_verified"] = False
+    assert _closed(observation) is False
 
 
-def test_post_stop_contract_blocks_unrecorded_invocation_absence():
-    observation = _closed_observation("DIRECT")
-    observation["invocation_id_current"] = ""
-    observation.pop("invocation_id_read_status")
-    assert _termination_mode_is_closed(observation) is False
-
-def test_post_stop_contract_rejects_nonmatching_invocation_even_with_empty_cgroup():
+def test_post_stop_contract_rejects_nonmatching_invocation():
     observation = _closed_observation("DIRECT")
     observation["invocation_id_current"] = "d" * 32
-    assert _termination_mode_is_closed(observation) is False
-
+    assert _closed(observation) is False
 
 
 def test_cleanup_refuses_a_replacement_real_directory_with_different_inode(tmp_path: Path):

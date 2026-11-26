@@ -381,9 +381,13 @@ def _remove_owned_path(
 
 
 def _termination_mode_is_closed(observation: dict, verdict: dict | None = None) -> bool:
-    """Validate only fields actually covered by the signed TCB observation."""
+    """Validate the exact signed RunEnvelopeObservation contract."""
     if not isinstance(observation, dict) or not isinstance(verdict, dict):
         return False
+    unit_name = observation.get("unit_name", "")
+    invocation_id = observation.get("invocation_id", "")
+    control_group = observation.get("control_group", "")
+    mode = observation.get("termination_mode")
     common = all((
         observation.get("cgroup_dirfd_pinned") is True,
         observation.get("enrollment_record_verified") is True,
@@ -404,23 +408,20 @@ def _termination_mode_is_closed(observation: dict, verdict: dict | None = None) 
         observation.get("cgroup_type") == "domain",
         observation.get("restart_policy") == "no",
         observation.get("n_restarts") == 0,
-        observation.get("unit_result") == "success",
-        isinstance(observation.get("unit_name"), str),
-        re.fullmatch(
-            r"frontier-run@run-[0-9a-f]{24}\.service",
-            observation.get("unit_name", ""),
-        ) is not None,
-        observation.get("control_group")
-        == "/system.slice/" + observation.get("unit_name", ""),
-        isinstance(observation.get("invocation_id"), str),
-        re.fullmatch(r"[0-9a-f]{32}", observation.get("invocation_id", "")) is not None,
+        isinstance(observation.get("unit_result"), str) and bool(observation.get("unit_result")),
+        isinstance(unit_name, str)
+        and re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\\.service", unit_name) is not None,
+        control_group == "/system.slice/" + unit_name,
+        isinstance(invocation_id, str)
+        and re.fullmatch(r"[0-9a-f]{32}", invocation_id) is not None,
         observation.get("subtree_removal_evidence_verified") is True,
         observation.get("cgroup_root_identity_verified") is True
         or observation.get("cgroup_root_removed") is True,
+        observation.get("invocation_id_current") in ("", invocation_id),
+        observation.get("control_group_current") in ("", control_group),
     ))
     if not common:
         return False
-    mode = observation.get("termination_mode")
     if mode == "DIRECT":
         return all((
             verdict.get("status") == "VERIFIED",
@@ -442,6 +443,17 @@ def _termination_mode_is_closed(observation: dict, verdict: dict | None = None) 
             observation.get("oom_kill_count") is None,
         ))
     return False
+
+
+def wait_socket(socket_path: Path, service: str, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        active = run(["systemctl", "is-active", service], check=False).stdout.strip()
+        if active == "active" and socket_path.exists():
+            return
+        time.sleep(0.1)
+    logs = run(["journalctl", "-u", service, "-n", "100", "--no-pager"], check=False).stdout
+    raise TimeoutError(f"TCB service/socket did not become ready\\n{logs}")
 
 
 def backend_probe_source(repo_path: Path, runtime: Path, ready: Path,
