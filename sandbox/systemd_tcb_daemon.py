@@ -305,7 +305,6 @@ class SystemdTcbDaemon:
         pidfd_source: str,
     ) -> dict[str, str]:
         if run_id in self._operation_capabilities:
-            os.close(pidfd)
             raise RuntimeError("operation capabilities already exist for this run")
         tokens = {name: secrets.token_hex(32) for name in _TCB_OPERATIONS}
         hashes = {

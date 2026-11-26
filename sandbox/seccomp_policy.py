@@ -235,6 +235,40 @@ def _add_nonexec_memory_allow_rules(
     return tuple(installed)
 
 
+
+def _add_cloexec_ioctl_allow_rules(
+    lib: ctypes.CDLL,
+    context: int,
+) -> tuple[str, ...]:
+    """Permit only FIOCLEX/FIONCLEX ioctls needed for descriptor hygiene."""
+    rule_add_array = getattr(lib, "seccomp_rule_add_array", None)
+    if rule_add_array is None:
+        raise SeccompUnavailable("libseccomp lacks seccomp_rule_add_array for CLOEXEC rules")
+    rule_add_array.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.POINTER(_ScmpArgCmp),
+    ]
+    rule_add_array.restype = ctypes.c_int
+    number = lib.seccomp_syscall_resolve_name(b"ioctl")
+    if number < 0:
+        raise SeccompUnavailable("required ioctl syscall cannot be resolved for FD hygiene")
+    installed: list[str] = []
+    for command, label in ((0x5451, "FIOCLEX"), (0x5450, "FIONCLEX")):
+        comparison = _ScmpArgCmp(1, SCMP_CMP_EQ, command, 0)
+        result = rule_add_array(
+            context, SCMP_ACT_ALLOW, number, 1, ctypes.byref(comparison)
+        )
+        if result != 0:
+            raise SeccompUnavailable(
+                f"libseccomp failed to add restricted ioctl {label} rule: {result}"
+            )
+        installed.append(f"ioctl:{label}")
+    return tuple(installed)
+
+
 def _load_libseccomp() -> ctypes.CDLL:
     # Prefer the SONAME directly. This avoids invoking an external lookup tool
     # from inside the restricted worker bootstrap.
@@ -320,6 +354,7 @@ def _build_filter_fd(
             _require_installed(installed, required)
         if label == "worker":
             installed += _add_nonexec_memory_allow_rules(lib, context)
+            installed += _add_cloexec_ioctl_allow_rules(lib, context)
         result = lib.seccomp_export_bpf(context, fd)
         if result != 0:
             raise SeccompUnavailable(f"seccomp_export_bpf failed for {label}: {result}")
@@ -392,6 +427,7 @@ def _install_additive_deny_filter(
             if REQUIRED_WORKER_DENY_SYSCALLS.intersection(installed):
                 raise SeccompUnavailable("worker allowlist contains a forbidden syscall")
             installed += _add_nonexec_memory_allow_rules(lib, context)
+            installed += _add_cloexec_ioctl_allow_rules(lib, context)
         _require_installed(installed, required)
         result = lib.seccomp_load(context)
         if result != 0:

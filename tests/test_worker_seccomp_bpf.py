@@ -906,6 +906,23 @@ if ioctl_result != -1 or ioctl_errno != errno.EPERM:
     raise SystemExit(
         f"unlisted ioctl did not hit default-deny: result={ioctl_result} errno={ioctl_errno}"
     )
+# Python's descriptor helper may use ioctl(FIOCLEX/FIONCLEX); only these two
+# commands are allowlisted. Arbitrary ioctl requests must still hit default-deny.
+test_fd = os.memfd_create("frontier-default-deny-control", os.MFD_CLOEXEC)
+try:
+    os.set_inheritable(test_fd, False)
+    if os.get_inheritable(test_fd):
+        raise SystemExit("CLOEXEC positive control failed")
+finally:
+    os.close(test_fd)
+ctypes.set_errno(0)
+ioctl_result = libc.syscall(ioctl_nr, -1, 0, 0, 0, 0, 0)
+ioctl_errno = ctypes.get_errno()
+if ioctl_result != -1 or ioctl_errno != errno.EPERM:
+    raise SystemExit(
+        f"unlisted ioctl did not hit default-deny: result={ioctl_result} errno={ioctl_errno}"
+    )
+print("WORKER_FD_CLOEXEC_ALLOWLIST=PASS")
 print("WORKER_KERNEL_ESCAPE_SYSCALLS=DENIED")
 print("WORKER_DEFAULT_DENY=PASS")
 """
@@ -917,6 +934,7 @@ print("WORKER_DEFAULT_DENY=PASS")
         timeout=10,
     )
     assert result.returncode == 0, result.stderr + result.stdout
+    assert "WORKER_FD_CLOEXEC_ALLOWLIST=PASS" in result.stdout
     assert "WORKER_KERNEL_ESCAPE_SYSCALLS=DENIED" in result.stdout
     assert "WORKER_DEFAULT_DENY=PASS" in result.stdout
 
