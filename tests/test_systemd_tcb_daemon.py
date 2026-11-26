@@ -668,8 +668,11 @@ def test_tcb_peer_identity_is_pinned_to_noninheritable_pidfd():
         "pos:\t0\nflags:\t02000002\n",
         "pos:\t0\nflags:\t02000002\nPid:\n",
         "pos:\t0\nflags:\t02000002\nPid:\t{pid}\nPid:\t{pid}\n",
+        "pos:\t0\nflags:\t02000002\nPid:\t0\n",
+        "pos:\t0\nflags:\t02000002\nPid:\t-1\n",
+        "pos:\t0\nflags:\t02000002\nPid:\t0{pid}\n",
     ],
-    ids=["wrong-pid", "missing-pid", "malformed-pid", "duplicate-pid"],
+    ids=["wrong-pid", "missing-pid", "malformed-pid", "duplicate-pid", "zero-pid", "negative-pid", "leading-zero-pid"],
 )
 def test_tcb_peer_pidfd_fdinfo_mismatch_fails_closed_and_closes_fd(
     monkeypatch, fdinfo_text
