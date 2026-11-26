@@ -529,6 +529,11 @@ def test_start_intent_is_durable_single_use_and_binds_backend(tmp_path):
         peer_gid=1001,
         backend_start_time="456",
         backend_boot_id="11111111-2222-3333-4444-555555555555",
+        operation_capability_hashes={
+            "verify_prelaunch": "6" * 64,
+            "finalize": "7" * 64,
+            "abort": "8" * 64,
+        },
     )
 
     raw = path.read_bytes()
@@ -559,6 +564,11 @@ def test_start_intent_is_durable_single_use_and_binds_backend(tmp_path):
             peer_gid=1001,
             backend_start_time="456",
             backend_boot_id="11111111-2222-3333-4444-555555555555",
+        operation_capability_hashes={
+            "verify_prelaunch": "6" * 64,
+            "finalize": "7" * 64,
+            "abort": "8" * 64,
+        },
         )
 
 
@@ -579,6 +589,11 @@ def test_start_intent_rejects_mismatched_unit_name(tmp_path):
             peer_gid=1001,
             backend_start_time="456",
             backend_boot_id="11111111-2222-3333-4444-555555555555",
+        operation_capability_hashes={
+            "verify_prelaunch": "6" * 64,
+            "finalize": "7" * 64,
+            "abort": "8" * 64,
+        },
         )
 
 
