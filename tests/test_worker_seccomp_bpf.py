@@ -993,7 +993,7 @@ try:
             )
     fionread_value = ctypes.c_int(0)
     ctypes.set_errno(0)
-    rc = libc.syscall(ioctl_nr, test_fd, 0x541B, ctypes.byref(fionread_value), 0, 0, 0, 0)
+    rc = libc.syscall(ioctl_nr, test_fd, 0x541B, ctypes.addressof(fionread_value), 0, 0, 0, 0)
     observed = ctypes.get_errno()
     if rc != -1 or observed != errno.EPERM:
         raise SystemExit(f"FIONREAD must be denied: rc={rc} errno={observed}")
