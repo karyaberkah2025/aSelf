@@ -21,6 +21,12 @@ class _FakeController:
         self.kwargs = kwargs
 
     def recover_startup_orphans(self):
+        return []
+
+    def configure_startup_admission(self, recovery):
+        self.startup_recovery = recovery
+
+    def startup_admission_blockers(self, _run_id):
         return ()
 
 
@@ -579,31 +585,45 @@ def test_tcb_handler_denies_same_uid_run_operation_without_capability(monkeypatc
         daemon._revoke_operation_capabilities("run-" + "d" * 24)
 
 
-def test_tcb_ping_only_discloses_callers_own_active_run_ids(monkeypatch):
+def test_tcb_ping_exposes_health_but_not_run_or_recovery_inventory(monkeypatch):
     daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
         systemd_tcb_daemon.SystemdTcbDaemon
     )
     daemon.backend_gid = os.getgid()
     daemon.allowed_client_uids = {os.getuid()}
     daemon.controller = _PingController()
-    daemon.startup_recovery = ()
-    daemon._operation_capabilities = {}
-    owner = (os.getpid(), os.getuid(), os.getgid())
-    run_id = "run-" + "e" * 24
-    pidfd = os.pidfd_open(owner[0], 0)
-    daemon._register_operation_capabilities(
-        run_id, owner, pidfd, daemon._process_start_time(owner[0]), "TEST_PIDFD"
-    )
-    daemon.controller._runs = {run_id: object(), "run-" + "f" * 24: object()}
+    daemon.startup_recovery = []
     replies = []
     monkeypatch.setattr(
         systemd_tcb_daemon, "_send", lambda _conn, payload, **_kwargs: replies.append(payload)
     )
-    try:
-        daemon._handle_packet(object(), owner, b'{"op":"ping"}', [])
-        assert replies[-1]["active_run_ids"] == [run_id]
-    finally:
-        daemon._revoke_operation_capabilities(run_id)
+    owner = (os.getpid(), os.getuid(), os.getgid())
+    daemon._handle_packet(object(), owner, b'{"op":"ping"}', [])
+    assert replies[-1] == {
+        "ok": True,
+        "tcb_authority_present": True,
+        "startup_recovery_complete": True,
+        "public_key_fingerprint": "a" * 64,
+    }
+    assert "active_run_ids" not in replies[-1]
+    assert "startup_recovery" not in replies[-1]
+    assert "enrollment_admission_blockers" not in replies[-1]
+
+
+def test_tcb_policy_binding_is_a_separate_authenticated_operation(monkeypatch):
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    daemon.backend_gid = os.getgid()
+    daemon.allowed_client_uids = {os.getuid()}
+    daemon.controller = _PingController()
+    replies = []
+    monkeypatch.setattr(
+        systemd_tcb_daemon, "_send", lambda _conn, payload, **_kwargs: replies.append(payload)
+    )
+    owner = (os.getpid(), os.getuid(), os.getgid())
+    daemon._handle_packet(object(), owner, b'{"op":"policy_binding"}', [])
+    assert replies[-1] == {"ok": True, "policy_binding": {"test": True}}
 
 
 
