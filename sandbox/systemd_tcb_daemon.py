@@ -310,10 +310,14 @@ class SystemdTcbDaemon:
             if before != after:
                 raise RuntimeError("peer process identity changed while its pidfd was pinned")
             fdinfo = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="ascii")
-            pid_rows = [
-                line.split()[1] for line in fdinfo.splitlines()
-                if line.startswith("Pid:")
-            ]
+            pid_rows = []
+            for line in fdinfo.splitlines():
+                if not line.startswith("Pid:"):
+                    continue
+                fields = line.split()
+                if len(fields) != 2 or not fields[1].isdigit():
+                    raise RuntimeError("peer pidfd fdinfo contains a malformed Pid field")
+                pid_rows.append(fields[1])
             if pid_rows != [str(pid)]:
                 raise RuntimeError("peer pidfd fdinfo does not identify SO_PEERCRED PID")
             if not self._pidfd_alive(pidfd):
