@@ -144,6 +144,96 @@ def test_clone3_fd_contract_rejects_privileged_or_ambiguous_fd_aliases(kwargs, m
         module.validate_launch_fd_contract(**kwargs)
 
 
+def test_launch_fd_contract_duplicates_reserved_fd3_for_native_protocol(tmp_path):
+    source_path = tmp_path / "source"
+    executable_path = tmp_path / "executable"
+    launcher_path = tmp_path / "launcher"
+    keep_path = tmp_path / "keep"
+    for path in (source_path, executable_path, launcher_path, keep_path):
+        path.write_bytes(b"fd-role")
+
+    try:
+        saved_fd3 = os.dup(3)
+    except OSError:
+        saved_fd3 = None
+    source_fd = os.open(source_path, os.O_RDONLY)
+    owned_fd = -1
+    opened = []
+    try:
+        if source_fd != 3:
+            os.dup2(source_fd, 3, inheritable=False)
+            os.close(source_fd)
+        executable_fd = os.open(executable_path, os.O_RDONLY)
+        launcher_fd = os.open(launcher_path, os.O_RDONLY)
+        keep_fd = os.open(keep_path, os.O_RDONLY)
+        opened.extend((executable_fd, launcher_fd, keep_fd))
+
+        (
+            cgroup_fd,
+            effective_executable_fd,
+            effective_launcher_fd,
+            effective_keep_fds,
+            owned_fd,
+        ) = module._prepare_launch_fd_contract(
+            cgroup_fd=3,
+            executable_fd=executable_fd,
+            launcher_fd=launcher_fd,
+            keep_fds=(keep_fd,),
+        )
+
+        assert cgroup_fd >= 4 and cgroup_fd != 3
+        assert os.fstat(cgroup_fd).st_ino == os.fstat(3).st_ino
+        assert os.get_inheritable(cgroup_fd) is False
+        assert effective_executable_fd == executable_fd
+        assert effective_launcher_fd == launcher_fd
+        assert effective_keep_fds == (keep_fd,)
+        assert os.fstat(3).st_ino == os.stat(source_path).st_ino
+    finally:
+        if owned_fd >= 0:
+            os.close(owned_fd)
+        for fd in opened:
+            os.close(fd)
+        if saved_fd3 is not None:
+            os.dup2(saved_fd3, 3, inheritable=False)
+            os.close(saved_fd3)
+        else:
+            try:
+                os.close(3)
+            except OSError:
+                pass
+
+
+def test_launch_fd_contract_rejects_fd3_role_alias_before_duplication(tmp_path):
+    path = tmp_path / "source"
+    path.write_bytes(b"fd-role")
+    try:
+        saved_fd3 = os.dup(3)
+    except OSError:
+        saved_fd3 = None
+    source_fd = os.open(path, os.O_RDONLY)
+    try:
+        if source_fd != 3:
+            os.dup2(source_fd, 3, inheritable=False)
+            os.close(source_fd)
+        with pytest.raises(ValueError, match="must be distinct"):
+            module._prepare_launch_fd_contract(
+                cgroup_fd=3,
+                executable_fd=3,
+                launcher_fd=None,
+                keep_fds=(),
+            )
+        assert os.fstat(3).st_ino == os.stat(path).st_ino
+    finally:
+        if saved_fd3 is not None:
+            os.dup2(saved_fd3, 3, inheritable=False)
+            os.close(saved_fd3)
+        else:
+            try:
+                os.close(3)
+            except OSError:
+                pass
+
+
 def test_clone3_fd_contract_accepts_explicit_worker_allowlist():
     assert module.validate_launch_fd_contract(
         cgroup_fd=10,
