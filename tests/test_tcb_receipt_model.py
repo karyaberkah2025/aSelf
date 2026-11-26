@@ -12,7 +12,7 @@ from sandbox.tcb_receipt_model import (
 )
 
 
-BOOT = "boot-2026-11-26"
+BOOT = "01234567-89ab-cdef-0123-456789abcdef"
 PEER = (4242, 1001, 1001)
 REQUEST_ID = "a" * 32
 REQUEST = {"op": "enroll", "run_id": "run-" + "b" * 24, "policy_digest": "c" * 64}
@@ -132,7 +132,7 @@ def test_wrong_boot_evidence_blocks_receipt():
     h = Harness()
     h.ledger.expected_boot_id = BOOT
     def wrong_boot(_request_id, _digest):
-        return evidence(boot_id="old-boot")
+        return evidence(boot_id="fedcba98-7654-3210-fedc-ba9876543210")
     with pytest.raises(ReceiptBlocked):
         h.ledger.execute(
             request_id=REQUEST_ID, operation="enroll", request=REQUEST,
