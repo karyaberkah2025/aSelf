@@ -271,6 +271,22 @@ class SystemdTcbDaemon:
         poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
         return not bool(poller.poll(0))
 
+    @staticmethod
+    def _pidfd_target_pid(pidfd: int) -> str:
+        """Read exactly one well-formed target PID from this process's pidfd fdinfo."""
+        fdinfo = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="ascii")
+        pid_rows = []
+        for line in fdinfo.splitlines():
+            if not line.startswith("Pid:"):
+                continue
+            fields = line.split()
+            if len(fields) != 2 or not fields[1].isdigit():
+                raise RuntimeError("pidfd fdinfo contains a malformed Pid field")
+            pid_rows.append(fields[1])
+        if len(pid_rows) != 1:
+            raise RuntimeError("pidfd fdinfo must contain exactly one Pid field")
+        return pid_rows[0]
+
     def _pin_peer_pidfd(
         self,
         conn: socket.socket,
@@ -309,16 +325,7 @@ class SystemdTcbDaemon:
             after = self._process_start_time(pid)
             if before != after:
                 raise RuntimeError("peer process identity changed while its pidfd was pinned")
-            fdinfo = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="ascii")
-            pid_rows = []
-            for line in fdinfo.splitlines():
-                if not line.startswith("Pid:"):
-                    continue
-                fields = line.split()
-                if len(fields) != 2 or not fields[1].isdigit():
-                    raise RuntimeError("peer pidfd fdinfo contains a malformed Pid field")
-                pid_rows.append(fields[1])
-            if pid_rows != [str(pid)]:
+            if self._pidfd_target_pid(pidfd) != str(pid):
                 raise RuntimeError("peer pidfd fdinfo does not identify SO_PEERCRED PID")
             if not self._pidfd_alive(pidfd):
                 raise RuntimeError("peer process exited while its identity was being pinned")
@@ -421,9 +428,7 @@ class SystemdTcbDaemon:
                 or gid_fields[1] != identity.backend_gid
             ):
                 raise RuntimeError("recovered backend effective UID/GID differs from enrollment")
-            fdinfo = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="ascii")
-            pid_rows = [line.split()[1] for line in fdinfo.splitlines() if line.startswith("Pid:")]
-            if pid_rows != [str(pid)]:
+            if self._pidfd_target_pid(pidfd) != str(pid):
                 raise RuntimeError("recovered pidfd fdinfo does not identify the enrolled PID")
             return pidfd, after
         except BaseException:
