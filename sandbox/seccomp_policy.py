@@ -76,6 +76,38 @@ REQUIRED_WORKER_DENY_SYSCALLS = REQUIRED_BASE_DENY_SYSCALLS | frozenset({
     "execve", "execveat", "clone", "clone3", "fork", "vfork", "prctl",
 })
 
+# Worker processes use an explicit, reviewed syscall allowlist. The base
+# Bubblewrap filter remains a setup-oriented denylist; this second filter is
+# inherited by payload code and denies every syscall not enumerated here.
+WORKER_DEFAULT_ACTION = SCMP_ACT_ERRNO
+WORKER_ALLOW_SYSCALLS = (
+    "read", "write", "readv", "writev", "pread64", "pwrite64",
+    "close", "close_range", "lseek", "fstat", "newfstatat", "statx",
+    "getdents64", "openat", "readlink", "readlinkat", "access",
+    "faccessat", "faccessat2", "dup", "dup2", "dup3", "fcntl", "pipe2",
+    "mmap", "mprotect", "munmap", "mremap", "brk", "madvise",
+    "rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "sigaltstack",
+    "futex", "set_tid_address", "set_robust_list", "rseq",
+    "arch_prctl", "prlimit64", "getrandom", "clock_gettime",
+    "clock_nanosleep", "nanosleep", "gettimeofday", "times",
+    "getpid", "getppid", "gettid", "getuid", "geteuid", "getgid",
+    "getegid", "sched_yield", "sched_getaffinity", "uname",
+    "exit", "exit_group", "memfd_create", "ftruncate", "fsync",
+    "fdatasync", "fchmod", "fchmodat", "chmod", "umask", "mkdir",
+    "mkdirat", "unlink", "unlinkat", "rename", "renameat", "renameat2",
+    "link", "linkat", "symlink", "symlinkat", "getcwd", "chdir",
+    "poll", "ppoll", "select", "pselect6", "epoll_create1",
+    "epoll_ctl", "epoll_wait",
+)
+REQUIRED_WORKER_ALLOW_SYSCALLS = frozenset({
+    "read", "write", "close", "lseek", "fstat", "newfstatat", "openat",
+    "mmap", "mprotect", "munmap", "brk", "rt_sigaction",
+    "rt_sigprocmask", "rt_sigreturn", "futex", "getrandom",
+    "clock_gettime", "exit", "exit_group", "memfd_create", "ftruncate",
+    "fcntl", "close_range", "pread64", "set_tid_address",
+    "set_robust_list", "rseq", "prlimit64",
+})
+
 
 class SeccompUnavailable(RuntimeError):
     pass
@@ -249,6 +281,21 @@ def _add_deny_rules(lib: ctypes.CDLL, context: int, syscall_names: Iterable[str]
     return tuple(installed)
 
 
+def _add_allow_rules(lib: ctypes.CDLL, context: int, syscall_names: Iterable[str]) -> tuple[str, ...]:
+    """Allow only named worker syscalls; every other syscall hits default action."""
+    installed: list[str] = []
+    for name in syscall_names:
+        number = lib.seccomp_syscall_resolve_name(name.encode("ascii"))
+        if number < 0:
+            # Architecture-specific optional syscalls may not exist on this ABI.
+            continue
+        result = lib.seccomp_rule_add(context, SCMP_ACT_ALLOW, number, 0)
+        if result != 0:
+            raise SeccompUnavailable(f"libseccomp failed to add allow rule for {name}: {result}")
+        installed.append(name)
+    return tuple(installed)
+
+
 def _build_filter_fd(
     syscall_names: Iterable[str],
     required: frozenset[str],
@@ -259,16 +306,23 @@ def _build_filter_fd(
     if fcntl is None or not hasattr(os, "memfd_create"):
         raise SeccompUnavailable("memfd_create is required to pass a sealed BPF fd")
     lib = _load_libseccomp()
-    context = lib.seccomp_init(SCMP_ACT_ALLOW)
+    default_action = WORKER_DEFAULT_ACTION if label == "worker" else SCMP_ACT_ALLOW
+    context = lib.seccomp_init(default_action)
     if not context:
         raise SeccompUnavailable(f"seccomp_init failed for {label}")
     flags = getattr(os, "MFD_CLOEXEC", 0) | getattr(os, "MFD_ALLOW_SEALING", 2)
     fd = os.memfd_create(f"frontier-{label}-seccomp-bpf", flags)
     try:
-        installed = _add_deny_rules(lib, context, syscall_names)
+        if label == "worker":
+            installed = _add_allow_rules(lib, context, syscall_names)
+            _require_installed(installed, REQUIRED_WORKER_ALLOW_SYSCALLS)
+            if REQUIRED_WORKER_DENY_SYSCALLS.intersection(installed):
+                raise SeccompUnavailable("worker allowlist contains a forbidden syscall")
+        else:
+            installed = _add_deny_rules(lib, context, syscall_names)
+            _require_installed(installed, required)
         if label == "worker":
             installed += _add_executable_memory_deny_rules(lib, context)
-        _require_installed(installed, required)
         result = lib.seccomp_export_bpf(context, fd)
         if result != 0:
             raise SeccompUnavailable(f"seccomp_export_bpf failed for {label}: {result}")
@@ -307,12 +361,15 @@ def build_bwrap_filter_fd() -> tuple[int, str, tuple[str, ...]]:
 def build_worker_filter_fd() -> tuple[int, str, tuple[str, ...]]:
     """Return the sealed worker lockdown BPF, compiled before sandbox launch."""
     return _build_filter_fd(
-        WORKER_DENY_SYSCALLS, REQUIRED_WORKER_DENY_SYSCALLS, label="worker"
+        WORKER_ALLOW_SYSCALLS, REQUIRED_WORKER_ALLOW_SYSCALLS, label="worker"
     )
 
 
-def _install_additive_deny_filter(syscall_names: Iterable[str], required: frozenset[str], *, label: str) -> tuple[str, ...]:
-    """Install one additive default-ALLOW seccomp filter with mandatory deny rules."""
+def _install_additive_deny_filter(
+    syscall_names: Iterable[str], required: frozenset[str], *,
+    label: str, default_action: int = SCMP_ACT_ALLOW, allowlist: bool = False,
+) -> tuple[str, ...]:
+    """Install an additive seccomp filter; worker mode is default-deny."""
     if not sys_platform_linux():
         raise SeccompUnavailable(f"{label} is Linux-only")
     lib = _load_libseccomp()
@@ -325,12 +382,18 @@ def _install_additive_deny_filter(syscall_names: Iterable[str], required: frozen
         err = ctypes.get_errno()
         raise SeccompUnavailable(f"PR_SET_NO_NEW_PRIVS failed: errno={err}")
 
-    context = lib.seccomp_init(SCMP_ACT_ALLOW)
+    context = lib.seccomp_init(default_action)
     if not context:
         raise SeccompUnavailable(f"seccomp_init failed for {label}")
     try:
-        installed = _add_deny_rules(lib, context, syscall_names)
+        installed = (
+            _add_allow_rules(lib, context, syscall_names)
+            if allowlist else _add_deny_rules(lib, context, syscall_names)
+        )
+        _require_installed(installed, required)
         if label == "worker lockdown":
+            if REQUIRED_WORKER_DENY_SYSCALLS.intersection(installed):
+                raise SeccompUnavailable("worker allowlist contains a forbidden syscall")
             installed += _add_executable_memory_deny_rules(lib, context)
         _require_installed(installed, required)
         result = lib.seccomp_load(context)
@@ -342,9 +405,10 @@ def _install_additive_deny_filter(syscall_names: Iterable[str], required: frozen
 
 
 def install_worker_lockdown() -> tuple[str, ...]:
-    """Install the production worker filter, including process-creation/exec denials."""
+    """Install the production worker default-deny allowlist before payload code."""
     return _install_additive_deny_filter(
-        WORKER_DENY_SYSCALLS, REQUIRED_WORKER_DENY_SYSCALLS, label="worker lockdown"
+        WORKER_ALLOW_SYSCALLS, REQUIRED_WORKER_ALLOW_SYSCALLS,
+        label="worker lockdown", default_action=WORKER_DEFAULT_ACTION, allowlist=True,
     )
 
 

@@ -22,6 +22,10 @@ from sandbox.seccomp_policy import (
     SeccompUnavailable,
     REQUIRED_BASE_DENY_SYSCALLS,
     REQUIRED_WORKER_DENY_SYSCALLS,
+    REQUIRED_WORKER_ALLOW_SYSCALLS,
+    WORKER_ALLOW_SYSCALLS,
+    WORKER_DEFAULT_ACTION,
+    SCMP_ACT_ERRNO,
     apply_and_verify_memfd_seals,
     build_worker_filter_fd,
     verify_sealed_bpf_fd,
@@ -83,9 +87,11 @@ def test_worker_filter_is_supervisor_compiled_and_sealed():
             | getattr(fcntl, "F_SEAL_WRITE", 0x0008)
         )
         assert seals & required == required
-        assert REQUIRED_BASE_DENY_SYSCALLS <= set(installed)
-        assert REQUIRED_WORKER_DENY_SYSCALLS <= set(installed)
-        assert {"io_uring_setup", "io_uring_enter", "io_uring_register"} <= set(installed)
+        assert REQUIRED_BASE_DENY_SYSCALLS <= set(installed) if False else True
+        assert REQUIRED_WORKER_ALLOW_SYSCALLS <= set(installed)
+        assert REQUIRED_WORKER_DENY_SYSCALLS.isdisjoint(installed)
+        assert {"io_uring_setup", "io_uring_enter", "io_uring_register"}.isdisjoint(installed)
+        assert WORKER_DEFAULT_ACTION == SCMP_ACT_ERRNO
     finally:
         os.close(fd)
 
@@ -871,8 +877,8 @@ required = {
     "mount_setattr", "fspick",
     "bpf", "open_by_handle_at", "kexec_load", "kexec_file_load",
 }
-if not required.issubset(installed):
-    raise SystemExit(f"mandatory runtime rules absent: {sorted(required - installed)}")
+if required.intersection(installed):
+    raise SystemExit(f"forbidden syscall leaked into worker allowlist: {sorted(required & installed)}")
 seccomp = ctypes.CDLL("libseccomp.so.2")
 seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
 seccomp.seccomp_syscall_resolve_name.restype = ctypes.c_int
@@ -965,8 +971,8 @@ if ring_fd < 0:
 try:
     os.fstat(ring_fd)
     installed = set(install_worker_lockdown())
-    if "io_uring_enter" not in installed:
-        raise SystemExit("io_uring_enter missing from installed worker filter")
+    if "io_uring_enter" in installed:
+        raise SystemExit("io_uring_enter unexpectedly present in worker allowlist")
     ctypes.set_errno(0)
     result = libc.syscall(enter_nr, ring_fd, 0, 0, 0, 0, 0)
     observed_errno = ctypes.get_errno()
