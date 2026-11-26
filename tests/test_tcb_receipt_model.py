@@ -108,7 +108,7 @@ def test_request_id_is_bound_to_peer_identity():
     with pytest.raises(RequestConflict):
         h.ledger.execute(
             request_id=REQUEST_ID, operation="enroll", request=REQUEST,
-            peer=(4243, 1001, 1001), apply_effect=h.apply_effect if hasattr(h, "apply_effect") else h.apply,
+            peer=(4243, 1001, 1001), apply_effect=h.apply,
             reconcile=h.reconcile,
         )
 
