@@ -309,6 +309,13 @@ class SystemdTcbDaemon:
             after = self._process_start_time(pid)
             if before != after:
                 raise RuntimeError("peer process identity changed while its pidfd was pinned")
+            fdinfo = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="ascii")
+            pid_rows = [
+                line.split()[1] for line in fdinfo.splitlines()
+                if line.startswith("Pid:")
+            ]
+            if pid_rows != [str(pid)]:
+                raise RuntimeError("peer pidfd fdinfo does not identify SO_PEERCRED PID")
             if not self._pidfd_alive(pidfd):
                 raise RuntimeError("peer process exited while its identity was being pinned")
             return pidfd, after, source
