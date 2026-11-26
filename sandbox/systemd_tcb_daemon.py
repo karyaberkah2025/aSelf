@@ -26,7 +26,7 @@ from sandbox.fd_hygiene import close_fds, cmsg_cloexec_flag, extract_scm_rights_
 
 _UCRED = struct.Struct("3i")
 _MAX_RIGHTS_FDS = 8
-_SO_PEERPIDFD = 77  # Linux UAPI; use pidfd_open fallback only when unavailable.
+_SO_PEERPIDFD = 77  # Linux UAPI; unsupported kernels fail closed (no PID fallback).
 _TCB_OPERATIONS = ("verify_prelaunch", "finalize", "abort")
 
 
