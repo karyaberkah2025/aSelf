@@ -428,7 +428,14 @@ class SystemdTcbDaemon:
             _send(conn, {
                 "ok": True,
                 "tcb_authority_present": self.controller.tcb_authority_present,
+                "startup_recovery_complete": True,
+                "public_key_fingerprint": self.controller.expected_public_key_fingerprint,
             })
+            return
+        if op == "policy_binding":
+            if received_fds:
+                raise ValueError("policy_binding request must not carry file descriptors")
+            _send(conn, {"ok": True, "policy_binding": self.controller.policy_binding()})
             return
         if op == "enroll":
             run_id = request.get("run_id")
