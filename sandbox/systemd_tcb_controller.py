@@ -1276,7 +1276,9 @@ class SystemdTcbController:
                 or active_state != "active"
             ):
                 raise TcbBlocked(
-                    "pinned Unit properties do not establish an active exact invocation"
+                    "pinned Unit properties do not establish an active exact invocation: "
+                    f"InvocationID={invocation_id!r}, ControlGroup={control_group!r}, "
+                    f"ActiveState={active_state!r}, expected_unit={unit!r}"
                 )
 
             control_path = PurePosixPath(control_group)
