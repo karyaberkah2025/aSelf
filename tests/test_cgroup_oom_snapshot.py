@@ -16,7 +16,7 @@ def test_pinned_cgroup_snapshot_reads_all_required_oom_counters(tmp_path):
         "cgroup.procs": b"",
         "pids.current": b"0\n",
         "memory.events": (
-            b"low 0\nhigh 0\nmax 0\nome 2\nome_kill 1\nome_group_kill 1\n"
+            b"low 0\nhigh 0\nmax 0\noom 2\noom_kill 1\noom_group_kill 1\n"
         ),
     }
     proof_fds = {}
