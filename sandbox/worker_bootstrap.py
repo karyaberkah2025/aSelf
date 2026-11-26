@@ -20,6 +20,25 @@ class _SockFprog(ctypes.Structure):
     _fields_ = [("length", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
 
 
+def _assert_single_thread_before_lockdown() -> int:
+    """Require a single-threaded interpreter before installing a per-thread seccomp filter."""
+    try:
+        lines = Path("/proc/self/status").read_text(
+            encoding="ascii", errors="strict"
+        ).splitlines()
+    except OSError as exc:
+        raise RuntimeError("cannot verify thread count before worker seccomp lockdown") from exc
+    values = [line.split(":", 1)[1].strip() for line in lines if line.startswith("Threads:")]
+    if len(values) != 1 or not values[0].isascii() or not values[0].isdecimal():
+        raise RuntimeError("worker thread-count evidence is missing or malformed")
+    count = int(values[0], 10)
+    if count != 1:
+        raise RuntimeError(
+            f"worker seccomp lockdown requires exactly one thread before install; observed={count}"
+        )
+    return count
+
+
 def _install_worker_filter_from_fd(
     fd: int,
     *,
@@ -390,6 +409,10 @@ def main() -> int:
     except ValueError as exc:
         raise SystemExit("worker payload/BPF size argument is invalid") from exc
     expected_bpf_sha256 = sys.argv[4]
+
+    # prctl(PR_SET_SECCOMP) applies to the calling thread. Refuse to proceed
+    # if the trusted interpreter unexpectedly has any pre-existing threads.
+    _assert_single_thread_before_lockdown()
 
     # The worker is intentionally dumpable only during the trusted bootstrap
     # phase so the supervisor can collect prelaunch evidence. This happens

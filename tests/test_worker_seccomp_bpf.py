@@ -927,6 +927,95 @@ print("WORKER_SHMAT_SHM_EXEC=DENIED")
     assert "WORKER_SHMAT_SHM_EXEC=DENIED" in result.stdout
 
 
+
+def test_wx_negative_control_detects_mutated_unconditional_mprotect_allow():
+    repo_root = Path(__file__).resolve().parents[1]
+    code = r"""
+import ctypes
+import errno
+import os
+import sys
+sys.path.insert(0, sys.argv[1])
+from sandbox.seccomp_policy import (
+    SCMP_ACT_ALLOW, SCMP_ACT_ERRNO, WORKER_ALLOW_SYSCALLS,
+)
+
+seccomp = ctypes.CDLL("libseccomp.so.2")
+seccomp.seccomp_init.argtypes = [ctypes.c_uint32]
+seccomp.seccomp_init.restype = ctypes.c_void_p
+seccomp.seccomp_release.argtypes = [ctypes.c_void_p]
+seccomp.seccomp_release.restype = None
+seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+seccomp.seccomp_syscall_resolve_name.restype = ctypes.c_int
+seccomp.seccomp_rule_add.argtypes = [
+    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint
+]
+seccomp.seccomp_rule_add.restype = ctypes.c_int
+seccomp.seccomp_load.argtypes = [ctypes.c_void_p]
+seccomp.seccomp_load.restype = ctypes.c_int
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl.argtypes = [
+    ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong
+]
+libc.prctl.restype = ctypes.c_int
+libc.mmap.argtypes = [
+    ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, ctypes.c_long,
+]
+libc.mmap.restype = ctypes.c_void_p
+libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+libc.mprotect.restype = ctypes.c_int
+
+# Allocate RW memory before installing the intentionally weakened filter.
+PROT_READ, PROT_WRITE, PROT_EXEC = 1, 2, 4
+MAP_PRIVATE, MAP_ANONYMOUS = 2, 0x20
+MAP_FAILED = ctypes.c_void_p(-1).value
+region = libc.mmap(None, 4096, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+if region == MAP_FAILED:
+    raise OSError(ctypes.get_errno(), "mutant RW mapping setup failed")
+
+context = seccomp.seccomp_init(SCMP_ACT_ERRNO)
+if not context:
+    raise SystemExit("mutant seccomp_init failed")
+try:
+    for name in tuple(WORKER_ALLOW_SYSCALLS) + ("mmap", "mprotect"):
+        number = seccomp.seccomp_syscall_resolve_name(name.encode("ascii"))
+        if number < 0:
+            raise SystemExit(f"mutant could not resolve {name}")
+        result = seccomp.seccomp_rule_add(context, SCMP_ACT_ALLOW, number, 0)
+        if result != 0:
+            raise SystemExit(f"mutant could not add {name}: {result}")
+    if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+        raise OSError(ctypes.get_errno(), "mutant NNP setup failed")
+    if seccomp.seccomp_load(context) != 0:
+        raise OSError(ctypes.get_errno(), "mutant seccomp_load failed")
+finally:
+    seccomp.seccomp_release(context)
+
+# Deliberate mutation: mprotect is allowed without a PROT_EXEC argument guard.
+ctypes.set_errno(0)
+result = libc.mprotect(region, 4096, PROT_READ | PROT_EXEC)
+observed = ctypes.get_errno()
+if result != 0:
+    raise SystemExit(
+        f"negative control did not expose weakened W^X policy: rc={result} errno={observed}"
+    )
+os.write(1, b"MUTANT_WX_BYPASS=DETECTED\n")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", "-c", code, str(repo_root)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "MUTANT_WX_BYPASS=DETECTED" in result.stdout
+
+
+
 def test_worker_lockdown_denies_io_uring_and_kernel_escape_syscalls_at_runtime():
     repo_root = Path(__file__).resolve().parents[1]
     code = r"""
@@ -958,6 +1047,36 @@ seccomp.seccomp_syscall_resolve_name.restype = ctypes.c_int
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.argtypes = [ctypes.c_long] * 7
 libc.syscall.restype = ctypes.c_long
+
+# Named syscall resolution is ABI-aware. getpid is in this worker allowlist
+# and must remain a successful positive control (x86-64 number 39 only on
+# that ABI; never hard-code that number for other architectures).
+getpid_nr = seccomp.seccomp_syscall_resolve_name(b"getpid")
+if getpid_nr < 0:
+    raise SystemExit("libseccomp cannot resolve getpid positive control")
+ctypes.set_errno(0)
+observed_pid = libc.syscall(getpid_nr, 0, 0, 0, 0, 0, 0)
+if observed_pid <= 0 or observed_pid != os.getpid():
+    raise SystemExit(
+        f"allowlisted getpid failed: result={observed_pid} errno={ctypes.get_errno()}"
+    )
+print("WORKER_GETPID_ALLOWLIST=PASS")
+
+if os.uname().machine == "x86_64":
+    x32_getpid_nr = getpid_nr | 0x40000000
+    ctypes.set_errno(0)
+    x32_result = libc.syscall(x32_getpid_nr, 0, 0, 0, 0, 0, 0)
+    x32_errno = ctypes.get_errno()
+    if x32_result != -1 or x32_errno not in (errno.EPERM, errno.ENOSYS):
+        raise SystemExit(
+            f"x32 ABI probe was not rejected: result={x32_result} errno={x32_errno}"
+        )
+    print(
+        "WORKER_X32_ABI=DENIED"
+        if x32_errno == errno.EPERM
+        else "WORKER_X32_ABI=KERNEL_UNAVAILABLE"
+    )
+
 for name in sorted(required):
     number = seccomp.seccomp_syscall_resolve_name(name.encode("ascii"))
     if number < 0:
@@ -1014,6 +1133,9 @@ print("WORKER_DEFAULT_DENY=PASS")
     assert result.returncode == 0, result.stderr + result.stdout
     assert "WORKER_FD_CLOEXEC_ALLOWLIST=PASS" in result.stdout
     assert "WORKER_IOCTL_ARGUMENT_FILTER=PASS" in result.stdout
+    assert "WORKER_GETPID_ALLOWLIST=PASS" in result.stdout
+    if "WORKER_X32_ABI=DENIED" not in result.stdout:
+        assert "WORKER_X32_ABI=KERNEL_UNAVAILABLE" in result.stdout or sys.platform != "linux"
     assert "WORKER_KERNEL_ESCAPE_SYSCALLS=DENIED" in result.stdout
     assert "WORKER_DEFAULT_DENY=PASS" in result.stdout
 

@@ -6,6 +6,7 @@ import json
 import os
 import struct
 import subprocess
+import threading
 import sys
 from pathlib import Path
 
@@ -38,6 +39,31 @@ def _read_from_pipe(frame: bytes, expected_sha256: str | None = None):
         os.close(read_fd)
         if write_fd >= 0:
             os.close(write_fd)
+
+
+
+def test_worker_bootstrap_refuses_multiple_threads_before_seccomp_lockdown():
+    baseline = worker_bootstrap._assert_single_thread_before_lockdown()
+    assert baseline == 1
+    release = threading.Event()
+    started = threading.Event()
+
+    def hold_thread():
+        started.set()
+        release.wait(timeout=2.0)
+
+    thread = threading.Thread(target=hold_thread, name="frontier-prelockdown-negative-control")
+    thread.start()
+    try:
+        assert started.wait(timeout=1.0)
+        with pytest.raises(RuntimeError, match="exactly one thread"):
+            worker_bootstrap._assert_single_thread_before_lockdown()
+    finally:
+        release.set()
+        thread.join(timeout=2.0)
+        assert not thread.is_alive()
+    assert worker_bootstrap._assert_single_thread_before_lockdown() == 1
+
 
 
 def test_worker_payload_channel_requires_read_only_pipe():
