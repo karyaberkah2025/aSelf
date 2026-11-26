@@ -7,6 +7,7 @@ WAL head stored in this root-owned directory.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import math
@@ -24,6 +25,7 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _ZERO = "0" * 64
 _SCHEMA = "frontier-monotonic-anchor-v1"
 _MAX_PACKET = 4096
+_SO_PEERPIDFD = 77  # Linux UAPI: kernel-pinned pidfd for the connecting peer.
 
 
 class AnchorBrokerError(RuntimeError):
@@ -410,21 +412,77 @@ class AnchorBroker:
             return None
         return credentials[0]
 
+    @staticmethod
+    def _pidfd_target_pid(pidfd: int) -> str:
+        """Read the exact PID bound to a kernel-issued pidfd."""
+        try:
+            raw = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="ascii")
+        except (OSError, UnicodeError) as exc:
+            raise AnchorBrokerError("PEER_PIDFD_FDINFO_UNAVAILABLE") from exc
+        rows = []
+        for line in raw.splitlines():
+            if line.startswith("Pid:"):
+                fields = line.split()
+                if len(fields) != 2 or not fields[1].isascii() or not fields[1].isdecimal():
+                    raise AnchorBrokerError("PEER_PIDFD_FDINFO_MALFORMED")
+                rows.append(fields[1])
+        if len(rows) != 1:
+            raise AnchorBrokerError("PEER_PIDFD_FDINFO_MALFORMED")
+        return rows[0]
+
+    def _pin_peer_pidfd(self, conn: socket.socket, peer_pid: int) -> int:
+        """Obtain a pidfd atomically bound by AF_UNIX, never by reopening a PID."""
+        try:
+            raw = conn.getsockopt(
+                socket.SOL_SOCKET, _SO_PEERPIDFD, struct.calcsize("i")
+            )
+        except OSError as exc:
+            if exc.errno in {
+                errno.ENOPROTOOPT,
+                errno.EOPNOTSUPP,
+                getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+            }:
+                raise AnchorBrokerError("SO_PEERPIDFD_UNSUPPORTED") from exc
+            if exc.errno == errno.EINVAL:
+                raise AnchorBrokerError("SO_PEERPIDFD_INVALID_OPTION_OR_ABI") from exc
+            if exc.errno == errno.ESRCH:
+                raise AnchorBrokerError("SO_PEER_ALREADY_EXITED") from exc
+            raise
+        if len(raw) != struct.calcsize("i"):
+            raise AnchorBrokerError("SO_PEERPIDFD_INVALID_LENGTH")
+        pidfd = struct.unpack("i", raw)[0]
+        if pidfd < 0:
+            raise AnchorBrokerError("SO_PEERPIDFD_INVALID_FD")
+        try:
+            os.set_inheritable(pidfd, False)
+            if os.get_inheritable(pidfd):
+                raise AnchorBrokerError("SO_PEERPIDFD_INHERITABLE")
+            if self._pidfd_target_pid(pidfd) != str(peer_pid):
+                raise AnchorBrokerError("SO_PEERPIDFD_PEER_PID_MISMATCH")
+            if not self._pidfd_alive(pidfd):
+                raise AnchorBrokerError("SO_PEER_ALREADY_EXITED")
+            return pidfd
+        except BaseException:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+            raise
+
     def _handle(self, conn: socket.socket) -> None:
         raw = conn.getsockopt(
             socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
         )
+        if len(raw) != struct.calcsize("3i"):
+            raise AnchorBrokerError("SO_PEERCRED_INVALID_LENGTH")
         peer_pid, peer_uid, peer_gid = struct.unpack("3i", raw)
         pidfd = -1
         try:
-            if not hasattr(os, "pidfd_open"):
-                response = {"ok": False, "error": "PIDFD_UNAVAILABLE"}
-                conn.send(_canonical(response))
-                return
             try:
-                pidfd = os.pidfd_open(peer_pid, 0)
-            except OSError:
-                conn.send(_canonical({"ok": False, "error": "PEER_PIDFD_UNAVAILABLE"}))
+                pidfd = self._pin_peer_pidfd(conn, peer_pid)
+            except AnchorBrokerError as exc:
+                response = {"ok": False, "error": str(exc)}
+                conn.send(_canonical(response))
                 return
             authorized, start_time = self._peer_is_authorized(
                 peer_pid, peer_uid, peer_gid
@@ -489,6 +547,7 @@ class AnchorBroker:
                 not authorized_after
                 or start_after != start_time
                 or not self._pidfd_alive(pidfd)
+                or self._pidfd_target_pid(pidfd) != str(peer_pid)
             ):
                 response = {"ok": False, "error": "PEER_IDENTITY_CHANGED"}
             reply = _canonical(response)
