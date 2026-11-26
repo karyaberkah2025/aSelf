@@ -216,6 +216,13 @@ class ReceiptLedgerModel:
                 raise RequestConflict("request_id reused with different request or peer")
             result = next((e for e in events if e["kind"] == "RESULT"), None)
             if result is not None:
+                if (
+                    result.get("request_id") != request_id
+                    or result.get("request_digest") != digest
+                    or result.get("operation") != operation
+                    or tuple(result.get("peer", ())) != peer
+                ):
+                    raise ReceiptBlocked("durable RESULT does not match its INTENT")
                 return self._stored_receipt(result)
             if any(e["kind"] == "BLOCKED" for e in events):
                 raise ReceiptBlocked("request is durably blocked")
