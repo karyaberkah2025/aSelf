@@ -334,15 +334,12 @@ def test_start_job_can_be_observed_without_unit_ref(monkeypatch):
     assert "Ref" not in names and "Unref" not in names
 
 
-def test_read_properties_uses_requested_service_interface(monkeypatch):
+def test_read_properties_uses_unit_interface_for_unit_properties(monkeypatch):
     connection = install_fakes(monkeypatch)
     pin = pinmod.SystemdUnitPin(UNIT, hold_ref=False)
     values = pin.read_properties(
         ("ActiveState", "InvocationID", "Result"),
-        interfaces={
-            "InvocationID": pinmod.SERVICE_IFACE,
-            "Result": pinmod.SERVICE_IFACE,
-        },
+        interfaces={"Result": pinmod.SERVICE_IFACE},
     )
     assert values == {
         "ActiveState": "inactive",
@@ -351,7 +348,7 @@ def test_read_properties_uses_requested_service_interface(monkeypatch):
     }
     get_calls = [call for call in connection.calls if call[1] == "Get"]
     assert [call[3][0] for call in get_calls] == [
-        pinmod.UNIT_IFACE, pinmod.SERVICE_IFACE, pinmod.SERVICE_IFACE
+        pinmod.UNIT_IFACE, pinmod.UNIT_IFACE, pinmod.SERVICE_IFACE
     ]
     pin.close()
 
