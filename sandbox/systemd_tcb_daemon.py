@@ -217,8 +217,7 @@ class SystemdTcbDaemon:
             raise ValueError("max_request_bytes must be an exact integer in [1, 65536]")
         self.max_request_bytes = max_request_bytes
         self._operation_capabilities: dict[str, dict] = {}
-        self.socket_path = Path(config.get("socket_path", "/run/frontier-tcb/control.sock"))
-        anchor_socket = config.get("wal_anchor_socket")
+        self.socket_path = Path(config.get("socket_path", "/run/frontier-tcb/control.sock"))        anchor_socket = config.get("wal_anchor_socket")
         if type(anchor_socket) is not str or not anchor_socket.startswith("/"):
             raise ValueError("wal_anchor_socket must be configured as an absolute root-broker socket path")
         self.wal_anchor = SocketMonotonicAnchor(anchor_socket)
@@ -396,6 +395,37 @@ class SystemdTcbDaemon:
         observed = hashlib.sha256(token.encode("ascii")).digest()
         return hmac.compare_digest(observed, expected)
 
+    _STARTUP_RECOVERY_SAFE_STATUSES = frozenset({
+        "ADOPTED_LIVE_OWNER",
+        "PRESERVED_PENDING_LIVE_OWNER",
+        "RECOVERED_VERIFIED_GC",
+        "TERMINATED_ORPHAN_VERIFIED",
+    })
+
+    def _enrollment_admission_blockers(self) -> tuple[str, ...]:
+        """Fail closed when startup reconciliation leaves any unresolved run.
+
+        A name-only orphan is never stopped or adopted. Until an operator or a
+        stronger identity-bearing recovery path resolves it, new enrollments
+        are denied so repeated retries cannot turn an ambiguous side effect
+        into an unbounded systemd-unit/process farm.
+        """
+        recovery = getattr(self, "startup_recovery", None)
+        if type(recovery) not in (list, tuple):
+            return ("STARTUP_RECOVERY_UNTRUSTED",)
+        blockers = []
+        for item in recovery:
+            if type(item) is not dict or type(item.get("status")) is not str:
+                blockers.append("STARTUP_RECOVERY_UNTRUSTED")
+                continue
+            status = item["status"]
+            if status not in self._STARTUP_RECOVERY_SAFE_STATUSES:
+                run_id = item.get("run_id")
+                if type(run_id) is not str or not run_id:
+                    run_id = "unknown"
+                blockers.append(f"{run_id}:{status}")
+        return tuple(blockers)
+
     def _handle_packet(
         self,
         conn: socket.socket,
@@ -425,6 +455,8 @@ class SystemdTcbDaemon:
                 "tcb_authority_present": self.controller.tcb_authority_present,
                 "startup_recovery_complete": True,
                 "startup_recovery": list(self.startup_recovery),
+                "enrollment_admission_allowed": not self._enrollment_admission_blockers(),
+                "enrollment_admission_blockers": list(self._enrollment_admission_blockers()),
                 "active_run_ids": sorted(
                     run_id for run_id, record in self._operation_capabilities.items()
                     if record.get("peer_credentials") == tuple(peer_credentials)
@@ -435,10 +467,17 @@ class SystemdTcbDaemon:
             })
             return
         if op == "enroll":
+            blockers = self._enrollment_admission_blockers()
+            if blockers:
+                _send(conn, {
+                    "ok": False,
+                    "error": "TCB_ENROLLMENT_ADMISSION_BLOCKED",
+                    "blockers": list(blockers),
+                })
+                return
             if len(received_fds) != 1:
                 raise ValueError("enroll requires exactly one sealed payload memfd")
-            pidfd, process_start_time, pidfd_source = self._pin_peer_pidfd(
-                conn, peer_credentials
+            pidfd, process_start_time, pidfd_source = self._pin_peer_pidfd(                conn, peer_credentials
             )
             try:
                 handle = self.controller.begin_run(
@@ -657,8 +696,7 @@ class SystemdTcbDaemon:
                                 if same_pid_pending >= self.max_pending_connections_per_pid:
                                     conn.close()
                                     continue
-                                reserved = False
-                                if len(clients) >= self.max_active_connections:
+                                reserved = False                                if len(clients) >= self.max_active_connections:
                                     if not self._is_registered_capability_peer(peer_credentials):
                                         conn.close()
                                         continue
