@@ -777,8 +777,15 @@ def main():
     names = ("frontier-tcb", "frontier-backend", "frontier-worker")
     ids = allocate_ids()
     service = f"frontier-tcb-runtime-{token}.service"
+    anchor_service = f"frontier-wal-anchor-runtime-{token}.service"
     outside_unit = f"frontier-deny-{token}.service"
     service_path = Path("/etc/systemd/system") / service
+    anchor_service_path = Path("/etc/systemd/system") / anchor_service
+    anchor_config_dir = Path(f"/etc/frontier-wal-anchor-runtime-{token}")
+    anchor_state_dir = Path(f"/var/lib/frontier-wal-anchor-runtime-{token}")
+    anchor_runtime_parent = Path(f"/run/frontier-wal-anchor-runtime-{token}")
+    anchor_socket_path = anchor_runtime_parent / "anchor.sock"
+    anchor_runtime_identity: tuple[int, int, int, int] | None = None
     run_template_path = Path("/etc/systemd/system/frontier-run@.service")
     rule_path = Path(f"/etc/polkit-1/rules.d/50-frontier-tcb-runtime-{token}.rules")
     config_dir = Path("/etc/frontier-tcb")
@@ -813,6 +820,8 @@ def main():
         reserved_paths = (
             config_dir, state_dir, runtime_parent, run_template_path,
             service_path, rule_path, repo_path, venv_path, libexec,
+            anchor_config_dir, anchor_state_dir, anchor_runtime_parent,
+            anchor_service_path,
         )
         collisions = [str(path) for path in reserved_paths if path.exists() or path.is_symlink()]
         if collisions:
@@ -836,6 +845,14 @@ def main():
         os.chown(state_dir, tcb.pw_uid, tcb.pw_gid)
         os.chmod(state_dir, 0o700)
         _register_owned_path(state_dir, owned_paths)
+        anchor_config_dir.mkdir(mode=0o755)
+        os.chown(anchor_config_dir, 0, 0)
+        os.chmod(anchor_config_dir, 0o755)
+        _register_owned_path(anchor_config_dir, owned_paths)
+        anchor_state_dir.mkdir(mode=0o700)
+        os.chown(anchor_state_dir, 0, 0)
+        os.chmod(anchor_state_dir, 0o700)
+        _register_owned_path(anchor_state_dir, owned_paths)
 
         try:
             shutil.copytree(
@@ -909,6 +926,7 @@ def main():
             "key_id": f"frontier-rt-{token}",
             "expected_public_key_fingerprint": fingerprint,
             "state_dir": str(state_dir),
+            "wal_anchor_socket": str(anchor_socket_path),
             "launcher_path": str(launcher),
             "launcher_sha256": launcher_hash,
             "cgroup_root": "/sys/fs/cgroup",
@@ -938,11 +956,56 @@ def main():
         ).encode()
         wrapper_path = libexec / "daemon-wrapper"
         write(wrapper_path, wrapper, 0o755, 0, 0)
+
+        anchor_wrapper_path = libexec / "anchor-wrapper"
+        anchor_wrapper = (
+            "#!/bin/sh\\n"
+            f"cd {repo_path}\\n"
+            "/usr/bin/python3 -m sandbox.tcb_anchor_broker\\n"
+        ).encode()
+        write(anchor_wrapper_path, anchor_wrapper, 0o755, 0, 0)
+        anchor_config = {
+            "socket_path": str(anchor_socket_path),
+            "tcb_uid": tcb.pw_uid,
+            "tcb_gid": tcb.pw_gid,
+            "tcb_cgroup": f"/system.slice/{service}",
+            "request_timeout_seconds": 2.0,
+            "state_dir": str(anchor_state_dir),
+        }
+        write(
+            anchor_config_dir / "config.json",
+            json.dumps(anchor_config, sort_keys=True, separators=(",", ":")).encode(),
+            0o400, 0, 0,
+        )
+        anchor_service_source = (
+            REPO / "systemd/frontier-wal-anchor.service"
+        ).read_text(encoding="utf-8")
+        anchor_service_source = anchor_service_source.replace(
+            "WorkingDirectory=/opt/frontier", f"WorkingDirectory={repo_path}"
+        ).replace(
+            "Environment=FRONTIER_WAL_ANCHOR_CONFIG=/etc/frontier-wal-anchor/config.json",
+            f"Environment=FRONTIER_WAL_ANCHOR_CONFIG={anchor_config_dir / 'config.json'}",
+        ).replace(
+            "ExecStart=/usr/bin/python3 -m sandbox.tcb_anchor_broker",
+            f"ExecStart={anchor_wrapper_path}",
+        ).replace(
+            "StateDirectory=frontier-wal-anchor\\nStateDirectoryMode=0700\\n", ""
+        ).replace(
+            "RuntimeDirectory=frontier-wal-anchor\\nRuntimeDirectoryMode=0710\\n", ""
+        ).replace(
+            "ReadWritePaths=/var/lib/frontier-wal-anchor /run/frontier-wal-anchor",
+            f"ReadWritePaths={anchor_state_dir} {anchor_runtime_parent}",
+        )
+        write(anchor_service_path, anchor_service_source.encode(), 0o644, 0, 0)
+        _register_owned_path(anchor_service_path, owned_paths)
+
         service_source = (REPO / "systemd/frontier-tcb.service").read_text(encoding="utf-8")
         service_source = service_source.replace(
             "WorkingDirectory=/opt/frontier", f"WorkingDirectory={repo_path}"
         ).replace(
             "ExecStart=/usr/libexec/frontier-tcb-daemon", f"ExecStart={wrapper_path}"
+        ).replace(
+            "frontier-wal-anchor.service", anchor_service
         )
         write(service_path, service_source.encode(), 0o644, 0, 0)
         _register_owned_path(service_path, owned_paths)
@@ -958,6 +1021,29 @@ def main():
         run(["systemctl", "start", "polkit.service"], check=False)
         run(["systemctl", "daemon-reload"])
         run(["systemctl", "restart", "polkit.service"])
+        started_units.append(anchor_service)
+        anchor_start = run(
+            ["systemctl", "start", anchor_service], check=False, timeout=20
+        )
+        if anchor_start.returncode != 0:
+            raise RuntimeError(
+                f"WAL anchor service start failed rc={anchor_start.returncode}: "
+                + anchor_start.stderr[-2000:]
+            )
+        if not anchor_runtime_parent.is_dir():
+            raise RuntimeError("WAL anchor runtime directory was not created")
+        anchor_runtime_st = anchor_runtime_parent.lstat()
+        if (
+            not stat.S_ISDIR(anchor_runtime_st.st_mode)
+            or anchor_runtime_st.st_uid != 0
+            or anchor_runtime_st.st_gid != tcb.pw_gid
+            or stat.S_IMODE(anchor_runtime_st.st_mode) != 0o710
+        ):
+            raise RuntimeError("WAL anchor runtime directory owner/mode is not trusted")
+        anchor_runtime_identity = (
+            anchor_runtime_st.st_dev, anchor_runtime_st.st_ino,
+            anchor_runtime_st.st_uid, anchor_runtime_st.st_gid,
+        )
         started_units.append(service)
         start_result = run(["systemctl", "start", service], check=False, timeout=25)
         if runtime_parent.exists() or runtime_parent.is_symlink():
@@ -1295,8 +1381,9 @@ def main():
         except Exception as exc:
             cleanup_errors.append(f"systemd daemon-reload failed: {type(exc).__name__}: {exc}")
         for path in (
-            rule_path, service_path, run_template_path, libexec,
-            repo_path, venv_path, state_dir, config_dir, runtime,
+            rule_path, service_path, anchor_service_path, run_template_path, libexec,
+            repo_path, venv_path, state_dir, config_dir, anchor_state_dir,
+            anchor_config_dir, runtime,
         ):
             _remove_owned_path(path, owned_paths, cleanup_errors)
         if runtime_parent_identity is not None:
@@ -1328,6 +1415,30 @@ def main():
             cleanup_errors.append(
                 f"{runtime_parent}: directory appeared without a captured TCB-owned inode; refusing removal"
             )
+        if anchor_runtime_identity is not None:
+            try:
+                current = anchor_runtime_parent.lstat()
+                if (
+                    stat.S_ISDIR(current.st_mode)
+                    and not stat.S_ISLNK(current.st_mode)
+                    and (
+                        current.st_dev, current.st_ino,
+                        current.st_uid, current.st_gid,
+                    ) == anchor_runtime_identity
+                    and stat.S_IMODE(current.st_mode) == 0o710
+                ):
+                    anchor_runtime_parent.rmdir()
+                else:
+                    cleanup_errors.append(
+                        f"{anchor_runtime_parent}: runtime directory identity changed; refusing removal"
+                    )
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                cleanup_errors.append(
+                    f"{anchor_runtime_parent}: owned runtime directory was not empty/removable: "
+                    f"{type(exc).__name__}: {exc}"
+                )
         if runtime_scratch.created and "backend" in locals():
             for filename in ("backend_probe.py", "worker_attack.py", "rt67_override_probe.py"):
                 try:
