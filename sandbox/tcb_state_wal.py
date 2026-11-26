@@ -215,6 +215,7 @@ class StopRecoveryJournal:
                 or body.get("unit_name") != unit_name
                 or type(body.get("invocation_id")) is not str
                 or re.fullmatch(r"[0-9a-f]{32}", body["invocation_id"]) is None
+                or body["invocation_id"] == "0" * 32
                 or body.get("control_group") != f"/system.slice/{unit_name}"
                 or body.get("parent_path") != "/system.slice"
                 or not cls._nonnegative_int(body.get("cgroup_dev"))
