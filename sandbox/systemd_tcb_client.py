@@ -173,16 +173,12 @@ class SystemdTcbClient:
             raise TcbClientError("TCB authority self-check failed")
         if result.get("startup_recovery_complete") is not True:
             raise TcbClientError("TCB startup orphan recovery is not complete")
-        active = result.get("active_run_ids")
-        if not isinstance(active, list) or any(
-            not isinstance(item, str) or len(item) != 28 or not item.startswith("run-") or any(ch not in "0123456789abcdef" for ch in item[4:])
-            for item in active
-        ):
-            raise TcbClientError("TCB active-run inventory is malformed")
+        # Run inventory and quarantine details are intentionally not exposed
+        # by the health endpoint.
         return result
 
     def policy_binding(self) -> Mapping[str, Any]:
-        return self.ping()["policy_binding"]
+        return self._request({"op": "policy_binding"})["policy_binding"]
 
     def enroll(
         self, *, run_id: str, policy_manifest: Mapping[str, Any],
