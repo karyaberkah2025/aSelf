@@ -1056,10 +1056,86 @@ class SystemdTcbController:
             raise TcbBlocked("StartUnit JobRemoved does not bind systemd owner/job/unit/result")
         return {"sender": sender, "job_path": job_path, "unit_name": event_unit, "result": result}
 
+    _STARTUP_SAFE_STATUSES = frozenset({
+        "ADOPTED_LIVE_OWNER",
+        "PRESERVED_PENDING_LIVE_OWNER",
+        "RECOVERED_VERIFIED_GC",
+        "TERMINATED_ORPHAN_VERIFIED",
+    })
+    _STARTUP_QUARANTINE_STATUSES = frozenset({
+        "QUARANTINED",
+        "QUARANTINED_NO_ENROLLMENT",
+        "QUARANTINED_START_JOB_NO_ENROLLMENT",
+        "QUARANTINED_START_JOB_NO_CGROUP",
+        "QUARANTINED_START_INTENT_NO_ENROLLMENT",
+        "QUARANTINED_UNTRUSTED_START_CHAIN",
+        "TERMINATED_ORPHAN_INCOMPLETE",
+        "TERMINATED_ORPHAN_CLEANUP_INCOMPLETE",
+        "ORPHAN_RESOURCE_CLOSE_INCOMPLETE",
+    })
+
+    def configure_startup_admission(self, recovery: object) -> None:
+        """Install immutable startup reconciliation outcomes before serving requests.
+
+        Known unresolved outcomes quarantine only their own run_id. Malformed
+        recovery data or an unknown status globally blocks admission because
+        the controller cannot establish the scope of the unsafe state.
+        """
+        global_blockers: list[str] = []
+        run_blockers: dict[str, str] = {}
+        if type(recovery) is not list:
+            global_blockers.append("STARTUP_RECOVERY_UNTRUSTED")
+        else:
+            for item in recovery:
+                if type(item) is not dict:
+                    global_blockers.append("STARTUP_RECOVERY_UNTRUSTED")
+                    continue
+                run_id = item.get("run_id")
+                status = item.get("status")
+                if (
+                    type(run_id) is not str
+                    or re.fullmatch(r"run-[0-9a-f]{24}", run_id, re.ASCII) is None
+                    or type(status) is not str
+                ):
+                    global_blockers.append("STARTUP_RECOVERY_UNTRUSTED")
+                    continue
+                if status in self._STARTUP_SAFE_STATUSES:
+                    continue
+                if status in self._STARTUP_QUARANTINE_STATUSES:
+                    run_blockers[run_id] = status
+                    continue
+                global_blockers.append("STARTUP_RECOVERY_UNKNOWN_STATUS")
+        self._startup_admission_global_blockers = tuple(sorted(set(global_blockers)))
+        self._startup_admission_run_blockers = dict(run_blockers)
+
+    def startup_admission_blockers(self, run_id: object) -> tuple[str, ...]:
+        global_blockers = getattr(
+            self, "_startup_admission_global_blockers",
+            ("STARTUP_RECOVERY_NOT_CONFIGURED",),
+        )
+        if global_blockers:
+            return tuple(global_blockers)
+        if (
+            type(run_id) is not str
+            or re.fullmatch(r"run-[0-9a-f]{24}", run_id, re.ASCII) is None
+        ):
+            return ("RUN_ID_INVALID",)
+        status = getattr(self, "_startup_admission_run_blockers", {}).get(run_id)
+        return (status,) if status is not None else ()
+
+    def _assert_startup_admission(self, run_id: str) -> None:
+        blockers = self.startup_admission_blockers(run_id)
+        if blockers:
+            raise TcbBlocked(
+                "startup reconciliation blocks this enrollment: " + ",".join(blockers)
+            )
+
     def begin_run(
         self, *, run_id: str, policy_manifest: Mapping[str, Any],
         payload_fd: int, peer_pid: int, peer_uid: int, peer_gid: int,
     ) -> TcbRunHandle:
+        # Recheck at the controller boundary immediately before any WAL or systemd side effect.
+        self._assert_startup_admission(run_id)
         if not self.tcb_authority_present:
             raise TcbBlocked("external TCB authority is absent")
         if run_id in self._runs or run_id in self._pending_unit_pins:
