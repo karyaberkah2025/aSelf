@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import fcntl
 import os
 import platform
 import socket
@@ -243,6 +244,94 @@ def validate_launch_fd_contract(
     return values
 
 
+def _prepare_launch_fd_contract(
+    *,
+    cgroup_fd: int,
+    executable_fd: int,
+    launcher_fd: int | None,
+    keep_fds: Sequence[int],
+) -> tuple[int, int, int | None, tuple[int, ...], int]:
+    """Normalize reserved FD 3 to a private CLOEXEC duplicate above FD 3."""
+    if type(keep_fds) not in (tuple, list):
+        validate_launch_fd_contract(
+            cgroup_fd=cgroup_fd,
+            executable_fd=executable_fd,
+            launcher_fd=launcher_fd,
+            keep_fds=keep_fds,
+        )
+    keep_values = tuple(keep_fds)
+    raw_values = [cgroup_fd, executable_fd]
+    if launcher_fd is not None:
+        raw_values.append(launcher_fd)
+    raw_values.extend(keep_values)
+    if any(type(fd) is not int for fd in raw_values):
+        validate_launch_fd_contract(
+            cgroup_fd=cgroup_fd,
+            executable_fd=executable_fd,
+            launcher_fd=launcher_fd,
+            keep_fds=keep_values,
+        )
+    if any(fd < 0 for fd in raw_values):
+        validate_launch_fd_contract(
+            cgroup_fd=cgroup_fd,
+            executable_fd=executable_fd,
+            launcher_fd=launcher_fd,
+            keep_fds=keep_values,
+        )
+    if 3 not in raw_values:
+        values = validate_launch_fd_contract(
+            cgroup_fd=cgroup_fd,
+            executable_fd=executable_fd,
+            launcher_fd=launcher_fd,
+            keep_fds=keep_values,
+        )
+        return cgroup_fd, executable_fd, launcher_fd, values, -1
+
+    # Preserve alias detection before duplicating FD 3: two roles that refer
+    # to the same original descriptor must not become distinct after dup().
+    sentinel = max(raw_values) + 1
+
+    def remap_reserved(fd: int) -> int:
+        return sentinel if fd == 3 else fd
+
+    validate_launch_fd_contract(
+        cgroup_fd=remap_reserved(cgroup_fd),
+        executable_fd=remap_reserved(executable_fd),
+        launcher_fd=(
+            remap_reserved(launcher_fd) if launcher_fd is not None else None
+        ),
+        keep_fds=tuple(remap_reserved(fd) for fd in keep_values),
+    )
+    duplicate_fd = fcntl.fcntl(3, fcntl.F_DUPFD_CLOEXEC, 4)
+
+    def use_duplicate(fd: int) -> int:
+        return duplicate_fd if fd == 3 else fd
+
+    effective_cgroup_fd = use_duplicate(cgroup_fd)
+    effective_executable_fd = use_duplicate(executable_fd)
+    effective_launcher_fd = (
+        use_duplicate(launcher_fd) if launcher_fd is not None else None
+    )
+    effective_keep_fds = tuple(use_duplicate(fd) for fd in keep_values)
+    try:
+        values = validate_launch_fd_contract(
+            cgroup_fd=effective_cgroup_fd,
+            executable_fd=effective_executable_fd,
+            launcher_fd=effective_launcher_fd,
+            keep_fds=effective_keep_fds,
+        )
+    except BaseException:
+        os.close(duplicate_fd)
+        raise
+    return (
+        effective_cgroup_fd,
+        effective_executable_fd,
+        effective_launcher_fd,
+        values,
+        duplicate_fd,
+    )
+
+
 def launch_with_native_clone3(
     *,
     launcher_path: str,
@@ -267,36 +356,48 @@ def launch_with_native_clone3(
     _validate_exec(argv[0], argv, env)
     if type(uid) is not int or uid < 0 or type(gid) is not int or gid < 0:
         raise ValueError("worker uid/gid must be nonnegative exact integers")
-    validate_clone3_target(cgroup_fd)
-    fd_values = validate_launch_fd_contract(
+
+    (
+        cgroup_fd,
+        executable_fd,
+        launcher_fd,
+        fd_values,
+        owned_reserved_fd,
+    ) = _prepare_launch_fd_contract(
         cgroup_fd=cgroup_fd,
         executable_fd=executable_fd,
         launcher_fd=launcher_fd,
         keep_fds=keep_fds,
     )
-
-    parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    error_r, error_w = os.pipe2(getattr(os, "O_CLOEXEC", 0))
-    command = [
-        launcher_path,
-        "--cgroup-fd", str(cgroup_fd),
-        "--exec-fd", str(executable_fd),
-        "--notify-fd", str(child_sock.fileno()),
-        "--error-fd", str(error_w),
-        "--uid", str(uid),
-        "--gid", str(gid),
-    ]
-    for fd in fd_values:
-        command.extend(("--keep-fd", str(fd)))
-    command.extend(("--", *argv))
-    inherited = tuple(
-        sorted(set(
-            (cgroup_fd, executable_fd, child_sock.fileno(), error_w, *fd_values)
-            + ((launcher_fd,) if launcher_fd is not None else ())
-        ))
-    )
+    parent_sock = None
+    child_sock = None
+    error_r = -1
+    error_w = -1
     process = None
     try:
+        validate_clone3_target(cgroup_fd)
+        parent_sock, child_sock = socket.socketpair(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET
+        )
+        error_r, error_w = os.pipe2(getattr(os, "O_CLOEXEC", 0))
+        command = [
+            launcher_path,
+            "--cgroup-fd", str(cgroup_fd),
+            "--exec-fd", str(executable_fd),
+            "--notify-fd", str(child_sock.fileno()),
+            "--error-fd", str(error_w),
+            "--uid", str(uid),
+            "--gid", str(gid),
+        ]
+        for fd in fd_values:
+            command.extend(("--keep-fd", str(fd)))
+        command.extend(("--", *argv))
+        inherited = tuple(
+            sorted(set(
+                (cgroup_fd, executable_fd, child_sock.fileno(), error_w, *fd_values)
+                + ((launcher_fd,) if launcher_fd is not None else ())
+            ))
+        )
         process = subprocess.Popen(
             command,
             executable=(f"/proc/self/fd/{launcher_fd}" if launcher_fd is not None else None),
@@ -334,7 +435,6 @@ def launch_with_native_clone3(
             if pid <= 0:
                 process.wait()
                 raise Clone3Unavailable("native launcher returned an invalid child PID")
-            # extract_scm_rights_fds has already forced and verified CLOEXEC.
             received_pidfd = received_fds.pop()
             return NativeEnrolledProcess(process, pid, received_pidfd)
         finally:
@@ -345,11 +445,16 @@ def launch_with_native_clone3(
             process.wait()
         raise
     finally:
-        parent_sock.close()
-        child_sock.close()
-        os.close(error_r)
+        if parent_sock is not None:
+            parent_sock.close()
+        if child_sock is not None:
+            child_sock.close()
+        if error_r >= 0:
+            os.close(error_r)
         if error_w >= 0:
             os.close(error_w)
+        if owned_reserved_fd >= 0:
+            os.close(owned_reserved_fd)
 
 
 def clone3_into_cgroup(
