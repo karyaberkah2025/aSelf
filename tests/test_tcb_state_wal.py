@@ -51,6 +51,11 @@ def append_start_intent(j):
         "boot_id": "11111111-2222-3333-4444-555555555555",
         "policy_digest": "1" * 64,
         "payload_digest": "2" * 64,
+        "operation_capability_hashes": {
+            "verify_prelaunch": "3" * 64,
+            "finalize": "4" * 64,
+            "abort": "5" * 64,
+        },
         "backend_owner": {
             "pid": 123,
             "uid": 1001,
@@ -83,6 +88,11 @@ def stop_intent_body(j):
         "parent_ino": 78,
         "policy_digest": "1" * 64,
         "payload_digest": "2" * 64,
+        "operation_capability_hashes": {
+            "verify_prelaunch": "3" * 64,
+            "finalize": "4" * 64,
+            "abort": "5" * 64,
+        },
         "enrollment_record_digest": "3" * 64,
         "n_restarts": 0,
         "run_start_intent": start,
@@ -406,6 +416,11 @@ def test_start_intent_rejects_malformed_boot_uuid(tmp_path):
         "boot_id": "not-a-boot-id",
         "policy_digest": "1" * 64,
         "payload_digest": "2" * 64,
+        "operation_capability_hashes": {
+            "verify_prelaunch": "3" * 64,
+            "finalize": "4" * 64,
+            "abort": "5" * 64,
+        },
         "backend_owner": {
             "pid": 123,
             "uid": 1001,
@@ -429,6 +444,11 @@ def test_start_intent_rejects_backend_boot_identity_mismatch(tmp_path):
         "boot_id": "11111111-2222-3333-4444-555555555555",
         "policy_digest": "1" * 64,
         "payload_digest": "2" * 64,
+        "operation_capability_hashes": {
+            "verify_prelaunch": "3" * 64,
+            "finalize": "4" * 64,
+            "abort": "5" * 64,
+        },
         "backend_owner": {
             "pid": 123,
             "uid": 1001,
