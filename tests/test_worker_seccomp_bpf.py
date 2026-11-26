@@ -862,6 +862,7 @@ def test_worker_lockdown_denies_io_uring_and_kernel_escape_syscalls_at_runtime()
     code = r"""
 import ctypes
 import errno
+import os
 import sys
 sys.path.insert(0, sys.argv[1])
 from sandbox.seccomp_policy import install_worker_lockdown
