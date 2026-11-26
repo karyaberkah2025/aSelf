@@ -21,6 +21,7 @@ def _controller(recovery):
     # Make the read-only authority property false without bypassing its contract.
     controller.tcb_uid = -1
     controller.tcb_gid = -1
+    controller.expected_public_key_fingerprint = "f" * 64
     controller.configure_startup_admission(recovery)
     return controller
 
