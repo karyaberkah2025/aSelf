@@ -391,7 +391,7 @@ class SystemdTcbDaemon:
     def _pin_recovered_peer_pidfd(self, identity) -> tuple[int, str]:
         """Refuse PID-based recovery: only an authenticated reconnect may rebind authority."""
         raise RuntimeError(
-            "CAPABILITY_REBIND_PENDING: recovered owners must reconnect and present a fresh SO_PEERPIDFD"
+            "CAPABILITY_REBIND_PENDING: recovered owners require an authenticated reconnect and a fresh SO_PEERPIDFD"
         )
 
     def _restore_recovered_operation_capabilities(self) -> None:

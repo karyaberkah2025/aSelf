@@ -671,7 +671,7 @@ class StopRecoveryCoordinator:
                     snapshot["oom_evidence_status"] = oom_evidence_status
                     return StopRecoveryResult(
                         "VERIFIED_GC", "done", after, snapshot,
-                        head.sequence, head.digest, None,
+                        head.sequence, head.digest, n_restarts, None,
                     )
                 if self.clock() >= deadline:
                     raise StopRecoveryBlocked("cgroup termination/cleanup proof timed out")
