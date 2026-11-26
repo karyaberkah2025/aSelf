@@ -242,6 +242,8 @@ class SystemdTcbDaemon:
         )
         self.startup_recovery = self.controller.recover_startup_orphans()
         self.controller.configure_startup_admission(self.startup_recovery)
+        self._restore_recovered_operation_capabilities()
+        self.controller.configure_startup_admission(self.startup_recovery)
 
     def _peer_credentials(self, conn: socket.socket) -> tuple[int, int, int]:
         raw = conn.getsockopt(
@@ -321,14 +323,54 @@ class SystemdTcbDaemon:
         pidfd: int,
         process_start_time: str,
         pidfd_source: str,
+        *,
+        tokens: dict[str, str] | None = None,
+        capability_hashes_hex: dict[str, str] | None = None,
     ) -> dict[str, str]:
         if run_id in self._operation_capabilities:
             raise RuntimeError("operation capabilities already exist for this run")
-        tokens = {name: secrets.token_hex(32) for name in _TCB_OPERATIONS}
+        names = set(_TCB_OPERATIONS)
+        if tokens is None and capability_hashes_hex is None:
+            tokens = {name: secrets.token_hex(32) for name in _TCB_OPERATIONS}
+        if tokens is not None and (
+            type(tokens) is not dict
+            or set(tokens) != names
+            or any(
+                type(value) is not str
+                or len(value) != 64
+                or any(ch not in "0123456789abcdef" for ch in value)
+                for value in tokens.values()
+            )
+        ):
+            raise ValueError("operation capability tokens are malformed")
+        if capability_hashes_hex is None:
+            assert tokens is not None
+            capability_hashes_hex = {
+                name: hashlib.sha256(token.encode("ascii")).hexdigest()
+                for name, token in tokens.items()
+            }
+        if (
+            type(capability_hashes_hex) is not dict
+            or set(capability_hashes_hex) != names
+            or any(
+                type(value) is not str
+                or len(value) != 64
+                or any(ch not in "0123456789abcdef" for ch in value)
+                for value in capability_hashes_hex.values()
+            )
+        ):
+            raise ValueError("operation capability hashes are malformed")
         hashes = {
-            name: hashlib.sha256(token.encode("ascii")).digest()
-            for name, token in tokens.items()
+            name: bytes.fromhex(value)
+            for name, value in capability_hashes_hex.items()
         }
+        if tokens is not None:
+            observed = {
+                name: hashlib.sha256(token.encode("ascii")).digest()
+                for name, token in tokens.items()
+            }
+            if observed != hashes:
+                raise ValueError("operation capability tokens do not match durable hashes")
         self._operation_capabilities[run_id] = {
             "peer_credentials": tuple(peer_credentials),
             "process_start_time": process_start_time,
@@ -336,7 +378,81 @@ class SystemdTcbDaemon:
             "pidfd_source": pidfd_source,
             "capability_hashes": hashes,
         }
-        return tokens
+        return dict(tokens or {})
+
+    def _pin_recovered_peer_pidfd(self, identity) -> tuple[int, str]:
+        """Rebind a recovered live owner only when boot/PID/starttime all match."""
+        pid = identity.backend_pid
+        if identity.backend_boot_id != self.controller._current_boot_id():
+            raise RuntimeError("recovered backend belongs to a different boot epoch")
+        before = self._process_start_time(pid)
+        if before != identity.backend_start_time:
+            raise RuntimeError("recovered backend PID/starttime no longer matches enrollment")
+        opener = getattr(os, "pidfd_open", None)
+        if opener is None:
+            raise RuntimeError("pidfd_open is unavailable for recovered owner rebinding")
+        pidfd = opener(pid, 0)
+        try:
+            os.set_inheritable(pidfd, False)
+            after = self._process_start_time(pid)
+            if before != after or after != identity.backend_start_time:
+                raise RuntimeError("recovered backend changed while pidfd was opened")
+            if not self._pidfd_alive(pidfd):
+                raise RuntimeError("recovered backend exited during pidfd rebinding")
+            status = Path(f"/proc/{pid}/status").read_text(encoding="ascii")
+            uid_line = next(line for line in status.splitlines() if line.startswith("Uid:"))
+            gid_line = next(line for line in status.splitlines() if line.startswith("Gid:"))
+            uid_fields = [int(value, 10) for value in uid_line.split()[1:]]
+            gid_fields = [int(value, 10) for value in gid_line.split()[1:]]
+            if (
+                len(uid_fields) != 4 or len(gid_fields) != 4
+                or uid_fields[1] != identity.backend_uid
+                or gid_fields[1] != identity.backend_gid
+            ):
+                raise RuntimeError("recovered backend effective UID/GID differs from enrollment")
+            fdinfo = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="ascii")
+            pid_rows = [line.split()[1] for line in fdinfo.splitlines() if line.startswith("Pid:")]
+            if pid_rows != [str(pid)]:
+                raise RuntimeError("recovered pidfd fdinfo does not identify the enrolled PID")
+            return pidfd, after
+        except BaseException:
+            os.close(pidfd)
+            raise
+
+    def _restore_recovered_operation_capabilities(self) -> None:
+        """Restore only hash-bound capabilities for independently adopted live owners."""
+        live_statuses = {"ADOPTED_LIVE_OWNER", "PRESERVED_PENDING_LIVE_OWNER"}
+        for item in self.startup_recovery:
+            if type(item) is not dict or item.get("status") not in live_statuses:
+                continue
+            run_id = item.get("run_id")
+            handle = self.controller._runs.get(run_id)
+            if handle is None:
+                item["status"] = "CAPABILITY_REBIND_BLOCKED"
+                item["reason"] = "recovery status has no identity-bearing controller handle"
+                continue
+            identity = handle.identity
+            hashes = getattr(handle, "operation_capability_hashes", None)
+            pidfd = -1
+            try:
+                if type(hashes) is not dict:
+                    raise RuntimeError("durable operation capability hashes are missing")
+                pidfd, start_time = self._pin_recovered_peer_pidfd(identity)
+                self._register_operation_capabilities(
+                    run_id,
+                    (identity.backend_pid, identity.backend_uid, identity.backend_gid),
+                    pidfd,
+                    start_time,
+                    "PIDFD_OPEN_RECOVERY_STARTTIME_FDINFO",
+                    capability_hashes_hex=hashes,
+                )
+                pidfd = -1
+            except Exception as exc:
+                item["status"] = "CAPABILITY_REBIND_BLOCKED"
+                item["reason"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+            finally:
+                if pidfd >= 0:
+                    os.close(pidfd)
 
     def _revoke_operation_capabilities(self, run_id: str) -> None:
         record = self._operation_capabilities.pop(run_id, None)
@@ -448,8 +564,16 @@ class SystemdTcbDaemon:
                 return
             if len(received_fds) != 1:
                 raise ValueError("enroll requires exactly one sealed payload memfd")
-            pidfd, process_start_time, pidfd_source = self._pin_peer_pidfd(                conn, peer_credentials
+            pidfd, process_start_time, pidfd_source = self._pin_peer_pidfd(
+                conn, peer_credentials
             )
+            capability_tokens = {
+                name: secrets.token_hex(32) for name in _TCB_OPERATIONS
+            }
+            capability_hashes_hex = {
+                name: hashlib.sha256(token.encode("ascii")).hexdigest()
+                for name, token in capability_tokens.items()
+            }
             try:
                 handle = self.controller.begin_run(
                     run_id=request["run_id"],
@@ -458,6 +582,7 @@ class SystemdTcbDaemon:
                     peer_pid=peer_pid,
                     peer_uid=peer_uid,
                     peer_gid=peer_gid,
+                    operation_capability_hashes=capability_hashes_hex,
                 )
             except BaseException:
                 os.close(pidfd)
@@ -469,6 +594,8 @@ class SystemdTcbDaemon:
                     pidfd,
                     process_start_time,
                     pidfd_source,
+                    tokens=capability_tokens,
+                    capability_hashes_hex=capability_hashes_hex,
                 )
                 pidfd = -1  # Capability registry owns this descriptor now.
                 _send(
