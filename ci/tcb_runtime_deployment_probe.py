@@ -819,6 +819,7 @@ def main():
     anchor_runtime_parent = Path(f"/run/frontier-wal-anchor-runtime-{token}")
     anchor_socket_path = anchor_runtime_parent / "anchor.sock"
     anchor_runtime_identity: tuple[int, int, int, int] | None = None
+    anchor_socket_identity: tuple[int, int, int, int, int] | None = None
     run_template_path = Path("/etc/systemd/system/frontier-run@.service")
     rule_path = Path(f"/etc/polkit-1/rules.d/50-frontier-tcb-runtime-{token}.rules")
     config_dir = Path("/etc/frontier-tcb")
@@ -1139,6 +1140,11 @@ def main():
         anchor_runtime_identity = (
             anchor_runtime_st.st_dev, anchor_runtime_st.st_ino,
             anchor_runtime_st.st_uid, anchor_runtime_st.st_gid,
+        )
+        anchor_socket_identity = (
+            anchor_socket_st.st_dev, anchor_socket_st.st_ino,
+            anchor_socket_st.st_uid, anchor_socket_st.st_gid,
+            stat.S_IMODE(anchor_socket_st.st_mode),
         )
         started_units.append(service)
         start_result = run(["systemctl", "start", service], check=False, timeout=25)
@@ -1511,6 +1517,29 @@ def main():
             cleanup_errors.append(
                 f"{runtime_parent}: directory appeared without a captured TCB-owned inode; refusing removal"
             )
+        if anchor_socket_identity is not None:
+            try:
+                current_socket = anchor_socket_path.lstat()
+                if (
+                    stat.S_ISSOCK(current_socket.st_mode)
+                    and (
+                        current_socket.st_dev, current_socket.st_ino,
+                        current_socket.st_uid, current_socket.st_gid,
+                        stat.S_IMODE(current_socket.st_mode),
+                    ) == anchor_socket_identity
+                ):
+                    anchor_socket_path.unlink()
+                else:
+                    cleanup_errors.append(
+                        f"{anchor_socket_path}: socket identity changed; refusing unlink"
+                    )
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                cleanup_errors.append(
+                    f"{anchor_socket_path}: owned socket cleanup failed: "
+                    f"{type(exc).__name__}: {exc}"
+                )
         if anchor_runtime_identity is not None:
             try:
                 current = anchor_runtime_parent.lstat()
