@@ -148,7 +148,11 @@ class ReceiptLedgerModel:
         }
         raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("ascii")
         mac = hmac.new(self._key, raw, hashlib.sha256).hexdigest()
-        return Receipt(\n            request_id=request_id, request_digest=digest, operation=operation,\n            peer=tuple(peer), outcome=outcome, sequence=sequence,\n            evidence=evidence_value, mac=mac,\n        )
+        return Receipt(
+            request_id=request_id, request_digest=digest, operation=operation,
+            peer=tuple(peer), outcome=outcome, sequence=sequence,
+            evidence=evidence_value, mac=mac,
+        )
 
     def verify_receipt(self, receipt: Receipt) -> bool:
         expected = self._make_receipt(
