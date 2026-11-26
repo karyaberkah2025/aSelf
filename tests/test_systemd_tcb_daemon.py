@@ -603,6 +603,44 @@ def test_remote_tcb_run_never_renders_operation_secrets_in_repr():
 
 
 @pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
+def test_recovered_owner_pidfd_fdinfo_mismatch_fails_closed_and_closes_fd(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    pid = os.getpid()
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    daemon.controller = SimpleNamespace(_current_boot_id=lambda: boot_id)
+    identity = SimpleNamespace(
+        backend_pid=pid,
+        backend_start_time=daemon._process_start_time(pid),
+        backend_boot_id=boot_id,
+        backend_uid=os.getuid(),
+        backend_gid=os.getgid(),
+    )
+    original_read_text = Path.read_text
+    observed_pidfd = []
+
+    def read_text(path, *args, **kwargs):
+        path_text = str(path)
+        if path_text.startswith("/proc/self/fdinfo/"):
+            observed_pidfd.append(int(path_text.rsplit("/", 1)[1]))
+            return f"pos:\\t0\\nflags:\\t02000002\\nPid:\\t{pid + 1}\\n"
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    with pytest.raises(RuntimeError, match="fdinfo"):
+        daemon._pin_recovered_peer_pidfd(identity)
+    assert len(observed_pidfd) == 1
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(observed_pidfd[0])
+    assert exc_info.value.errno == errno.EBADF
+
+
 def test_tcb_peer_identity_is_pinned_to_noninheritable_pidfd():
     daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
         systemd_tcb_daemon.SystemdTcbDaemon
