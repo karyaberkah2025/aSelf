@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import array
+import fcntl
 import json
 import os
 import socket
@@ -61,6 +62,14 @@ def _decode_single_fd_response(
         transfer_fd = received_fds.pop()
         if os.get_inheritable(transfer_fd):
             raise TcbClientError("received cgroup FD is unexpectedly inheritable")
+        # FD 3 is reserved by the native clone3 launcher's control protocol.
+        # SCM_RIGHTS allocates the lowest available descriptor, so move a
+        # received cgroup FD out of that reserved slot before returning it.
+        if transfer_fd < 4:
+            safe_fd = fcntl.fcntl(transfer_fd, fcntl.F_DUPFD_CLOEXEC, 4)
+            original_fd = transfer_fd
+            transfer_fd = safe_fd
+            os.close(original_fd)
         return result, transfer_fd
     except BaseException:
         close_fds(received_fds)
