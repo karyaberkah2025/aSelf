@@ -14,8 +14,8 @@ The model is intentionally separated from production until the protocol invarian
 4. An external side effect is idempotently discoverable by request ID during recovery.
 5. An ambiguous effect becomes BLOCKED; the model never retries it or fabricates VERIFIED.
 6. A durable RESULT precedes response delivery. Reply loss replays the identical receipt.
-7. Receipt MAC binds request identity, outcome, journal sequence, boot identity, and cgroup evidence.
-8. Cgroup recovery evidence contains re-openable identity fields (boot ID, unit, InvocationID, device, inode, cgroup ID, filesystem magic), never a raw FD number.
+7. Receipt MAC binds request identity, operation, authenticated peer PID/UID/GID, outcome, journal sequence, boot identity, and cgroup evidence.
+8. Cgroup recovery evidence contains re-openable identity fields (boot ID, unit, InvocationID, device, inode, cgroup ID, cgroup2 filesystem magic, and run-derived systemd unit name), never a raw FD number.
 9. Fsync failure poisons the journal model and prevents subsequent mutation.
 
 ## Fault injection points
