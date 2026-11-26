@@ -43,6 +43,13 @@ def identity() -> RunEnvelopeIdentity:
     )
 
 
+def test_run_envelope_identity_rejects_all_zero_invocation_id():
+    item = identity()
+    invalid = replace(item, invocation_id="0" * 32)
+    with pytest.raises(ValueError, match="invocation_id"):
+        invalid.validate()
+
+
 def observation(item: RunEnvelopeIdentity) -> RunEnvelopeObservation:
     return RunEnvelopeObservation(
         unit_name=item.unit_name,
