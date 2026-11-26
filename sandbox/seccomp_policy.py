@@ -319,8 +319,9 @@ def _add_allow_rules(lib: ctypes.CDLL, context: int, syscall_names: Iterable[str
     for name in syscall_names:
         number = lib.seccomp_syscall_resolve_name(name.encode("ascii"))
         if number < 0:
-            # Architecture-specific optional syscalls may not exist on this ABI.
-            continue
+            raise SeccompUnavailable(
+                f"worker allowlist syscall cannot be resolved for native ABI: {name}"
+            )
         result = lib.seccomp_rule_add(context, SCMP_ACT_ALLOW, number, 0)
         if result != 0:
             raise SeccompUnavailable(f"libseccomp failed to add allow rule for {name}: {result}")

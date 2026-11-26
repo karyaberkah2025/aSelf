@@ -29,9 +29,10 @@ Tests:
 - test_worker_filter_is_supervisor_compiled_and_sealed
 - test_bwrap_bootstrap_installs_filter_before_first_payload_instruction
 - test_worker_bootstrap_installs_bpf_and_denies_fork_and_exec
-- test_worker_lockdown_denies_executable_memory_transitions_at_runtime
+- test_worker_lockdown_denies_executable_memory_transitions_at_runtime (now covers mmap, mprotect, pkey_mprotect and shmat(SHM_EXEC))
 - test_worker_lockdown_denies_io_uring_and_kernel_escape_syscalls_at_runtime
 - test_worker_lockdown_denies_inherited_io_uring_ring_fd
+- test_worker_allowlist_builder_fails_closed_on_unresolved_syscall_name
 
 Runtime negative control: an unlisted ioctl request must return EPERM. Positive control: descriptor CLOEXEC operations still succeed.
 
@@ -133,3 +134,12 @@ Run #72:
 - Run: https://github.com/karyaberkah2025/aSelf/actions/runs/45762097883
 
 The first-record deadline test was tightened after Run #72 to assert that the idle peer itself observes EOF when the daemon expires the unauthenticated connection. This exact source revision was green in Run #73: 711 passed, 1 deselected, 0 failed; static gates SUCCESS; strict lifecycle PASS; runner kernel Linux 7.0.0-1017-azure. Artifact ID 15090640313 (expires 2026-12-03). Run: https://github.com/karyaberkah2025/aSelf/actions/runs/45762286700.
+
+
+## Round-9 source qualification extension
+
+- Worker allowlist resolver now fails closed for every unresolved syscall name instead of silently omitting an entry.
+- Runtime W^X probes include pkey_mprotect(PROT_EXEC); SHM_EXEC via shmat is expected to fail under default-deny.
+- ioctl tests exercise valid-FD FIOCLEX/FIONCLEX allow rules and FIONREAD denial. This proves argument filtering, not merely whole-syscall default denial.
+- A failing per-PID admission test in Run #75 was a harness defect: the correct send-side BrokenPipeError on a rejected second socket was not handled. It is now accepted as a rejection outcome; Run #75 remains recorded as failed.
+- Source and tests must be re-qualified on the next CI run before these additional Round-9 tests are marked PASS.

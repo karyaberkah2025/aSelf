@@ -22,6 +22,8 @@ from sandbox.seccomp_policy import (
     SeccompUnavailable,
     REQUIRED_WORKER_DENY_SYSCALLS,
     REQUIRED_WORKER_ALLOW_SYSCALLS,
+    WORKER_ALLOW_SYSCALLS,
+    _add_allow_rules,
     WORKER_DEFAULT_ACTION,
     SCMP_ACT_ERRNO,
     apply_and_verify_memfd_seals,
@@ -85,12 +87,32 @@ def test_worker_filter_is_supervisor_compiled_and_sealed():
             | getattr(fcntl, "F_SEAL_WRITE", 0x0008)
         )
         assert seals & required == required
+        assert set(WORKER_ALLOW_SYSCALLS) <= set(installed)
         assert REQUIRED_WORKER_ALLOW_SYSCALLS <= set(installed)
         assert REQUIRED_WORKER_DENY_SYSCALLS.isdisjoint(installed)
         assert {"io_uring_setup", "io_uring_enter", "io_uring_register"}.isdisjoint(installed)
         assert WORKER_DEFAULT_ACTION == SCMP_ACT_ERRNO
     finally:
         os.close(fd)
+
+
+
+def test_worker_allowlist_builder_fails_closed_on_unresolved_syscall_name():
+    class FakeLibseccomp:
+        def seccomp_syscall_resolve_name(self, name):
+            return 0 if name == b"read" else -1
+
+        @staticmethod
+        def seccomp_rule_add(_context, _action, _number, _argument_count):
+            return 0
+
+    with pytest.raises(SeccompUnavailable, match="cannot be resolved"):
+        _add_allow_rules(
+            FakeLibseccomp(),
+            1,
+            ("read", "frontier_nonexistent_syscall"),
+        )
+
 
 
 def test_f_seal_write_alone_does_not_prevent_truncation():
@@ -802,12 +824,37 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from sandbox.seccomp_policy import install_worker_lockdown
 
+seccomp = ctypes.CDLL("libseccomp.so.2")
+seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+seccomp.seccomp_syscall_resolve_name.restype = ctypes.c_int
+pkey_mprotect_nr = seccomp.seccomp_syscall_resolve_name(b"pkey_mprotect")
+if pkey_mprotect_nr < 0:
+    raise SystemExit("pkey_mprotect cannot be resolved on this native ABI")
+
+# Prepare a valid shared-memory object before installing the filter. Mark it
+# IPC_RMID while attached: the kernel frees it automatically when this process
+# exits, so the post-filter SHM_EXEC probe creates no persistent IPC object.
+libc = ctypes.CDLL(None, use_errno=True)
+libc.shmget.argtypes = [ctypes.c_int, ctypes.c_size_t, ctypes.c_int]
+libc.shmget.restype = ctypes.c_int
+libc.shmat.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+libc.shmat.restype = ctypes.c_void_p
+libc.shmctl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+libc.shmctl.restype = ctypes.c_int
+shmid = libc.shmget(0, 4096, 0o1000 | 0o600)  # IPC_PRIVATE, IPC_CREAT | 0600
+if shmid < 0:
+    raise OSError(ctypes.get_errno(), "shmget positive-control setup failed")
+initial_shm = libc.shmat(shmid, None, 0)
+if initial_shm == ctypes.c_void_p(-1).value:
+    libc.shmctl(shmid, 0, None)  # IPC_RMID cleanup
+    raise OSError(ctypes.get_errno(), "shmat positive-control setup failed")
+if libc.shmctl(shmid, 0, None) != 0:  # IPC_RMID; release occurs at process exit
+    raise OSError(ctypes.get_errno(), "shmctl IPC_RMID setup failed")
+
 installed = set(install_worker_lockdown())
-required = {"mmap:NONEXEC_ONLY", "mprotect:NONEXEC_ONLY"}
+required = {"mmap:NONEXEC_ONLY", "mprotect:NONEXEC_ONLY", "pkey_mprotect:NONEXEC_ONLY"}
 if not required.issubset(installed):
     raise SystemExit(f"W^X seccomp rules missing: {sorted(required - installed)}")
-
-libc = ctypes.CDLL(None, use_errno=True)
 libc.mmap.argtypes = [
     ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
     ctypes.c_int, ctypes.c_int, ctypes.c_long,
@@ -841,10 +888,31 @@ try:
     observed = ctypes.get_errno()
     if result != -1 or observed != errno.EPERM:
         raise SystemExit(f"mprotect(PROT_EXEC) not denied: rc={result} errno={observed}")
+
+    # pkey_mprotect is a separate syscall entry point; use libseccomp's
+    # architecture-aware resolver instead of hard-coded syscall numbers.
+    ctypes.set_errno(0)
+    result = libc.syscall(pkey_mprotect_nr, rw, 4096, PROT_READ | PROT_EXEC, 0)
+    observed = ctypes.get_errno()
+    if result != -1 or observed != errno.EPERM:
+        raise SystemExit(
+            f"pkey_mprotect(PROT_EXEC) not denied: rc={result} errno={observed}"
+        )
+
+    # SHM_EXEC requires shmat, which is intentionally absent from the allowlist.
+    ctypes.set_errno(0)
+    exec_shm = libc.shmat(shmid, None, 0o100000)  # SHM_EXEC
+    observed = ctypes.get_errno()
+    if exec_shm != ctypes.c_void_p(-1).value or observed != errno.EPERM:
+        raise SystemExit(
+            f"shmat(SHM_EXEC) not denied: ptr={exec_shm!r} errno={observed}"
+        )
 finally:
     libc.munmap(rw, 4096)
 
 print("WORKER_EXECUTABLE_MEMORY=DENIED")
+print("WORKER_PKEY_MPROTECT=DENIED")
+print("WORKER_SHMAT_SHM_EXEC=DENIED")
 """
     result = subprocess.run(
         [sys.executable, "-I", "-S", "-B", "-c", code, str(repo_root)],
@@ -855,6 +923,8 @@ print("WORKER_EXECUTABLE_MEMORY=DENIED")
     )
     assert result.returncode == 0, result.stderr + result.stdout
     assert "WORKER_EXECUTABLE_MEMORY=DENIED" in result.stdout
+    assert "WORKER_PKEY_MPROTECT=DENIED" in result.stdout
+    assert "WORKER_SHMAT_SHM_EXEC=DENIED" in result.stdout
 
 
 def test_worker_lockdown_denies_io_uring_and_kernel_escape_syscalls_at_runtime():
@@ -875,7 +945,9 @@ required = {
     "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount",
     "mount_setattr", "fspick",
     "bpf", "open_by_handle_at", "kexec_load", "kexec_file_load",
-    # ioctl was not in the former denylist: this probes the default action.
+    "execve", "execveat", "clone", "clone3", "personality", "shmat",
+    # ioctl is intentionally not in the syscall allowlist; only two commands
+    # are allowed by an argument filter.
     "ioctl",
 }
 if required.intersection(installed):
@@ -908,23 +980,27 @@ if ioctl_result != -1 or ioctl_errno != errno.EPERM:
     raise SystemExit(
         f"unlisted ioctl did not hit default-deny: result={ioctl_result} errno={ioctl_errno}"
     )
-# Python's descriptor helper may use ioctl(FIOCLEX/FIONCLEX); only these two
-# commands are allowlisted. Arbitrary ioctl requests must still hit default-deny.
+# Exercise the exact allowed commands on a valid FD, then prove an
+# ordinary ioctl command is denied at the seccomp argument filter.
 test_fd = os.memfd_create("frontier-default-deny-control", os.MFD_CLOEXEC)
 try:
-    os.set_inheritable(test_fd, False)
-    if os.get_inheritable(test_fd):
-        raise SystemExit("CLOEXEC positive control failed")
+    for command, label in ((0x5451, "FIOCLEX"), (0x5450, "FIONCLEX"), (0x5451, "FIOCLEX")):
+        ctypes.set_errno(0)
+        rc = libc.syscall(ioctl_nr, test_fd, command, 0, 0, 0, 0, 0)
+        if rc != 0:
+            raise SystemExit(
+                f"{label} allowlisted ioctl failed: rc={rc} errno={ctypes.get_errno()}"
+            )
+    fionread_value = ctypes.c_int(0)
+    ctypes.set_errno(0)
+    rc = libc.syscall(ioctl_nr, test_fd, 0x541B, ctypes.byref(fionread_value), 0, 0, 0, 0)
+    observed = ctypes.get_errno()
+    if rc != -1 or observed != errno.EPERM:
+        raise SystemExit(f"FIONREAD must be denied: rc={rc} errno={observed}")
 finally:
     os.close(test_fd)
-ctypes.set_errno(0)
-ioctl_result = libc.syscall(ioctl_nr, -1, 0, 0, 0, 0, 0)
-ioctl_errno = ctypes.get_errno()
-if ioctl_result != -1 or ioctl_errno != errno.EPERM:
-    raise SystemExit(
-        f"unlisted ioctl did not hit default-deny: result={ioctl_result} errno={ioctl_errno}"
-    )
 print("WORKER_FD_CLOEXEC_ALLOWLIST=PASS")
+print("WORKER_IOCTL_ARGUMENT_FILTER=PASS")
 print("WORKER_KERNEL_ESCAPE_SYSCALLS=DENIED")
 print("WORKER_DEFAULT_DENY=PASS")
 """
@@ -937,6 +1013,7 @@ print("WORKER_DEFAULT_DENY=PASS")
     )
     assert result.returncode == 0, result.stderr + result.stdout
     assert "WORKER_FD_CLOEXEC_ALLOWLIST=PASS" in result.stdout
+    assert "WORKER_IOCTL_ARGUMENT_FILTER=PASS" in result.stdout
     assert "WORKER_KERNEL_ESCAPE_SYSCALLS=DENIED" in result.stdout
     assert "WORKER_DEFAULT_DENY=PASS" in result.stdout
 

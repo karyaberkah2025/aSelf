@@ -869,12 +869,17 @@ def test_tcb_selector_limits_pending_connections_per_process(tmp_path: Path):
         first = _connect_seqpacket(socket_path)
         time.sleep(0.05)
         second = _connect_seqpacket(socket_path)
-        second.send(b'{"op":"ping"}')
         try:
-            reply = second.recv(1)
-        except ConnectionResetError:
-            reply = b""
-        assert reply == b""
+            second.send(b'{"op":"ping"}')
+        except (BrokenPipeError, ConnectionResetError):
+            rejected = True
+        else:
+            try:
+                reply = second.recv(1)
+            except ConnectionResetError:
+                reply = b""
+            rejected = reply == b""
+        assert rejected, "second pending connection from the same PID was not rejected"
     finally:
         for client in (first, second):
             if client is not None:
