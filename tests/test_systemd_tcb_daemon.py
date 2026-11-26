@@ -603,7 +603,6 @@ def test_remote_tcb_run_never_renders_operation_secrets_in_repr():
 
 
 @pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
-@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
 def test_recovered_owner_pidfd_fdinfo_mismatch_fails_closed_and_closes_fd(
     monkeypatch,
 ):
