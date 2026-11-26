@@ -72,6 +72,7 @@ class Receipt:
     request_id: str
     request_digest: str
     operation: str
+    peer: tuple[int, int, int]
     outcome: str
     sequence: int
     evidence: Mapping[str, object]
@@ -133,19 +134,21 @@ class ReceiptLedgerModel:
     def _make_receipt(
         self, *, request_id: str, digest: str, operation: str,
         outcome: str, evidence: CgroupEvidence, sequence: int,
+        peer: tuple[int, int, int],
     ) -> Receipt:
         evidence_value = evidence.canonical()
         body = {
             "request_id": request_id,
             "request_digest": digest,
             "operation": operation,
+            "peer": list(peer),
             "outcome": outcome,
             "sequence": sequence,
             "evidence": evidence_value,
         }
         raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("ascii")
         mac = hmac.new(self._key, raw, hashlib.sha256).hexdigest()
-        return Receipt(mac=mac, **body)
+        return Receipt(\n            request_id=request_id, request_digest=digest, operation=operation,\n            peer=tuple(peer), outcome=outcome, sequence=sequence,\n            evidence=evidence_value, mac=mac,\n        )
 
     def verify_receipt(self, receipt: Receipt) -> bool:
         expected = self._make_receipt(
@@ -155,6 +158,7 @@ class ReceiptLedgerModel:
             outcome=receipt.outcome,
             evidence=CgroupEvidence(**dict(receipt.evidence)),
             sequence=receipt.sequence,
+            peer=receipt.peer,
         )
         return hmac.compare_digest(expected.mac, receipt.mac)
 
@@ -167,6 +171,7 @@ class ReceiptLedgerModel:
             outcome=event["outcome"],
             evidence=evidence,
             sequence=event["sequence"],
+            peer=tuple(event["peer"]),
         )
         if not hmac.compare_digest(receipt.mac, event["mac"]):
             raise ReceiptBlocked("stored receipt MAC mismatch")
@@ -249,12 +254,12 @@ class ReceiptLedgerModel:
         sequence = len(self.journal) + 1
         receipt = self._make_receipt(
             request_id=request_id, digest=digest, operation=operation,
-            outcome=outcome, evidence=evidence, sequence=sequence,
+            outcome=outcome, evidence=evidence, sequence=sequence, peer=peer,
         )
         self._append_durable({
             "kind": "RESULT", "request_id": request_id,
             "request_digest": digest, "operation": operation,
-            "outcome": outcome, "sequence": sequence,
+            "outcome": outcome, "sequence": sequence, "peer": list(peer),
             "evidence": evidence.canonical(), "mac": receipt.mac,
         }, "result")
         self._inject(fault_at, "after_result_fsync")
