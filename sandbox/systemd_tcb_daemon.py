@@ -697,7 +697,8 @@ class SystemdTcbDaemon:
                                 if same_pid_pending >= self.max_pending_connections_per_pid:
                                     conn.close()
                                     continue
-                                reserved = False                                if len(clients) >= self.max_active_connections:
+                                reserved = False
+                                if len(clients) >= self.max_active_connections:
                                     if not self._is_registered_capability_peer(peer_credentials):
                                         conn.close()
                                         continue
