@@ -554,6 +554,7 @@ if remote.identity.payload_digest != policy["payload_binding"]["payload_sha256"]
 os.close(payload_fd)
 launcher_fd = executable_fd = None
 worker = None
+run_closed = False
 try:
     assert remote.worker_uid != os.getuid()
     assert remote.worker_gid != os.getgid()
@@ -637,6 +638,7 @@ try:
         raise RuntimeError("worker pidfd became readable during TCB daemon restart")
 
     final = client.finalize(remote, timeout_seconds=8.0)
+    run_closed = True
     worker.wait(timeout=15)
     observation = final.get("observation", {{}})
     verdict = final.get("verdict", {{}})
@@ -672,6 +674,21 @@ try:
         or observation.get("unit_loaded") is not True
     ):
         raise RuntimeError("TCB final observation lacks direct pinned-cgroup proof: " + repr(observation))
+except BaseException as primary_error:
+    if not run_closed:
+        try:
+            # This is a real authenticated TCB abort, not a harness-side
+            # systemctl stop. It exercises the same anchored Stop WAL and
+            # identity-pinned cleanup path used by the backend.
+            client.abort(remote, timeout_seconds=8.0)
+        except Exception as abort_error:
+            print(
+                "TCB_ABORT_CLEANUP_FAILED:",
+                type(abort_error).__name__,
+                str(abort_error),
+                file=__import__("sys").stderr,
+            )
+    raise primary_error
 finally:
     if worker is not None:
         try:
