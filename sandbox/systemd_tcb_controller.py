@@ -919,7 +919,10 @@ class SystemdTcbController:
         try:
             reads = {
                 name: self._read_pinned_file(*handle.cgroup_proof_fds[name], name)
-                for name in ("cgroup.events", "cgroup.procs", "pids.current")
+                for name in (
+                    "cgroup.events", "cgroup.procs", "pids.current",
+                    "memory.events",
+                )
             }
             events: dict[str, int] = {}
             for line in reads["cgroup.events"].decode("ascii", "strict").splitlines():
@@ -937,9 +940,15 @@ class SystemdTcbController:
                 if fields[0] in memory_events:
                     raise ValueError("duplicate memory.events key")
                 memory_events[fields[0]] = int(fields[1], 10)
-            oom_kill_count = memory_events.get("oom_kill")
-            if type(oom_kill_count) is not int or oom_kill_count < 0:
-                raise ValueError("memory.events omitted a valid oom_kill counter")
+            required_memory_events = ("oom", "oom_kill", "oom_group_kill")
+            if any(
+                type(memory_events.get(key)) is not int or memory_events[key] < 0
+                for key in required_memory_events
+            ):
+                raise ValueError("memory.events omitted a valid required OOM counter")
+            oom_count = memory_events["oom"]
+            oom_kill_count = memory_events["oom_kill"]
+            oom_group_kill_count = memory_events["oom_group_kill"]
             populated = events.get("populated")
             pids_raw = reads["pids.current"].decode("ascii", "strict").strip()
             if not pids_raw.isdecimal():
@@ -954,7 +963,13 @@ class SystemdTcbController:
                 state = "unknown"
             return {
                 "state": state, "populated": populated, "procs_empty": procs_empty,
-                "pids_current": pids_current, "oom_kill_count": oom_kill_count,
+                "pids_current": pids_current,
+                "oom_count": oom_count,
+                "oom_kill_count": oom_kill_count,
+                "oom_group_kill_count": oom_group_kill_count,
+                "memory_events": {
+                    key: memory_events[key] for key in required_memory_events
+                },
                 "root_dev": root_st.st_dev, "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
                 "parent_ino": parent_st.st_ino,
             }
