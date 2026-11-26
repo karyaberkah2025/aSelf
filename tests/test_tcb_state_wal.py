@@ -88,11 +88,6 @@ def stop_intent_body(j):
         "parent_ino": 78,
         "policy_digest": "1" * 64,
         "payload_digest": "2" * 64,
-        "operation_capability_hashes": {
-            "verify_prelaunch": "3" * 64,
-            "finalize": "4" * 64,
-            "abort": "5" * 64,
-        },
         "enrollment_record_digest": "3" * 64,
         "n_restarts": 0,
         "run_start_intent": start,
