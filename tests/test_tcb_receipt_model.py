@@ -21,7 +21,7 @@ REQUEST = {"op": "enroll", "run_id": "run-" + "b" * 24, "policy_digest": "c" * 6
 def evidence(**overrides):
     values = dict(
         boot_id=BOOT,
-        unit_name="frontier-run-" + "b" * 24 + ".service",
+        unit_name="frontier-run@" + "run-" + "b" * 24 + ".service",
         invocation_id="d" * 32,
         cgroup_device=42,
         cgroup_inode=9001,
