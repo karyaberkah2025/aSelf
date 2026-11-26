@@ -164,6 +164,26 @@ def setup(tmp_path, *, pin=None, cgroup=None, path_state="same", loaded=True):
     return identity, journal, pin, coordinator
 
 
+def test_stop_recovery_normalizes_dbus_invocation_id_byte_array():
+    pin = FakeUnitPin()
+    pin.before["InvocationID"] = bytes.fromhex("bb" * 16)
+    coordinator = StopRecoveryCoordinator.__new__(StopRecoveryCoordinator)
+
+    properties = coordinator._read_properties(pin)
+
+    assert properties["InvocationID"] == "b" * 32
+
+
+def test_stop_recovery_rejects_malformed_dbus_invocation_id():
+    pin = FakeUnitPin()
+    pin.before["InvocationID"] = b"short"
+    coordinator = StopRecoveryCoordinator.__new__(StopRecoveryCoordinator)
+
+    properties = coordinator._read_properties(pin)
+
+    assert properties["InvocationID"] is None
+
+
 def test_stop_recovery_reads_invocation_id_from_unit_interface(tmp_path):
     pin = FakeUnitPin()
     coordinator = StopRecoveryCoordinator.__new__(StopRecoveryCoordinator)
