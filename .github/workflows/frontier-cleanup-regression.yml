@@ -6,6 +6,7 @@ on:
       - integration/actions-cleanup-regression-2026-11-25
       - integration/v26-receipt-model-fault-injection-2026-11-26
       - integration/v26-adversarial-hardening-2026-11-26
+      - integration/v27-run173-round14-identity-fixes-2026-11-26
 
 permissions:
   contents: read
