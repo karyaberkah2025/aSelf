@@ -142,7 +142,7 @@ class StopRecoveryJournal:
             required = {
                 "schema", "run_id", "unit_name", "start_intent_sha256",
                 "controller_nonce", "boot_id", "policy_digest",
-                "payload_digest", "backend_owner",
+                "payload_digest", "operation_capability_hashes", "backend_owner",
             }
             owner_keys = {
                 "pid", "uid", "gid", "process_start_time", "boot_id"
@@ -163,6 +163,14 @@ class StopRecoveryJournal:
                 or _SHA256_RE.fullmatch(body["policy_digest"]) is None
                 or type(body.get("payload_digest")) is not str
                 or _SHA256_RE.fullmatch(body["payload_digest"]) is None
+                or type(body.get("operation_capability_hashes")) is not dict
+                or set(body["operation_capability_hashes"]) != {
+                    "verify_prelaunch", "finalize", "abort"
+                }
+                or any(
+                    type(value) is not str or _SHA256_RE.fullmatch(value) is None
+                    for value in body["operation_capability_hashes"].values()
+                )
                 or type(owner) is not dict
                 or set(owner) != owner_keys
                 or type(owner.get("pid")) is not int or owner["pid"] <= 0
@@ -665,6 +673,14 @@ class StopRecoveryJournal:
             or _SHA256_RE.fullmatch(body["start_intent_sha256"]) is None
             or type(body.get("controller_nonce")) is not str
             or _SHA256_RE.fullmatch(body["controller_nonce"]) is None
+            or type(body.get("operation_capability_hashes")) is not dict
+            or set(body["operation_capability_hashes"]) != {
+                "verify_prelaunch", "finalize", "abort"
+            }
+            or any(
+                type(value) is not str or _SHA256_RE.fullmatch(value) is None
+                for value in body["operation_capability_hashes"].values()
+            )
         ):
             raise JournalIntegrityError("RUN_START_INTENT body is incomplete or non-canonical")
         if event == "START_JOB_DONE" and (
