@@ -196,6 +196,8 @@ class ReceiptLedgerModel:
             raise ValueError("request_id must be 128-bit lowercase hex")
         if operation not in {"enroll", "finalize", "abort"}:
             raise ValueError("unsupported TCB operation")
+        if not isinstance(request, Mapping) or request.get("op") != operation:
+            raise ValueError("canonical request operation does not match TCB operation")
         if (
             type(peer) is not tuple or len(peer) != 3
             or any(type(part) is not int or part < 0 for part in peer)
