@@ -51,13 +51,18 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 def _normalize_invocation_id(value: object) -> str | None:
     """Normalize systemd Unit.InvocationID (D-Bus ay) to canonical hex."""
     if type(value) is str:
-        return value if _INVOCATION_ID_RE.fullmatch(value) else None
-    if type(value) is bytes and len(value) == 16:
+        return (
+            value
+            if _INVOCATION_ID_RE.fullmatch(value) and value != "0" * 32
+            else None
+        )
+    if type(value) is bytes and len(value) == 16 and value != bytes(16):
         return value.hex()
     if (
         type(value) in (list, tuple)
         and len(value) == 16
         and all(type(item) is int and 0 <= item <= 255 for item in value)
+        and any(item != 0 for item in value)
     ):
         return bytes(value).hex()
     return None
@@ -919,7 +924,9 @@ class SystemdTcbController:
         try:
             reads = {
                 name: self._read_pinned_file(*handle.cgroup_proof_fds[name], name)
-                for name in ("cgroup.events", "cgroup.procs", "pids.current")
+                for name in (
+                    "cgroup.events", "cgroup.procs", "pids.current", "memory.events"
+                )
             }
             events: dict[str, int] = {}
             for line in reads["cgroup.events"].decode("ascii", "strict").splitlines():
