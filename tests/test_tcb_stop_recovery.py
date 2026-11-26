@@ -112,6 +112,11 @@ def setup(tmp_path, *, pin=None, cgroup=None, path_state="same", loaded=True):
         "boot_id": boot_id,
         "policy_digest": identity.policy_digest,
         "payload_digest": identity.payload_digest,
+        "operation_capability_hashes": {
+            "verify_prelaunch": "1" * 64,
+            "finalize": "2" * 64,
+            "abort": "3" * 64,
+        },
         "backend_owner": {
             "pid": os.getpid(),
             "uid": os.getuid(),
