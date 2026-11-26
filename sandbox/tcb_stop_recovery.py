@@ -98,8 +98,9 @@ class StopRecoveryCoordinator:
         properties = pin.read_properties(
             self._PROPERTY_NAMES,
             interfaces={
-                # InvocationID is a generic Unit property. Service-only
-                # properties remain explicitly routed to the Service interface.
+                # InvocationID is a generic Unit property. ControlGroup and
+                # service execution properties belong to the Service interface.
+                "ControlGroup": _SERVICE_IFACE,
                 "Restart": _SERVICE_IFACE,
                 "NRestarts": _SERVICE_IFACE,
                 "Result": _SERVICE_IFACE,
