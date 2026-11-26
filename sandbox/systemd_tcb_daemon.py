@@ -65,7 +65,7 @@ def _receive_request_packet(
     *,
     expected_peer_credentials: tuple[int, int, int],
     timeout_seconds: float = 5.0,
-    max_packet_bytes: int = 1024 * 1024,
+    max_packet_bytes: int = 64 * 1024,
     nonblocking: bool = False,
 ) -> tuple[bytes, list[int]]:
     """Receive one bounded record and authenticate its actual sending process.
@@ -191,13 +191,30 @@ class SystemdTcbDaemon:
         if type(request_timeout) not in (int, float) or not math.isfinite(request_timeout) or request_timeout <= 0 or request_timeout > 60:
             raise ValueError("request_timeout_seconds must be a finite number in (0, 60]")
         self.request_timeout_seconds = float(request_timeout)
+        first_record_timeout = config.get("first_record_timeout_seconds", 0.5)
+        if (
+            type(first_record_timeout) not in (int, float)
+            or not math.isfinite(first_record_timeout)
+            or first_record_timeout < 0.05
+            or first_record_timeout > 2.0
+        ):
+            raise ValueError("first_record_timeout_seconds must be finite and in [0.05, 2.0]")
+        self.first_record_timeout_seconds = float(first_record_timeout)
+        max_pending_per_pid = config.get("max_pending_connections_per_pid", 1)
+        if type(max_pending_per_pid) is not int or max_pending_per_pid < 1 or max_pending_per_pid > 8:
+            raise ValueError("max_pending_connections_per_pid must be an exact integer in [1, 8]")
+        self.max_pending_connections_per_pid = max_pending_per_pid
+        max_reserved = config.get("max_reserved_authenticated_connections", 2)
+        if type(max_reserved) is not int or max_reserved < 1 or max_reserved > 16:
+            raise ValueError("max_reserved_authenticated_connections must be an exact integer in [1, 16]")
+        self.max_reserved_authenticated_connections = max_reserved
         max_connections = config.get("max_active_connections", 32)
         if type(max_connections) is not int or max_connections < 1 or max_connections > 256:
             raise ValueError("max_active_connections must be an exact integer in [1, 256]")
         self.max_active_connections = max_connections
-        max_request_bytes = config.get("max_request_bytes", 1024 * 1024)
-        if type(max_request_bytes) is not int or max_request_bytes < 1 or max_request_bytes > 16 * 1024 * 1024:
-            raise ValueError("max_request_bytes must be an exact integer in [1, 16777216]")
+        max_request_bytes = config.get("max_request_bytes", 16 * 1024)
+        if type(max_request_bytes) is not int or max_request_bytes < 1 or max_request_bytes > 64 * 1024:
+            raise ValueError("max_request_bytes must be an exact integer in [1, 65536]")
         self.max_request_bytes = max_request_bytes
         self._operation_capabilities: dict[str, dict] = {}
         self.socket_path = Path(config.get("socket_path", "/run/frontier-tcb/control.sock"))
@@ -330,6 +347,18 @@ class SystemdTcbDaemon:
                 os.close(pidfd)
             except OSError:
                 pass
+
+    def _is_registered_capability_peer(
+        self, peer_credentials: tuple[int, int, int]
+    ) -> bool:
+        """Only a process that already owns a run capability can use reserve slots."""
+        for record in self._operation_capabilities.values():
+            if record.get("peer_credentials") != tuple(peer_credentials):
+                continue
+            pidfd = record.get("pidfd")
+            if type(pidfd) is int and pidfd >= 0 and self._pidfd_alive(pidfd):
+                return True
+        return False
 
     def _authorize_run_operation(
         self,
@@ -571,7 +600,7 @@ class SystemdTcbDaemon:
 
         selector = selectors.DefaultSelector()
         selector.register(server, selectors.EVENT_READ, data=None)
-        clients: dict[socket.socket, tuple[tuple[int, int, int], float]] = {}
+        clients: dict[socket.socket, tuple[tuple[int, int, int], float, bool]] = {}
 
         def close_client(conn: socket.socket) -> None:
             clients.pop(conn, None)
@@ -587,11 +616,11 @@ class SystemdTcbDaemon:
         try:
             while stop_event is None or not stop_event.is_set():
                 now = time.monotonic()
-                for conn, (_peer, deadline) in list(clients.items()):
+                for conn, (_peer, deadline, _reserved) in list(clients.items()):
                     if now >= deadline:
                         close_client(conn)
 
-                deadlines = [deadline for _peer, deadline in clients.values()]
+                deadlines = [deadline for _peer, deadline, _reserved in clients.values()]
                 timeout = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
                 if stop_event is not None:
                     timeout = 0.05 if timeout is None else min(timeout, 0.05)
@@ -609,31 +638,51 @@ class SystemdTcbDaemon:
                             except OSError:
                                 break
 
-                            if len(clients) >= self.max_active_connections:
-                                conn.close()
-                                continue
                             try:
                                 peer_credentials = self._peer_credentials(conn)
-                                _peer_pid, peer_uid, peer_gid = peer_credentials
+                                peer_pid, peer_uid, peer_gid = peer_credentials
                                 if (
                                     peer_uid not in self.allowed_client_uids
                                     or peer_gid != self.backend_gid
                                 ):
                                     conn.close()
                                     continue
+                                # Limit idle admission by process identity, not
+                                # UID. One PID cannot fill the listener with
+                                # many idle socket descriptors.
+                                same_pid_pending = sum(
+                                    1 for active_peer, _deadline, _reserved
+                                    in clients.values() if active_peer[0] == peer_pid
+                                )
+                                if same_pid_pending >= self.max_pending_connections_per_pid:
+                                    conn.close()
+                                    continue
+                                reserved = False
+                                if len(clients) >= self.max_active_connections:
+                                    if not self._is_registered_capability_peer(peer_credentials):
+                                        conn.close()
+                                        continue
+                                    reserved_count = sum(
+                                        1 for _active_peer, _deadline, active_reserved
+                                        in clients.values() if active_reserved
+                                    )
+                                    if reserved_count >= self.max_reserved_authenticated_connections:
+                                        conn.close()
+                                        continue
+                                    reserved = True
                                 # Linux AF_UNIX accepted sockets inherit this
                                 # listener option. Fail closed rather than
                                 # enabling it late after a record may be queued.
                                 if conn.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) != 1:
                                     conn.close()
                                     continue
-                                deadline = time.monotonic() + self.request_timeout_seconds
+                                deadline = time.monotonic() + self.first_record_timeout_seconds
                                 selector.register(
                                     conn,
                                     selectors.EVENT_READ,
-                                    data=(peer_credentials, deadline),
+                                    data=(peer_credentials, deadline, reserved),
                                 )
-                                clients[conn] = (peer_credentials, deadline)
+                                clients[conn] = (peer_credentials, deadline, reserved)
                             except Exception:
                                 try:
                                     conn.close()
@@ -646,7 +695,7 @@ class SystemdTcbDaemon:
                     state = clients.get(conn)
                     if state is None:
                         continue
-                    peer_credentials, deadline = state
+                    peer_credentials, deadline, _reserved = state
                     if time.monotonic() >= deadline:
                         close_client(conn)
                         continue

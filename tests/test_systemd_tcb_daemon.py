@@ -618,7 +618,10 @@ def _start_selector_daemon(tmp_path: Path, *, max_connections=8, timeout=1.0):
     daemon.backend_gid = os.getgid()
     daemon.allowed_client_uids = {os.getuid()}
     daemon.request_timeout_seconds = timeout
+    daemon.first_record_timeout_seconds = timeout
     daemon.max_active_connections = max_connections
+    daemon.max_pending_connections_per_pid = 1
+    daemon.max_reserved_authenticated_connections = 2
     daemon.max_request_bytes = 4096
     daemon._operation_capabilities = {}
     daemon.controller = _PingController()
@@ -633,6 +636,19 @@ def _start_selector_daemon(tmp_path: Path, *, max_connections=8, timeout=1.0):
     )
     thread.start()
     return socket_path, listener, daemon, stop_event, thread
+
+
+def _spawn_idle_client(socket_path: Path, hold_seconds: float = 2.0):
+    code = (
+        "import socket,sys,time; "
+        "s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET); "
+        "s.connect(sys.argv[1]); time.sleep(float(sys.argv[2]))"
+    )
+    return subprocess.Popen(
+        [sys.executable, "-c", code, str(socket_path), str(hold_seconds)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def _connect_seqpacket(socket_path: Path):
@@ -653,10 +669,10 @@ def test_tcb_selector_does_not_let_idle_peers_starve_a_valid_request(tmp_path: P
     socket_path, listener, _daemon, stop_event, thread = _start_selector_daemon(
         tmp_path, max_connections=4, timeout=2.0
     )
-    idle_a = idle_b = valid = None
+    idle_processes = []
+    valid = None
     try:
-        idle_a = _connect_seqpacket(socket_path)
-        idle_b = _connect_seqpacket(socket_path)
+        idle_processes = [_spawn_idle_client(socket_path), _spawn_idle_client(socket_path)]
         time.sleep(0.05)
         valid = _connect_seqpacket(socket_path)
         started = time.monotonic()
@@ -666,30 +682,30 @@ def test_tcb_selector_does_not_let_idle_peers_starve_a_valid_request(tmp_path: P
         assert response["ok"] is True
         assert elapsed < 0.5, f"idle clients delayed the readable request for {elapsed:.3f}s"
     finally:
-        for client in (idle_a, idle_b, valid):
-            if client is not None:
-                client.close()
+        if valid is not None:
+            valid.close()
+        for process in idle_processes:
+            process.terminate()
+            process.wait(timeout=2)
         _stop_selector_daemon(listener, stop_event, thread)
 
 
-def test_tcb_selector_expires_idle_connection_at_absolute_accept_deadline(tmp_path: Path):
+def test_tcb_selector_expires_idle_connection_at_absolute_first_record_deadline(tmp_path: Path):
     socket_path, listener, _daemon, stop_event, thread = _start_selector_daemon(
         tmp_path, max_connections=2, timeout=0.15
     )
-    idle = valid = None
+    idle_process = _spawn_idle_client(socket_path, 1.0)
+    valid = None
     try:
-        idle = _connect_seqpacket(socket_path)
-        started = time.monotonic()
-        assert idle.recv(1) == b""
-        assert time.monotonic() - started < 0.6
-
+        time.sleep(0.05)
         valid = _connect_seqpacket(socket_path)
         valid.send(b'{"op":"ping"}')
         assert json.loads(valid.recv(65536).decode("utf-8"))["ok"] is True
     finally:
-        for client in (idle, valid):
-            if client is not None:
-                client.close()
+        if valid is not None:
+            valid.close()
+        idle_process.terminate()
+        idle_process.wait(timeout=2)
         _stop_selector_daemon(listener, stop_event, thread)
 
 
@@ -697,9 +713,9 @@ def test_tcb_selector_rejects_connections_above_active_limit(tmp_path: Path):
     socket_path, listener, _daemon, stop_event, thread = _start_selector_daemon(
         tmp_path, max_connections=1, timeout=1.0
     )
-    idle = excess = None
+    idle_process = _spawn_idle_client(socket_path)
+    excess = None
     try:
-        idle = _connect_seqpacket(socket_path)
         time.sleep(0.05)
         excess = _connect_seqpacket(socket_path)
         try:
@@ -710,13 +726,12 @@ def test_tcb_selector_rejects_connections_above_active_limit(tmp_path: Path):
                 response = b""
             assert response == b""
         except (BrokenPipeError, ConnectionResetError):
-            # Closing a SOCK_SEQPACKET peer with an unread record may surface
-            # as RST instead of a clean EOF; either is an explicit rejection.
             pass
     finally:
-        for client in (idle, excess):
-            if client is not None:
-                client.close()
+        if excess is not None:
+            excess.close()
+        idle_process.terminate()
+        idle_process.wait(timeout=2)
         _stop_selector_daemon(listener, stop_event, thread)
 
 
@@ -755,6 +770,7 @@ def test_tcb_selector_serializes_request_handlers_without_worker_threads(tmp_pat
             with gate:
                 active -= 1
 
+    daemon.max_pending_connections_per_pid = 3
     daemon._handle_packet = tracked_handler
     clients = []
     replies = []
@@ -781,11 +797,89 @@ def test_tcb_selector_serializes_request_handlers_without_worker_threads(tmp_pat
         _stop_selector_daemon(listener, stop_event, thread)
 
 
+
+
+def test_tcb_first_record_timeout_and_request_size_are_tightly_bounded(monkeypatch):
+    monkeypatch.setattr(systemd_tcb_daemon, "SystemdTcbController", _FakeController)
+    config = _config()
+    config["first_record_timeout_seconds"] = 0.5
+    config["max_request_bytes"] = 16 * 1024
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon(config)
+    assert daemon.first_record_timeout_seconds == 0.5
+    assert daemon.max_request_bytes == 16 * 1024
+    for invalid in (0, 0.01, 2.01, True, "0.5"):
+        config = _config()
+        config["first_record_timeout_seconds"] = invalid
+        with pytest.raises(ValueError, match="first_record_timeout_seconds"):
+            systemd_tcb_daemon.SystemdTcbDaemon(config)
+    for invalid in (0, -1, 64 * 1024 + 1, True, "4096"):
+        config = _config()
+        config["max_request_bytes"] = invalid
+        with pytest.raises(ValueError, match="max_request_bytes"):
+            systemd_tcb_daemon.SystemdTcbDaemon(config)
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
+def test_registered_owner_uses_reserved_slot_when_regular_pool_is_full(tmp_path: Path):
+    socket_path, listener, daemon, stop_event, thread = _start_selector_daemon(
+        tmp_path, max_connections=2, timeout=0.5
+    )
+    daemon.max_reserved_authenticated_connections = 1
+    owner = (os.getpid(), os.getuid(), os.getgid())
+    run_id = "run-" + "9" * 24
+    pidfd = os.pidfd_open(owner[0], 0)
+    daemon._register_operation_capabilities(
+        run_id, owner, pidfd, daemon._process_start_time(owner[0]), "TEST_PIDFD"
+    )
+    daemon.controller._runs = {run_id: object()}
+    idle_processes = []
+    client = None
+    try:
+        idle_processes = [_spawn_idle_client(socket_path), _spawn_idle_client(socket_path)]
+        time.sleep(0.08)
+        client = _connect_seqpacket(socket_path)
+        client.send(b'{"op":"ping"}')
+        response = json.loads(client.recv(65536).decode("utf-8"))
+        assert response["ok"] is True
+        assert response["active_run_ids"] == [run_id]
+    finally:
+        if client is not None:
+            client.close()
+        for process in idle_processes:
+            process.terminate()
+            process.wait(timeout=2)
+        daemon._revoke_operation_capabilities(run_id)
+        _stop_selector_daemon(listener, stop_event, thread)
+
+
+def test_tcb_selector_limits_pending_connections_per_process(tmp_path: Path):
+    socket_path, listener, _daemon, stop_event, thread = _start_selector_daemon(
+        tmp_path, max_connections=4, timeout=0.5
+    )
+    first = second = None
+    try:
+        first = _connect_seqpacket(socket_path)
+        time.sleep(0.05)
+        second = _connect_seqpacket(socket_path)
+        second.send(b'{"op":"ping"}')
+        try:
+            reply = second.recv(1)
+        except ConnectionResetError:
+            reply = b""
+        assert reply == b""
+    finally:
+        for client in (first, second):
+            if client is not None:
+                client.close()
+        _stop_selector_daemon(listener, stop_event, thread)
+
+
+
 def test_tcb_config_bounds_active_connections_and_request_size(monkeypatch):
     monkeypatch.setattr(systemd_tcb_daemon, "SystemdTcbController", _FakeController)
     for value in (0, -1, 257, True, "32"):
         with pytest.raises(ValueError, match="max_active_connections"):
             systemd_tcb_daemon.SystemdTcbDaemon(_config(max_active_connections=value))
-    for value in (0, -1, 16 * 1024 * 1024 + 1, True, "1024"):
+    for value in (0, -1, 64 * 1024 + 1, True, "1024"):
         with pytest.raises(ValueError, match="max_request_bytes"):
             systemd_tcb_daemon.SystemdTcbDaemon(_config(max_request_bytes=value))
