@@ -11,6 +11,28 @@ from sandbox.tcb_state_wal import JournalIntegrityError, StopRecoveryJournal
 _JOB_PATH_RE = re.compile(r"/org/freedesktop/systemd1/job/([1-9][0-9]*)\Z", re.ASCII)
 _SERVICE_IFACE = "org.freedesktop.systemd1.Service"
 
+_INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}\\Z", re.ASCII)
+
+
+def _normalize_invocation_id(value: object) -> str | None:
+    """Normalize D-Bus Unit.InvocationID (ay) to canonical hex for WAL comparison."""
+    if type(value) is str:
+        if value == "":
+            return ""
+        return value if _INVOCATION_ID_RE.fullmatch(value) else None
+    if type(value) is bytes:
+        if value == b"":
+            return ""
+        return value.hex() if len(value) == 16 else None
+    if type(value) in (list, tuple):
+        if len(value) == 0:
+            return ""
+        if len(value) == 16 and all(
+            type(item) is int and 0 <= item <= 255 for item in value
+        ):
+            return bytes(value).hex()
+    return None
+
 
 class StopRecoveryBlocked(RuntimeError):
     """Stop outcome or cleanup cannot be proven for the enrolled invocation.
@@ -108,7 +130,11 @@ class StopRecoveryCoordinator:
         )
         if not isinstance(properties, Mapping):
             raise StopRecoveryBlocked("pinned systemd property read returned an invalid mapping")
-        return dict(properties)
+        normalized = dict(properties)
+        normalized["InvocationID"] = _normalize_invocation_id(
+            normalized.get("InvocationID")
+        )
+        return normalized
 
     def _identity_body(self, n_restarts: int) -> dict[str, object]:
         identity = self.identity
