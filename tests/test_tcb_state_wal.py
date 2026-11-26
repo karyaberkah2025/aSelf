@@ -264,6 +264,16 @@ def test_wal_rejects_stop_intent_without_run_start_intent(tmp_path):
         j.append("STOP_INTENT", {})
 
 
+def test_wal_rejects_all_zero_invocation_id_in_stop_intent(tmp_path):
+    j = journal(tmp_path)
+    append_start_intent(j)
+    malformed = stop_intent_body(j)
+    malformed["invocation_id"] = "0" * 32
+    with pytest.raises(JournalIntegrityError, match="STOP_INTENT"):
+        j.append("STOP_INTENT", malformed)
+    assert j.verify()[0].sequence == 2
+
+
 def test_run_start_intent_must_bind_canonical_run_and_nonce(tmp_path):
     j = journal(tmp_path)
     with pytest.raises(JournalIntegrityError, match="RUN_START_INTENT body"):
