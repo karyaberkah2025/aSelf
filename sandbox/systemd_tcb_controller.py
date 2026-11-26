@@ -1095,6 +1095,7 @@ class SystemdTcbController:
         "TERMINATED_ORPHAN_INCOMPLETE",
         "TERMINATED_ORPHAN_CLEANUP_INCOMPLETE",
         "ORPHAN_RESOURCE_CLOSE_INCOMPLETE",
+        "CAPABILITY_REBIND_BLOCKED",
     })
 
     def configure_startup_admission(self, recovery: object) -> None:
