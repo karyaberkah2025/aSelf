@@ -395,6 +395,11 @@ def _write_unenrolled_start_intent(controller, *, start_job_done, cgroup_present
         "created_unix_ns": 1,
         "policy_digest": "a" * 64,
         "payload_digest": "b" * 64,
+        "operation_capability_hashes": {
+            "verify_prelaunch": "6" * 64,
+            "finalize": "7" * 64,
+            "abort": "8" * 64,
+        },
         "backend_owner": {
             "pid": 123,
             "uid": 1001,
