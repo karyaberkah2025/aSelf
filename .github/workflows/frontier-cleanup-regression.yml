@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - integration/actions-cleanup-regression-2026-11-25
+      - integration/v26-receipt-model-fault-injection-2026-11-26
 
 permissions:
   contents: read
