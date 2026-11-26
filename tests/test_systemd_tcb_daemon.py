@@ -640,11 +640,18 @@ def _start_selector_daemon(tmp_path: Path, *, max_connections=8, timeout=1.0):
     return socket_path, listener, daemon, stop_event, thread
 
 
-def _spawn_idle_client(socket_path: Path, hold_seconds: float = 2.0):
+def _spawn_idle_client(
+    socket_path: Path, hold_seconds: float = 2.0, *, wait_for_server_close: bool = False
+):
     code = (
         "import socket,sys,time; "
         "s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET); "
-        "s.connect(sys.argv[1]); time.sleep(float(sys.argv[2]))"
+        "s.connect(sys.argv[1]); "
+        + (
+            "data=s.recv(1); sys.exit(0 if data == b'' else 3)"
+            if wait_for_server_close
+            else "time.sleep(float(sys.argv[2]))"
+        )
     )
     return subprocess.Popen(
         [sys.executable, "-c", code, str(socket_path), str(hold_seconds)],
@@ -696,18 +703,17 @@ def test_tcb_selector_expires_idle_connection_at_absolute_first_record_deadline(
     socket_path, listener, _daemon, stop_event, thread = _start_selector_daemon(
         tmp_path, max_connections=2, timeout=0.15
     )
-    idle_process = _spawn_idle_client(socket_path, 1.0)
-    valid = None
+    idle_process = _spawn_idle_client(
+        socket_path, wait_for_server_close=True
+    )
     try:
-        time.sleep(0.05)
-        valid = _connect_seqpacket(socket_path)
-        valid.send(b'{"op":"ping"}')
-        assert json.loads(valid.recv(65536).decode("utf-8"))["ok"] is True
+        # EOF is observed by the peer only when the daemon enforces its
+        # first-record deadline and closes the not-yet-authenticated socket.
+        assert idle_process.wait(timeout=0.6) == 0
     finally:
-        if valid is not None:
-            valid.close()
-        idle_process.terminate()
-        idle_process.wait(timeout=2)
+        if idle_process.poll() is None:
+            idle_process.terminate()
+            idle_process.wait(timeout=2)
         _stop_selector_daemon(listener, stop_event, thread)
 
 
