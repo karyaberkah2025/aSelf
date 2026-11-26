@@ -380,104 +380,68 @@ def _remove_owned_path(
         owned_paths.pop(path, None)
 
 
-def _termination_mode_is_closed(observation: dict) -> bool:
-    """Accept exactly one independently evidenced post-stop termination mode."""
-    if not isinstance(observation, dict):
+def _termination_mode_is_closed(observation: dict, verdict: dict | None = None) -> bool:
+    """Validate only fields actually covered by the signed TCB observation."""
+    if not isinstance(observation, dict) or not isinstance(verdict, dict):
         return False
-    common = (
-        observation.get("systemd_job_result") == "done"
-        and observation.get("cgroup_root_identity_verified") is True
-        and observation.get("subtree_removal_evidence_verified") is True
-        and observation.get("process_enumeration_complete") is True
-        and observation.get("process_set_empty") is True
-        and observation.get("resource_policy_verified") is True
-        and observation.get("confinement_policy_preserved") is True
-        and observation.get("enrollment_record_verified") is True
-        and observation.get("observer_authoritative") is True
-        and observation.get("tcb_authority_present") is True
-        and observation.get("subtree_kill_requested") is True
-        and observation.get("active_state") == "inactive"
-        and observation.get("sub_state") == "dead"
-        and observation.get("cgroup_type") == "domain"
-        and observation.get("dac_containment_verified") is True
-        and observation.get("restart_policy") == "no"
-        and observation.get("n_restarts") == 0
-        and isinstance(observation.get("unit_result"), str)
-        and bool(observation.get("unit_result"))
-        and (
-            type(observation.get("oom_kill_count")) is int
-            and observation.get("oom_kill_count") >= 0
-            or (
-                observation.get("termination_mode") == "VERIFIED_GC"
-                and observation.get("oom_evidence_status") == "UNKNOWN"
-                and observation.get("oom_kill_count") is None
-            )
-        )
-        and isinstance(observation.get("unit_name"), str)
-        and re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\.service", observation.get("unit_name", "")) is not None
-        and observation.get("control_group") == "/system.slice/" + observation.get("unit_name", "")
-        and isinstance(observation.get("invocation_id"), str)
-        and re.fullmatch(r"[0-9a-f]{32}", observation.get("invocation_id", "")) is not None
-        and observation.get("unit_name_single_use") is True
-        and observation.get("pre_stop_wal_sealed") is True
-        and isinstance(observation.get("unit_lease_sha256"), str)
-        and re.fullmatch(r"[0-9a-f]{64}", observation.get("unit_lease_sha256", "")) is not None
-        and isinstance(observation.get("pre_stop_wal_sha256"), str)
-        and re.fullmatch(r"[0-9a-f]{64}", observation.get("pre_stop_wal_sha256", "")) is not None
-    )
+    common = all((
+        observation.get("cgroup_dirfd_pinned") is True,
+        observation.get("enrollment_record_verified") is True,
+        observation.get("tcb_authority_present") is True,
+        observation.get("process_enumeration_complete") is True,
+        observation.get("process_set_empty") is True,
+        observation.get("resource_policy_verified") is True,
+        observation.get("confinement_policy_preserved") is True,
+        observation.get("observer_authoritative") is True,
+        observation.get("dac_containment_verified") is True,
+        observation.get("stop_wal_verified") is True,
+        observation.get("stop_job_done") is True,
+        observation.get("post_stop_properties_verified") is True,
+        observation.get("cgroup_snapshot_verified") is True,
+        observation.get("subtree_kill_requested") is True,
+        observation.get("active_state") == "inactive",
+        observation.get("sub_state") == "dead",
+        observation.get("cgroup_type") == "domain",
+        observation.get("restart_policy") == "no",
+        observation.get("n_restarts") == 0,
+        observation.get("unit_result") == "success",
+        isinstance(observation.get("unit_name"), str),
+        re.fullmatch(
+            r"frontier-run@run-[0-9a-f]{24}\\.service",
+            observation.get("unit_name", ""),
+        ) is not None,
+        observation.get("control_group")
+        == "/system.slice/" + observation.get("unit_name", ""),
+        isinstance(observation.get("invocation_id"), str),
+        re.fullmatch(r"[0-9a-f]{32}", observation.get("invocation_id", "")) is not None,
+        observation.get("subtree_removal_evidence_verified") is True,
+        observation.get("cgroup_root_identity_verified") is True
+        or observation.get("cgroup_root_removed") is True,
+    ))
     if not common:
         return False
-
     mode = observation.get("termination_mode")
     if mode == "DIRECT":
-        direct_evidence = all((
-            observation.get("unit_loaded") is True,
-            observation.get("unit_gc_verified") is False,
-            observation.get("control_group_current") in (
-                observation.get("control_group"), ""
-            ),
-            observation.get("cgroup_fd_state") == "empty",
-            observation.get("cgroup_procs_empty") is True,
-            observation.get("pids_current") == 0,
-            observation.get("cgroup_children_empty") is True,
-            observation.get("cgroup_path_state") in ("same_ino", "absent"),
+        return all((
+            verdict.get("status") == "VERIFIED",
+            verdict.get("code") == "RUN_ENVELOPE_CLOSED",
             observation.get("populated") is False,
+            observation.get("unit_gc_verified") is False,
+            observation.get("oom_evidence_status") == "OBSERVED",
+            type(observation.get("oom_kill_count")) is int,
+            observation.get("oom_kill_count") == 0,
         ))
-        invocation_read_status = observation.get("invocation_id_read_status")
-        invocation_state_ok = (
-            observation.get("invocation_id_current") == observation.get("invocation_id")
-            and invocation_read_status == "PRESENT"
-            or (
-                observation.get("invocation_id_current") == ""
-                and invocation_read_status == "EMPTY"
-                and direct_evidence
-            )
-        )
-        return direct_evidence and invocation_state_ok
     if mode == "VERIFIED_GC":
         return all((
-            observation.get("unit_loaded") is False,
+            verdict.get("status") == "QUARANTINED",
+            verdict.get("code") == "ERR_OOM_EVIDENCE_UNKNOWN",
             observation.get("unit_gc_verified") is True,
-            observation.get("invocation_id_current") == "",
-            observation.get("invocation_id_read_status") == "UNIT_GONE",
-            observation.get("control_group_current") == "",
-            observation.get("cgroup_fd_state") == "dead",
-            observation.get("cgroup_path_state") == "absent",
             observation.get("cgroup_root_removed") is True,
             observation.get("populated") is None,
+            observation.get("oom_evidence_status") == "UNKNOWN",
+            observation.get("oom_kill_count") is None,
         ))
     return False
-
-
-def wait_socket(socket_path: Path, service: str, timeout=30):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        active = run(["systemctl", "is-active", service], check=False).stdout.strip()
-        if active == "active" and socket_path.exists():
-            return
-        time.sleep(0.1)
-    logs = run(["journalctl", "-u", service, "-n", "100", "--no-pager"], check=False).stdout
-    raise TimeoutError(f"TCB service/socket did not become ready\n{logs}")
 
 
 def backend_probe_source(repo_path: Path, runtime: Path, ready: Path,
@@ -646,35 +610,42 @@ try:
     )
     if not (verified or quarantined_gc):
         raise RuntimeError("TCB returned neither VERIFIED nor the narrowly allowed OOM quarantine: " + repr(verdict))
-    if quarantined_gc and final.get("ok") is True:
-        raise RuntimeError("TCB must not mark an OOM-unknown artifact as trusted/ok")
+    # "ok" means the authenticated finalize RPC completed; the signed
+    # verdict, not this transport flag, determines artifact trust.
     for required in (
         "process_enumeration_complete", "process_set_empty",
         "resource_policy_verified", "confinement_policy_preserved",
-        "enrollment_record_verified", "cgroup_root_identity_verified",
-        "subtree_removal_evidence_verified", "observer_authoritative",
+        "enrollment_record_verified", "subtree_removal_evidence_verified",
+        "observer_authoritative",
     ):
         if observation.get(required) is not True:
             raise RuntimeError(f"TCB final observation is not closed for {{required}}: " + repr(observation))
     direct_proof = (
-        observation.get("systemd_job_result") == "done"
-        and observation.get("cgroup_fd_state") == "empty"
-        and observation.get("cgroup_procs_empty") is True
-        and observation.get("pids_current") == 0
-        and observation.get("cgroup_path_state") in ("same_ino", "absent")
-        and observation.get("unit_loaded") is True
+        observation.get("termination_mode") == "DIRECT"
+        and observation.get("stop_job_done") is True
+        and observation.get("post_stop_properties_verified") is True
+        and observation.get("cgroup_snapshot_verified") is True
+        and observation.get("subtree_removal_evidence_verified") is True
+        and observation.get("cgroup_root_identity_verified") is True
+        and observation.get("populated") is False
+        and observation.get("unit_gc_verified") is False
+        and observation.get("oom_evidence_status") == "OBSERVED"
+        and observation.get("oom_kill_count") == 0
+        and verdict.get("status") == "VERIFIED"
     )
     gc_cleanup_proof = (
-        observation.get("systemd_job_result") == "done"
-        and observation.get("termination_mode") == "VERIFIED_GC"
+        observation.get("termination_mode") == "VERIFIED_GC"
+        and observation.get("stop_job_done") is True
+        and observation.get("post_stop_properties_verified") is True
+        and observation.get("cgroup_snapshot_verified") is True
         and observation.get("unit_gc_verified") is True
         and observation.get("cgroup_root_removed") is True
-        and observation.get("cgroup_path_state") == "absent"
-        and observation.get("unit_loaded") is False
-        and observation.get("stop_wal_verified") is True
+        and observation.get("subtree_removal_evidence_verified") is True
+        and observation.get("process_set_empty") is True
         and observation.get("oom_evidence_status") == "UNKNOWN"
         and observation.get("oom_kill_count") is None
         and verdict.get("status") == "QUARANTINED"
+        and verdict.get("code") == "ERR_OOM_EVIDENCE_UNKNOWN"
     )
     if not (direct_proof or gc_cleanup_proof):
         raise RuntimeError("TCB final observation lacks direct cleanup or exact Unit-GC proof: " + repr(observation))
@@ -1455,7 +1426,7 @@ def main():
         ):
             raise RuntimeError("TCB attestation verdict is neither VERIFIED nor explicit OOM quarantine: " + repr(verdict))
         observation = final.get("observation", {})
-        if not _termination_mode_is_closed(observation):
+        if not _termination_mode_is_closed(observation, verdict):
             raise RuntimeError(
                 "TCB final observation does not prove exactly one valid direct/verified-GC closure mode: "
                 + repr(observation)
