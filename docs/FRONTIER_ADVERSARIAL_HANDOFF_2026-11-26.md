@@ -120,26 +120,114 @@ Use small, bounded control messages and capability-scoped management operations.
 
 The OpenAI Codex sandbox describes the comparable pattern of layered Linux isolation and supervisor-mediated network policy: https://openai.com/index/inside-the-codex-sandbox/. Google Cloud Run security guidance is a useful benchmark for read-only filesystems, avoiding inherited secrets/metadata credentials and default-deny egress; it is not proof of FRONTIER behavior: https://docs.cloud.google.com/run/docs/securing/security.
 
-## Evidence baseline
+## Round-9 falsification status (canonical)
 
-Run #72:
-- Commit bd85efc5bcd16f832541a296bbc23afc83d6631e
+| ID | Question | Current state | Evidence / remaining work |
+|---|---|---|---|
+| S-01 | Default-deny behavior on unlisted syscall | PASS on CI x86_64 runner | Runtime negative control returns EPERM; x32 compatibility probe separately records SIGSYS/EPERM/ENOSYS |
+| S-02 | Real trusted bootstrap and payload positive control | PARTIAL | Worker bootstrap/lifecycle integration is exercised; still need target-kernel production TCB path and representative workload matrix |
+| S-03 | Observed syscalls become an allowlist ratchet | OPEN | Current workflow stores aggregate strace inventory only; it does not yet compare per-worker syscall sets to the reviewed allowlist or fail on drift |
+| S-04 | x32 / compat ABI syscall dispatch | PARTIAL | x32 negative probe now isolated and tested; i386 int80 and alternate-architecture matrix remain open |
+| S-05 | pkey_mprotect and shmat(SHM_EXEC) | PASS on CI x86_64 runner | Runtime tests verify EPERM; tests use libseccomp name resolution, not hard-coded syscall numbers |
+| S-06 | mmap/mprotect executable transitions | PASS on CI x86_64 runner | RW positive control; executable mmap, mprotect and pkey_mprotect negative controls |
+| S-07 | Bootstrap single-thread filter installation | PARTIAL TESTED | /proc/self/status Threads must equal 1 before prctl lockdown; a multithread negative control is added. A TSYNC implementation/forced concurrent-thread race test remains an alternative stronger qualification |
+| S-08 | Denial attribution to AppArmor/mountns rather than seccomp | PARTIAL | Existing AppArmor canary and mount/network namespace tests exist; dedicated layer ablation/audit attribution is still required |
+| S-09 | Default-ERRNO probing observability | DESIGN DECISION | EPERM is retained until ENOSYS fallback compatibility is measured; x32 may be killed by libseccomp architecture guard |
+| S-10 | CPython/libc ENOSYS vs EPERM fallback | OPEN | Need target runtime probes for getrandom/statx/clone3 and documented equivalence |
+| S-11 | No payload bytes before strict filter | SOURCE + TESTED ORDER | Worker installs/verifies BPF, announces readiness, then reads the payload frame; supervisor releases payload only after admission evidence. Add explicit trace-level proof on target VM |
+| S-12 | Filter cannot be loosened after install | STRUCTURAL / PARTIAL | Seccomp filters are additive and NNP is set/read back; add a direct runtime attempt to install a permissive second filter |
+| S-13 | Unknown worker allowlist syscall name fails hard | PASS | _add_allow_rules now raises SeccompUnavailable instead of silently skipping unresolved entries; a negative test covers it |
+| S-14 | NNP required before filter | PASS IN CURRENT TEST PATH | Worker reads back NoNewPrivs=1 and Seccomp=2 from /proc/self/status; no-NNP failure mode still needs a direct isolated negative test |
+| S-15 | Child/fork/exec escape | PARTIAL | clone/fork/exec syscalls absent from worker allowlist and denied by default; inherited-filter test and full child ABI matrix remain |
+| S-16 | FD allowlist at actual TCB worker boundary | PARTIAL | C launcher close_range allowlist + worker descriptor hygiene test exist; need live /proc/<worker>/fd capture on real TCB → clone3 → bwrap run |
+| S-17 | Resource/process interfaces | PARTIAL | cgroup CPU/memory/pids limits are kernel-tested; decisions/tests for sched_setattr, mlock, membarrier, unbounded prlimit64 and broader syscall set remain |
+| S-18 | Supervisor signaling | PARTIAL | pidfd_send_signal absent from worker policy; add a live supervisor-target negative probe and same-process positive control |
+| S-19 | Reproducibility across kernels | OPEN | Need repeat the S set on target kernel 6.18.57 and another LTS |
+| S-20 | Mutation test catches weakened W^X | PASS on CI x86_64 runner | A mutant filter that unconditionally allows mmap/mprotect(PROT_EXEC) is exercised; the negative control proves the harness detects the weakness |
+
+### TCB adversarial status
+
+| ID | Attack | State | Required next proof |
+|---|---|---|---|
+| T1(a) | Idle peers occupy connection cap | PARTIAL TESTED | Sustained attack/churn with p99 owner latency |
+| T1(b) | 100-process same-UID process farm | OPEN | Per-cgroup/per-principal quota design and VM process-farm run |
+| T1(c) | Legitimate capability holders monopolize reserved slots | OPEN | Per-capability concurrency quota, reserved-lane fairness and p99 latency |
+| T2 | Slowloris / slow partial frame | PARTIAL | Absolute first-record deadline is tested; one-byte-per-second streaming test remains |
+| T3 | Adversarial JSON and oversize frame parser | PARTIAL | Size/deadline bounded; duplicate keys, deep nesting, invalid UTF-8 and integer extremes need fuzz/property tests |
+| T4 | Operation/run/PID capability confusion | UNIT TESTED | End-to-end IPC matrix for cross-run, child-process, stolen, replayed and expired capabilities |
+| T5 | SCM_RIGHTS type/count/truncation abuse | PARTIAL | Sealed payload memfd rejects non-regular/unsealed input; more FD type/count/MSG_CTRUNC fault injection |
+| T6 | Actual PID reuse | OPEN | Force PID reuse in disposable VM with small pid_max and prove old capability remains invalid |
+| T7 | Connected socket transferred or inherited | TESTED FOR INHERITED FD | Per-message credentials reject different sender; more multi-hop transfer/fork tests |
+| T8 | EPIPE / daemon crash / response lost / restart | OPEN — V-26 | Durable request-ID receipt/replay and injected crash at every mutation/reply/fsync edge; never VERIFIED without closure evidence |
+| T9 | WAL rollback/corruption | PARTIAL | Hash-chain and anchor tests exist; exhaustive truncation/byte-flip/clock/boot rollback campaign remains |
+| T10 | finalize/abort/double-enroll races | OPEN | Concurrent state-machine tests, exactly-one terminal transition and monotonic-state proof |
+
+## S-13 / S-07 / S-20 source excerpt for independent reviewers
+
+The worker allowlist resolver is intentionally fail-closed:
+
+```python
+def _add_allow_rules(lib, context, syscall_names):
+    installed = []
+    for name in syscall_names:
+        number = lib.seccomp_syscall_resolve_name(name.encode("ascii"))
+        if number < 0:
+            raise SeccompUnavailable(
+                f"worker allowlist syscall cannot be resolved for native ABI: {name}"
+            )
+        result = lib.seccomp_rule_add(context, SCMP_ACT_ALLOW, number, 0)
+        if result != 0:
+            raise SeccompUnavailable(
+                f"libseccomp failed to add allow rule for {name}: {result}"
+            )
+        installed.append(name)
+    return tuple(installed)
+```
+
+W^X argument rules permit only calls whose PROT_EXEC bit is clear; ioctl has command-specific rules for FIOCLEX and FIONCLEX only. The current runtime tests also positively exercise the permitted commands and deny FIONREAD.
+
+Before prctl-based worker filter installation, bootstrap checks /proc/self/status and aborts unless Threads is exactly 1. This narrows the per-thread seccomp installation risk, but the separate race/TSYNC question remains in S-07.
+
+The S-20 mutant deliberately compiles a weakened filter with unconditional mmap/mprotect allowance and proves that mprotect(PROT_EXEC) succeeds under the mutant. The regular production filter rejects that path. This is a test-validity negative control, not a production bypass.
+
+## Current source permalinks (source-bearing commit 805bd6cc)
+
+- Seccomp policy: https://github.com/karyaberkah2025/aSelf/blob/805bd6cc4aa0ca3e786808f84ae344570062cbf2/sandbox/seccomp_policy.py
+- Worker bootstrap/order: https://github.com/karyaberkah2025/aSelf/blob/805bd6cc4aa0ca3e786808f84ae344570062cbf2/sandbox/worker_bootstrap.py
+- TCB daemon: https://github.com/karyaberkah2025/aSelf/blob/805bd6cc4aa0ca3e786808f84ae344570062cbf2/sandbox/systemd_tcb_daemon.py
+- TCB client: https://github.com/karyaberkah2025/aSelf/blob/805bd6cc4aa0ca3e786808f84ae344570062cbf2/sandbox/systemd_tcb_client.py
+- Native clone3 / FD allowlist: https://github.com/karyaberkah2025/aSelf/blob/805bd6cc4aa0ca3e786808f84ae344570062cbf2/sandbox/frontier_clone3_launcher.c
+- Seccomp adversarial tests: https://github.com/karyaberkah2025/aSelf/blob/805bd6cc4aa0ca3e786808f84ae344570062cbf2/tests/test_worker_seccomp_bpf.py
+- Bootstrap timing tests: https://github.com/karyaberkah2025/aSelf/blob/805bd6cc4aa0ca3e786808f84ae344570062cbf2/tests/test_worker_bootstrap_gate.py
+- TCB adversarial tests: https://github.com/karyaberkah2025/aSelf/blob/805bd6cc4aa0ca3e786808f84ae344570062cbf2/tests/test_systemd_tcb_daemon.py
+- AppArmor contract tests: https://github.com/karyaberkah2025/aSelf/blob/805bd6cc4aa0ca3e786808f84ae344570062cbf2/tests/test_sandbox_security_contracts.py
+- AppArmor policy: https://github.com/karyaberkah2025/aSelf/blob/805bd6cc4aa0ca3e786808f84ae344570062cbf2/policy/frontier-ci-userns.apparmor
+
+## Evidence baseline — latest source run
+
+Run #79:
+- Commit: 805bd6cc4aa0ca3e786808f84ae344570062cbf2
 - Static security gates: SUCCESS
-- Full pytest: 711 passed, 1 deselected, 0 failed
+- Full pytest: 715 passed, 1 deselected, 0 failed
 - STRICT_LIFECYCLE_STATUS=PASS
 - FULL_PYTEST_STATUS=PASS
-- Separate root-only ownership control: 1 passed
-- Runtime: Ubuntu 24.04, Linux 7.0.0-1020-azure; Python 3.13.5 CI interpreter; Python 3.12.3 inside Bubblewrap test path
-- Artifact frontier-cleanup-regression-evidence, ID 15090173511, expires 2026-12-03
-- Run: https://github.com/karyaberkah2025/aSelf/actions/runs/45762097883
+- Worker bootstrap/seccomp/PID focused inventory group: 38 passed
+- Root-only workspace ownership: 1 passed
+- Worker PID identity: 17 passed
+- Strict Linux lifecycle: 11 passed
+- Focused cleanup regressions: 5 passed
+- Runtime: Ubuntu 24.04, Linux 7.0.0-1017-azure; CI Python 3.13.5; Bubblewrap runtime Python 3.12.3
+- Artifact: frontier-cleanup-regression-evidence, ID 15091775256, SHA-256 32d32453579034651089595b8854a2f4abec2dbeb3ea64f05f1a3188428c710e, expires 2026-12-03
+- Run: https://github.com/karyaberkah2025/aSelf/actions/runs/45764425345
 
-The first-record deadline test was tightened after Run #72 to assert that the idle peer itself observes EOF when the daemon expires the unauthenticated connection. This exact source revision was green in Run #73: 711 passed, 1 deselected, 0 failed; static gates SUCCESS; strict lifecycle PASS; runner kernel Linux 7.0.0-1017-azure. Artifact ID 15090640313 (expires 2026-12-03). Run: https://github.com/karyaberkah2025/aSelf/actions/runs/45762286700.
+Earlier failed harness runs are preserved in GitHub Actions history. Run #75 and #76 had one harness-only failure each; Run #78's x32 probe correctly generated SIGSYS but was incorrectly placed in the main test subprocess. The x32 test is now isolated so SIGSYS can be accepted as an expected outcome. Run #79 is the latest GREEN source qualification.
 
+## Canonical residual status
 
-## Round-9 source qualification extension
+V-26 remains OPEN. No durable RPC receipt/replay/query implementation exists yet. This is the canonical status, not PASS.
 
-- Worker allowlist resolver now fails closed for every unresolved syscall name instead of silently omitting an entry.
-- Runtime W^X probes include pkey_mprotect(PROT_EXEC); SHM_EXEC via shmat is expected to fail under default-deny.
-- ioctl tests exercise valid-FD FIOCLEX/FIONCLEX allow rules and FIONREAD denial. This proves argument filtering, not merely whole-syscall default denial.
-- A failing per-PID admission test in Run #75 was a harness defect: the correct send-side BrokenPipeError on a rejected second socket was not handled. It is now accepted as a rejection outcome; Run #75 remains recorded as failed.
-- Source and tests must be re-qualified on the next CI run before these additional Round-9 tests are marked PASS.
+H-1 target qualification remains OPEN: CI used Linux 7.0.0-1017-azure; the team's target kernel 6.18.57 and actual SO_PEERPIDFD support/fallback path have not been tested. Actual PID reuse has not been forced.
+
+V-24 is PARTIAL: current first-record deadline/per-PID admission/owner-reserved slots are tested, but process-farm and capability-slot monopolization are not closed.
+
+Egress, metadata, Landlock, host sysctls, full /tmp policy, production systemd 255 D-Bus UnitPin semantics, gVisor/Firecracker deployment, and orchestration prompt-injection controls remain NOT VALIDATED.
