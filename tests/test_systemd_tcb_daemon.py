@@ -869,7 +869,8 @@ def test_registered_owner_uses_reserved_slot_when_regular_pool_is_full(tmp_path:
         client.send(b'{"op":"ping"}')
         response = json.loads(client.recv(65536).decode("utf-8"))
         assert response["ok"] is True
-        assert response["active_run_ids"] == [run_id]
+        assert "active_run_ids" not in response
+        assert "startup_recovery" not in response
     finally:
         if client is not None:
             client.close()
