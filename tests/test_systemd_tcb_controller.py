@@ -10,9 +10,38 @@ from sandbox.systemd_tcb_controller import (
     SystemdTcbController,
     SystemdTcbLimits,
     TcbBlocked,
+    _normalize_invocation_id,
 )
 from sandbox.execution_backend import SandboxLimits
 
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        bytes.fromhex("0123456789abcdef0123456789abcdef"),
+        list(bytes.fromhex("0123456789abcdef0123456789abcdef")),
+        tuple(bytes.fromhex("0123456789abcdef0123456789abcdef")),
+        "0123456789abcdef0123456789abcdef",
+    ],
+)
+def test_systemd_invocation_id_normalizes_dbus_byte_array(value):
+    assert _normalize_invocation_id(value) == "0123456789abcdef0123456789abcdef"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        b"short",
+        bytes(range(15)),
+        [0] * 15,
+        [0] * 15 + [256],
+        "not-a-systemd-invocation-id",
+    ],
+)
+def test_systemd_invocation_id_rejects_malformed_dbus_values(value):
+    assert _normalize_invocation_id(value) is None
 
 
 def test_closed_cgroup_proof_fd_is_unknown_not_dead(tmp_path):
