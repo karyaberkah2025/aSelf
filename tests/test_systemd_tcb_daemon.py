@@ -489,6 +489,92 @@ def test_tcb_operation_capability_is_rejected_after_owner_process_exit():
         daemon._revoke_operation_capabilities("run-" + "b" * 24)
 
 
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
+def test_recovered_operation_capabilities_rebind_to_same_live_owner():
+    from types import SimpleNamespace
+    import hashlib
+
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    daemon._operation_capabilities = {}
+    pid = os.getpid()
+    start_time = daemon._process_start_time(pid)
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    run_id = "run-" + "7" * 24
+    peer = (pid, os.getuid(), os.getgid())
+    tokens = {
+        "verify_prelaunch": "1" * 64,
+        "finalize": "2" * 64,
+        "abort": "3" * 64,
+    }
+    hashes = {
+        name: hashlib.sha256(token.encode("ascii")).hexdigest()
+        for name, token in tokens.items()
+    }
+    identity = SimpleNamespace(
+        run_id=run_id,
+        backend_pid=pid,
+        backend_uid=peer[1],
+        backend_gid=peer[2],
+        backend_start_time=start_time,
+        backend_boot_id=boot_id,
+    )
+    handle = SimpleNamespace(identity=identity, operation_capability_hashes=hashes)
+    daemon.controller = SimpleNamespace(
+        _runs={run_id: handle},
+        _current_boot_id=lambda: boot_id,
+    )
+    daemon.startup_recovery = [{"run_id": run_id, "status": "ADOPTED_LIVE_OWNER"}]
+
+    daemon._restore_recovered_operation_capabilities()
+
+    assert daemon.startup_recovery[0]["status"] == "ADOPTED_LIVE_OWNER"
+    assert daemon._authorize_run_operation(
+        peer, run_id, "finalize", {"capability": tokens["finalize"]}
+    )
+    assert not daemon._authorize_run_operation(
+        peer, run_id, "abort", {"capability": tokens["finalize"]}
+    )
+    daemon._revoke_operation_capabilities(run_id)
+
+
+def test_recovered_capability_rebind_rejects_different_boot_epoch():
+    from types import SimpleNamespace
+
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    daemon._operation_capabilities = {}
+    run_id = "run-" + "8" * 24
+    identity = SimpleNamespace(
+        run_id=run_id,
+        backend_pid=os.getpid(),
+        backend_uid=os.getuid(),
+        backend_gid=os.getgid(),
+        backend_start_time=daemon._process_start_time(os.getpid()),
+        backend_boot_id="00000000-0000-0000-0000-000000000000",
+    )
+    handle = SimpleNamespace(
+        identity=identity,
+        operation_capability_hashes={
+            "verify_prelaunch": "1" * 64,
+            "finalize": "2" * 64,
+            "abort": "3" * 64,
+        },
+    )
+    daemon.controller = SimpleNamespace(
+        _runs={run_id: handle},
+        _current_boot_id=lambda: "11111111-2222-3333-4444-555555555555",
+    )
+    daemon.startup_recovery = [{"run_id": run_id, "status": "ADOPTED_LIVE_OWNER"}]
+
+    daemon._restore_recovered_operation_capabilities()
+
+    assert daemon.startup_recovery[0]["status"] == "CAPABILITY_REBIND_BLOCKED"
+    assert run_id not in daemon._operation_capabilities
+
+
 def test_remote_tcb_run_never_renders_operation_secrets_in_repr():
     from sandbox.systemd_tcb_client import RemoteTcbRun
     from types import SimpleNamespace
