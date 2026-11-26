@@ -43,7 +43,12 @@ class FakeConnection:
         self.signal_queue = None
         self.signal = None
         self.start_signal = None
-        self.get_properties = {"ActiveState": "inactive", "InvocationID": "b" * 32, "Result": "success"}
+        self.get_properties = {
+            "ActiveState": "inactive",
+            "InvocationID": "b" * 32,
+            "ControlGroup": "/system.slice/" + UNIT,
+            "Result": "success",
+        }
         self.signals = []
 
     def _owner(self):
@@ -334,21 +339,26 @@ def test_start_job_can_be_observed_without_unit_ref(monkeypatch):
     assert "Ref" not in names and "Unref" not in names
 
 
-def test_read_properties_uses_unit_interface_for_unit_properties(monkeypatch):
+def test_read_properties_routes_unit_and_service_properties_correctly(monkeypatch):
     connection = install_fakes(monkeypatch)
     pin = pinmod.SystemdUnitPin(UNIT, hold_ref=False)
     values = pin.read_properties(
-        ("ActiveState", "InvocationID", "Result"),
-        interfaces={"Result": pinmod.SERVICE_IFACE},
+        ("ActiveState", "InvocationID", "ControlGroup", "Result"),
+        interfaces={
+            "ControlGroup": pinmod.SERVICE_IFACE,
+            "Result": pinmod.SERVICE_IFACE,
+        },
     )
     assert values == {
         "ActiveState": "inactive",
         "InvocationID": "b" * 32,
+        "ControlGroup": "/system.slice/" + UNIT,
         "Result": "success",
     }
     get_calls = [call for call in connection.calls if call[1] == "Get"]
     assert [call[3][0] for call in get_calls] == [
-        pinmod.UNIT_IFACE, pinmod.UNIT_IFACE, pinmod.SERVICE_IFACE
+        pinmod.UNIT_IFACE, pinmod.UNIT_IFACE,
+        pinmod.SERVICE_IFACE, pinmod.SERVICE_IFACE,
     ]
     pin.close()
 
