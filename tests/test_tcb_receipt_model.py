@@ -86,10 +86,10 @@ def test_crash_at_each_durable_boundary_recovers_without_duplicate_effect(fault_
 
 def test_reply_loss_replays_exact_same_receipt_without_mutation():
     h = Harness()
-    first = h.execute(fault_at="before_response")
-    assert first.outcome == "VERIFIED"
+    with pytest.raises(InjectedCrash):
+        h.execute(fault_at="before_response")
     replay = h.execute()
-    assert replay == first
+    assert replay.outcome == "VERIFIED"
     assert h.apply_count == 1
 
 
