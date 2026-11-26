@@ -20,10 +20,8 @@ import pytest
 from sandbox.execution_backend import SandboxExecutionBackend, SandboxLimits
 from sandbox.seccomp_policy import (
     SeccompUnavailable,
-    REQUIRED_BASE_DENY_SYSCALLS,
     REQUIRED_WORKER_DENY_SYSCALLS,
     REQUIRED_WORKER_ALLOW_SYSCALLS,
-    WORKER_ALLOW_SYSCALLS,
     WORKER_DEFAULT_ACTION,
     SCMP_ACT_ERRNO,
     apply_and_verify_memfd_seals,
@@ -87,7 +85,6 @@ def test_worker_filter_is_supervisor_compiled_and_sealed():
             | getattr(fcntl, "F_SEAL_WRITE", 0x0008)
         )
         assert seals & required == required
-        assert REQUIRED_BASE_DENY_SYSCALLS <= set(installed) if False else True
         assert REQUIRED_WORKER_ALLOW_SYSCALLS <= set(installed)
         assert REQUIRED_WORKER_DENY_SYSCALLS.isdisjoint(installed)
         assert {"io_uring_setup", "io_uring_enter", "io_uring_register"}.isdisjoint(installed)
@@ -805,7 +802,7 @@ sys.path.insert(0, sys.argv[1])
 from sandbox.seccomp_policy import install_worker_lockdown
 
 installed = set(install_worker_lockdown())
-required = {"mmap:PROT_EXEC", "mprotect:PROT_EXEC"}
+required = {"mmap:NONEXEC_ONLY", "mprotect:NONEXEC_ONLY"}
 if not required.issubset(installed):
     raise SystemExit(f"W^X seccomp rules missing: {sorted(required - installed)}")
 
@@ -876,6 +873,8 @@ required = {
     "open_tree", "move_mount", "fsopen", "fsconfig", "fsmount",
     "mount_setattr", "fspick",
     "bpf", "open_by_handle_at", "kexec_load", "kexec_file_load",
+    # ioctl was not in the former denylist: this probes the default action.
+    "ioctl",
 }
 if required.intersection(installed):
     raise SystemExit(f"forbidden syscall leaked into worker allowlist: {sorted(required & installed)}")
@@ -896,7 +895,19 @@ for name in sorted(required):
         raise SystemExit(
             f"{name} was not blocked with EPERM: result={result} errno={observed_errno}"
         )
+# An unlisted syscall must be rejected by the default action, not a named rule.
+ioctl_nr = seccomp.seccomp_syscall_resolve_name(b"ioctl")
+if ioctl_nr < 0:
+    raise SystemExit("libseccomp cannot resolve ioctl negative control")
+ctypes.set_errno(0)
+ioctl_result = libc.syscall(ioctl_nr, -1, 0, 0, 0, 0, 0)
+ioctl_errno = ctypes.get_errno()
+if ioctl_result != -1 or ioctl_errno != errno.EPERM:
+    raise SystemExit(
+        f"unlisted ioctl did not hit default-deny: result={ioctl_result} errno={ioctl_errno}"
+    )
 print("WORKER_KERNEL_ESCAPE_SYSCALLS=DENIED")
+print("WORKER_DEFAULT_DENY=PASS")
 """
     result = subprocess.run(
         [sys.executable, "-I", "-S", "-B", "-c", code, str(repo_root)],
@@ -907,6 +918,7 @@ print("WORKER_KERNEL_ESCAPE_SYSCALLS=DENIED")
     )
     assert result.returncode == 0, result.stderr + result.stdout
     assert "WORKER_KERNEL_ESCAPE_SYSCALLS=DENIED" in result.stdout
+    assert "WORKER_DEFAULT_DENY=PASS" in result.stdout
 
 
 def test_worker_bootstrap_closes_all_non_stdio_descriptors(tmp_path):

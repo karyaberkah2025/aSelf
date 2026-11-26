@@ -85,7 +85,7 @@ WORKER_ALLOW_SYSCALLS = (
     "close", "close_range", "lseek", "fstat", "newfstatat", "statx",
     "getdents64", "openat", "readlink", "readlinkat", "access",
     "faccessat", "faccessat2", "dup", "dup2", "dup3", "fcntl", "pipe2",
-    "mmap", "mprotect", "munmap", "mremap", "brk", "madvise",
+    "munmap", "mremap", "brk", "madvise",
     "rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "sigaltstack",
     "futex", "set_tid_address", "set_robust_list", "rseq",
     "arch_prctl", "prlimit64", "getrandom", "clock_gettime",
@@ -101,7 +101,7 @@ WORKER_ALLOW_SYSCALLS = (
 )
 REQUIRED_WORKER_ALLOW_SYSCALLS = frozenset({
     "read", "write", "close", "lseek", "fstat", "newfstatat", "openat",
-    "mmap", "mprotect", "munmap", "brk", "rt_sigaction",
+    "munmap", "brk", "rt_sigaction",
     "rt_sigprocmask", "rt_sigreturn", "futex", "getrandom",
     "clock_gettime", "exit", "exit_group", "memfd_create", "ftruncate",
     "fcntl", "close_range", "pread64", "set_tid_address",
@@ -191,11 +191,17 @@ def verify_sealed_bpf_fd(
     return digest, st.st_size
 
 
-def _add_executable_memory_deny_rules(
+def _add_nonexec_memory_allow_rules(
     lib: ctypes.CDLL,
     context: int,
 ) -> tuple[str, ...]:
-    """Deny executable mmap/mprotect transitions using seccomp register arguments."""
+    """Allow mmap/mprotect only when PROT_EXEC is absent.
+
+    With a default-ERRNO profile, an explicit ERRNO rule is redundant and
+    rejected by libseccomp. The safe formulation is the inverse: allow only
+    non-executable memory transitions and let the default action reject all
+    executable mappings/protections.
+    """
     rule_add_array = getattr(lib, "seccomp_rule_add_array", None)
     if rule_add_array is None:
         raise SeccompUnavailable("libseccomp lacks seccomp_rule_add_array for W^X rules")
@@ -217,24 +223,15 @@ def _add_executable_memory_deny_rules(
                     f"required executable-memory syscall cannot be resolved: {name}"
                 )
             continue
-        comparison = _ScmpArgCmp(
-            2,
-            SCMP_CMP_MASKED_EQ,
-            PROT_EXEC,
-            PROT_EXEC,
-        )
+        comparison = _ScmpArgCmp(2, SCMP_CMP_MASKED_EQ, PROT_EXEC, 0)
         result = rule_add_array(
-            context,
-            SCMP_ACT_ERRNO,
-            number,
-            1,
-            ctypes.byref(comparison),
+            context, SCMP_ACT_ALLOW, number, 1, ctypes.byref(comparison)
         )
         if result != 0:
             raise SeccompUnavailable(
-                f"libseccomp failed to add PROT_EXEC restriction for {name}: {result}"
+                f"libseccomp failed to add non-executable-only rule for {name}: {result}"
             )
-        installed.append(f"{name}:PROT_EXEC")
+        installed.append(f"{name}:NONEXEC_ONLY")
     return tuple(installed)
 
 
@@ -322,7 +319,7 @@ def _build_filter_fd(
             installed = _add_deny_rules(lib, context, syscall_names)
             _require_installed(installed, required)
         if label == "worker":
-            installed += _add_executable_memory_deny_rules(lib, context)
+            installed += _add_nonexec_memory_allow_rules(lib, context)
         result = lib.seccomp_export_bpf(context, fd)
         if result != 0:
             raise SeccompUnavailable(f"seccomp_export_bpf failed for {label}: {result}")
@@ -394,7 +391,7 @@ def _install_additive_deny_filter(
         if label == "worker lockdown":
             if REQUIRED_WORKER_DENY_SYSCALLS.intersection(installed):
                 raise SeccompUnavailable("worker allowlist contains a forbidden syscall")
-            installed += _add_executable_memory_deny_rules(lib, context)
+            installed += _add_nonexec_memory_allow_rules(lib, context)
         _require_installed(installed, required)
         result = lib.seccomp_load(context)
         if result != 0:
