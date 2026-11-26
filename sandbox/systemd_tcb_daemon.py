@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import array
+import errno
+import hashlib
+import hmac
 import json
 import math
 import os
+import secrets
+import select
 import selectors
 import socket
 import stat
@@ -21,6 +26,8 @@ from sandbox.fd_hygiene import close_fds, cmsg_cloexec_flag, extract_scm_rights_
 
 _UCRED = struct.Struct("3i")
 _MAX_RIGHTS_FDS = 8
+_SO_PEERPIDFD = 77  # Linux UAPI; use pidfd_open fallback only when unavailable.
+_TCB_OPERATIONS = ("verify_prelaunch", "finalize", "abort")
 
 
 def _read_config(path: Path) -> dict:
@@ -192,6 +199,7 @@ class SystemdTcbDaemon:
         if type(max_request_bytes) is not int or max_request_bytes < 1 or max_request_bytes > 16 * 1024 * 1024:
             raise ValueError("max_request_bytes must be an exact integer in [1, 16777216]")
         self.max_request_bytes = max_request_bytes
+        self._operation_capabilities: dict[str, dict] = {}
         self.socket_path = Path(config.get("socket_path", "/run/frontier-tcb/control.sock"))
         anchor_socket = config.get("wal_anchor_socket")
         if type(anchor_socket) is not str or not anchor_socket.startswith("/"):
@@ -224,6 +232,142 @@ class SystemdTcbDaemon:
         pid, uid, gid = struct.unpack("3i", raw)
         return pid, uid, gid
 
+    @staticmethod
+    def _process_start_time(pid: int) -> str:
+        """Read Linux /proc stat starttime without splitting the comm field."""
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
+        close_paren = raw.rfind(b")")
+        if close_paren < 0:
+            raise RuntimeError("proc stat has no command terminator")
+        fields = raw[close_paren + 1:].split()
+        # Tail begins at field 3 (state); starttime is field 22 => index 19.
+        if len(fields) <= 19 or not fields[19].isdigit():
+            raise RuntimeError("proc stat starttime field is malformed")
+        return fields[19].decode("ascii")
+
+    @staticmethod
+    def _pidfd_alive(pidfd: int) -> bool:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        return not bool(poller.poll(0))
+
+    def _pin_peer_pidfd(
+        self,
+        conn: socket.socket,
+        peer_credentials: tuple[int, int, int],
+    ) -> tuple[int, str, str]:
+        """Pin the SO_PEERCRED process; prefer SO_PEERPIDFD and verify starttime."""
+        pid, _uid, _gid = peer_credentials
+        before = self._process_start_time(pid)
+        pidfd = -1
+        source = ""
+        try:
+            raw = conn.getsockopt(
+                socket.SOL_SOCKET, _SO_PEERPIDFD, struct.calcsize("i")
+            )
+            if len(raw) != struct.calcsize("i"):
+                raise OSError(errno.EPROTO, "SO_PEERPIDFD returned an invalid descriptor")
+            pidfd = struct.unpack("i", raw)[0]
+            if pidfd < 0:
+                raise OSError(errno.EBADF, "SO_PEERPIDFD returned a negative descriptor")
+            source = "SO_PEERPIDFD"
+        except OSError as exc:
+            if exc.errno not in {
+                errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP,
+                getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+            }:
+                raise
+            opener = getattr(os, "pidfd_open", None)
+            if opener is None:
+                raise RuntimeError("kernel/Python does not provide pidfd_open") from exc
+            pidfd = opener(pid, 0)
+            source = "PIDFD_OPEN_STARTTIME_BRACKET"
+        try:
+            os.set_inheritable(pidfd, False)
+            if os.get_inheritable(pidfd):
+                raise RuntimeError("TCB peer pidfd is unexpectedly inheritable")
+            after = self._process_start_time(pid)
+            if before != after:
+                raise RuntimeError("peer process identity changed while its pidfd was pinned")
+            if not self._pidfd_alive(pidfd):
+                raise RuntimeError("peer process exited while its identity was being pinned")
+            return pidfd, after, source
+        except BaseException:
+            os.close(pidfd)
+            raise
+
+    def _register_operation_capabilities(
+        self,
+        run_id: str,
+        peer_credentials: tuple[int, int, int],
+        pidfd: int,
+        process_start_time: str,
+        pidfd_source: str,
+    ) -> dict[str, str]:
+        if run_id in self._operation_capabilities:
+            os.close(pidfd)
+            raise RuntimeError("operation capabilities already exist for this run")
+        tokens = {name: secrets.token_hex(32) for name in _TCB_OPERATIONS}
+        hashes = {
+            name: hashlib.sha256(token.encode("ascii")).digest()
+            for name, token in tokens.items()
+        }
+        self._operation_capabilities[run_id] = {
+            "peer_credentials": tuple(peer_credentials),
+            "process_start_time": process_start_time,
+            "pidfd": pidfd,
+            "pidfd_source": pidfd_source,
+            "capability_hashes": hashes,
+        }
+        return tokens
+
+    def _revoke_operation_capabilities(self, run_id: str) -> None:
+        record = self._operation_capabilities.pop(run_id, None)
+        if record is None:
+            return
+        pidfd = record.get("pidfd")
+        if type(pidfd) is int and pidfd >= 0:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+
+    def _authorize_run_operation(
+        self,
+        peer_credentials: tuple[int, int, int],
+        run_id: str,
+        operation: str,
+        request: dict,
+    ) -> bool:
+        record = self._operation_capabilities.get(run_id)
+        if not isinstance(record, dict) or operation not in _TCB_OPERATIONS:
+            return False
+        if tuple(peer_credentials) != record.get("peer_credentials"):
+            return False
+        pid, _uid, _gid = peer_credentials
+        pidfd = record.get("pidfd")
+        if type(pidfd) is not int or pidfd < 0:
+            return False
+        try:
+            if not self._pidfd_alive(pidfd):
+                return False
+            if self._process_start_time(pid) != record.get("process_start_time"):
+                return False
+        except (OSError, RuntimeError, ValueError):
+            return False
+        token = request.get("capability")
+        if (
+            type(token) is not str
+            or len(token) != 64
+            or any(ch not in "0123456789abcdef" for ch in token)
+        ):
+            return False
+        expected = record.get("capability_hashes", {}).get(operation)
+        if type(expected) is not bytes:
+            return False
+        observed = hashlib.sha256(token.encode("ascii")).digest()
+        return hmac.compare_digest(observed, expected)
+
     def _handle_packet(
         self,
         conn: socket.socket,
@@ -253,7 +397,11 @@ class SystemdTcbDaemon:
                 "tcb_authority_present": self.controller.tcb_authority_present,
                 "startup_recovery_complete": True,
                 "startup_recovery": list(self.startup_recovery),
-                "active_run_ids": sorted(self.controller._runs),
+                "active_run_ids": sorted(
+                    run_id for run_id, record in self._operation_capabilities.items()
+                    if record.get("peer_credentials") == tuple(peer_credentials)
+                    and run_id in self.controller._runs
+                ),
                 "public_key_fingerprint": self.controller.expected_public_key_fingerprint,
                 "policy_binding": self.controller.policy_binding(),
             })
@@ -261,15 +409,30 @@ class SystemdTcbDaemon:
         if op == "enroll":
             if len(received_fds) != 1:
                 raise ValueError("enroll requires exactly one sealed payload memfd")
-            handle = self.controller.begin_run(
-                run_id=request["run_id"],
-                policy_manifest=request["policy_manifest"],
-                payload_fd=received_fds[0],
-                peer_pid=peer_pid,
-                peer_uid=peer_uid,
-                peer_gid=peer_gid,
+            pidfd, process_start_time, pidfd_source = self._pin_peer_pidfd(
+                conn, peer_credentials
             )
             try:
+                handle = self.controller.begin_run(
+                    run_id=request["run_id"],
+                    policy_manifest=request["policy_manifest"],
+                    payload_fd=received_fds[0],
+                    peer_pid=peer_pid,
+                    peer_uid=peer_uid,
+                    peer_gid=peer_gid,
+                )
+            except BaseException:
+                os.close(pidfd)
+                raise
+            try:
+                capabilities = self._register_operation_capabilities(
+                    handle.identity.run_id,
+                    peer_credentials,
+                    pidfd,
+                    process_start_time,
+                    pidfd_source,
+                )
+                pidfd = -1  # Capability registry owns this descriptor now.
                 _send(
                     conn,
                     {
@@ -280,20 +443,32 @@ class SystemdTcbDaemon:
                         "public_key_fingerprint": self.controller.expected_public_key_fingerprint,
                         "worker_uid": self.controller.worker_uid,
                         "worker_gid": self.controller.worker_gid,
+                        "operation_capabilities": capabilities,
+                        "peer_identity_binding": pidfd_source,
                     },
                     fd=handle.leaf_fd,
                 )
             except Exception:
+                self._revoke_operation_capabilities(handle.identity.run_id)
                 try:
                     self.controller.stop_exact_invocation(handle.identity, 5.0)
                 finally:
                     self.controller.close_run(handle)
                 raise
+            finally:
+                if pidfd >= 0:
+                    os.close(pidfd)
             return
         if received_fds:
             raise ValueError(f"{op!r} request must not carry file descriptors")
         if op == "verify_prelaunch":
-            handle = self.controller._runs.get(request["run_id"])
+            run_id = request["run_id"]
+            if not self._authorize_run_operation(
+                peer_credentials, run_id, "verify_prelaunch", request
+            ):
+                _send(conn, {"ok": False, "error": "TCB_OPERATION_CAPABILITY_DENIED"})
+                return
+            handle = self.controller._runs.get(run_id)
             if handle is None:
                 _send(conn, {"ok": False, "error": "RUN_NOT_ENROLLED"})
                 return
@@ -302,6 +477,11 @@ class SystemdTcbDaemon:
             return
         if op == "finalize":
             run_id = request["run_id"]
+            if not self._authorize_run_operation(
+                peer_credentials, run_id, "finalize", request
+            ):
+                _send(conn, {"ok": False, "error": "TCB_OPERATION_CAPABILITY_DENIED"})
+                return
             handle = self.controller._runs.get(run_id)
             if handle is None:
                 _send(conn, {"ok": False, "error": "RUN_NOT_ENROLLED"})
@@ -329,9 +509,15 @@ class SystemdTcbDaemon:
                 })
             finally:
                 self.controller.close_run(handle)
+                self._revoke_operation_capabilities(run_id)
             return
         if op == "abort":
             run_id = request["run_id"]
+            if not self._authorize_run_operation(
+                peer_credentials, run_id, "abort", request
+            ):
+                _send(conn, {"ok": False, "error": "TCB_OPERATION_CAPABILITY_DENIED"})
+                return
             handle = self.controller._runs.get(run_id)
             if handle is None:
                 _send(conn, {"ok": True, "already_closed": True})
@@ -343,6 +529,7 @@ class SystemdTcbDaemon:
                 _send(conn, {"ok": True, "aborted": True})
             finally:
                 self.controller.close_run(handle)
+                self._revoke_operation_capabilities(run_id)
             return
         _send(conn, {"ok": False, "error": "UNKNOWN_OPERATION"})
 

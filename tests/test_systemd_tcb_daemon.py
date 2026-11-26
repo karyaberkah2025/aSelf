@@ -419,6 +419,94 @@ class _PingController:
         return {"test": True}
 
 
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
+def test_tcb_operation_capabilities_are_bound_to_peer_and_operation():
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    daemon._operation_capabilities = {}
+    peer = (os.getpid(), os.getuid(), os.getgid())
+    pidfd = os.pidfd_open(peer[0], 0)
+    start_time = daemon._process_start_time(peer[0])
+    tokens = daemon._register_operation_capabilities(
+        "run-" + "a" * 24, peer, pidfd, start_time, "TEST_PIDFD"
+    )
+    record_id = "run-" + "a" * 24
+    try:
+        assert daemon._authorize_run_operation(
+            peer, record_id, "verify_prelaunch",
+            {"capability": tokens["verify_prelaunch"]},
+        )
+        assert not daemon._authorize_run_operation(
+            peer, record_id, "finalize",
+            {"capability": tokens["verify_prelaunch"]},
+        )
+        assert not daemon._authorize_run_operation(
+            (peer[0] + 1, peer[1], peer[2]), record_id, "verify_prelaunch",
+            {"capability": tokens["verify_prelaunch"]},
+        )
+        assert not daemon._authorize_run_operation(
+            peer, record_id, "abort", {"capability": "0" * 64}
+        )
+    finally:
+        daemon._revoke_operation_capabilities(record_id)
+        assert record_id not in daemon._operation_capabilities
+        with pytest.raises(OSError):
+            os.fstat(pidfd)
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
+def test_tcb_operation_capability_is_rejected_after_owner_process_exit():
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    daemon._operation_capabilities = {}
+    child = os.fork()
+    if child == 0:
+        time.sleep(0.5)
+        os._exit(0)
+    pidfd = os.pidfd_open(child, 0)
+    peer = (child, os.getuid(), os.getgid())
+    tokens = daemon._register_operation_capabilities(
+        "run-" + "b" * 24, peer, pidfd, daemon._process_start_time(child), "TEST_PIDFD"
+    )
+    try:
+        os.waitpid(child, 0)
+        assert not daemon._authorize_run_operation(
+            peer, "run-" + "b" * 24, "finalize",
+            {"capability": tokens["finalize"]},
+        )
+    finally:
+        daemon._revoke_operation_capabilities("run-" + "b" * 24)
+
+
+def test_remote_tcb_run_never_renders_operation_secrets_in_repr():
+    from sandbox.systemd_tcb_client import RemoteTcbRun
+    from sandbox.run_envelope import RunEnvelopeIdentity
+
+    identity = RunEnvelopeIdentity.__new__(RunEnvelopeIdentity)
+    # Use a minimal instance only to exercise dataclass repr behavior.
+    object.__setattr__(identity, "run_id", "run-" + "c" * 24)
+    run = RemoteTcbRun(
+        identity=identity,
+        enrollment_signature={},
+        leaf_fd=-1,
+        leaf_path=Path("/unused"),
+        public_key_fingerprint="d" * 64,
+        worker_uid=65534,
+        worker_gid=65534,
+        verify_prelaunch_capability="1" * 64,
+        finalize_capability="2" * 64,
+        abort_capability="3" * 64,
+    )
+    rendered = repr(run)
+    assert "111111" not in rendered
+    assert "222222" not in rendered
+    assert "333333" not in rendered
+
+
+
 def _start_selector_daemon(tmp_path: Path, *, max_connections=8, timeout=1.0):
     socket_path = tmp_path / "tcb-selector.sock"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)

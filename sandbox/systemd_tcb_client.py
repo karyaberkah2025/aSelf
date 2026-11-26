@@ -6,7 +6,7 @@ import json
 import os
 import socket
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -16,6 +16,16 @@ from sandbox.fd_hygiene import close_fds, cmsg_cloexec_flag, extract_scm_rights_
 
 class TcbClientError(RuntimeError):
     pass
+
+
+def _validate_operation_capability(value: Any, operation: str) -> str:
+    if (
+        type(value) is not str
+        or len(value) != 64
+        or any(ch not in "0123456789abcdef" for ch in value)
+    ):
+        raise TcbClientError(f"TCB {operation} capability is missing or malformed")
+    return value
 
 
 def _decode_single_fd_response(
@@ -68,6 +78,9 @@ class RemoteTcbRun:
     public_key_fingerprint: str
     worker_uid: int
     worker_gid: int
+    verify_prelaunch_capability: str = field(default="", repr=False)
+    finalize_capability: str = field(default="", repr=False)
+    abort_capability: str = field(default="", repr=False)
 
     def close(self) -> None:
         if self.leaf_fd >= 0:
@@ -194,6 +207,9 @@ class SystemdTcbClient:
                             public_key_fingerprint=result.get("public_key_fingerprint", ""),
                             worker_uid=int(result["worker_uid"]),
                             worker_gid=int(result["worker_gid"]),
+                            abort_capability=_validate_operation_capability(
+                                result.get("operation_capabilities", {}).get("abort"), "abort"
+                            ),
                         )
                     )
                 except Exception:
@@ -207,6 +223,16 @@ class SystemdTcbClient:
                 public_key_fingerprint=result["public_key_fingerprint"],
                 worker_uid=int(result["worker_uid"]),
                 worker_gid=int(result["worker_gid"]),
+                verify_prelaunch_capability=_validate_operation_capability(
+                    result.get("operation_capabilities", {}).get("verify_prelaunch"),
+                    "verify_prelaunch",
+                ),
+                finalize_capability=_validate_operation_capability(
+                    result.get("operation_capabilities", {}).get("finalize"), "finalize"
+                ),
+                abort_capability=_validate_operation_capability(
+                    result.get("operation_capabilities", {}).get("abort"), "abort"
+                ),
             )
             leaf_fd = -1  # Ownership transferred to RemoteTcbRun.
             return run
@@ -219,12 +245,14 @@ class SystemdTcbClient:
         return self._request({
             "op": "verify_prelaunch",
             "run_id": run.identity.run_id,
+            "capability": run.verify_prelaunch_capability,
         })["result"]
 
     def finalize(self, run: RemoteTcbRun, *, timeout_seconds: float = 5.0) -> Mapping[str, Any]:
         return self._request({
             "op": "finalize",
             "run_id": run.identity.run_id,
+            "capability": run.finalize_capability,
             "timeout_seconds": timeout_seconds,
         })
 
@@ -232,5 +260,6 @@ class SystemdTcbClient:
         return self._request({
             "op": "abort",
             "run_id": run.identity.run_id,
+            "capability": run.abort_capability,
             "timeout_seconds": timeout_seconds,
         })
