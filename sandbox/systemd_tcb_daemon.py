@@ -292,7 +292,7 @@ class SystemdTcbDaemon:
         conn: socket.socket,
         peer_credentials: tuple[int, int, int],
     ) -> tuple[int, str, str]:
-        """Pin the SO_PEERCRED process; prefer SO_PEERPIDFD and verify starttime."""
+        """Pin the SO_PEERCRED peer atomically through SO_PEERPIDFD; verify starttime."""
         pid, _uid, _gid = peer_credentials
         # SO_PEERCRED exposes a numeric PID captured at connect time. A later
         # pidfd_open(pid) cannot prove that the PID still names that peer: PID
@@ -304,11 +304,20 @@ class SystemdTcbDaemon:
             )
         except OSError as exc:
             if exc.errno in {
-                errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP,
+                errno.ENOPROTOOPT,
+                errno.EOPNOTSUPP,
                 getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
             }:
                 raise RuntimeError(
-                    "SO_PEERPIDFD is required; refusing the PID-reuse-prone pidfd_open fallback"
+                    "SO_PEERPIDFD is unsupported; refusing all numeric-PID fallbacks"
+                ) from exc
+            if exc.errno == errno.EINVAL:
+                raise RuntimeError(
+                    "SO_PEERPIDFD rejected the option or descriptor length (EINVAL)"
+                ) from exc
+            if exc.errno == errno.ESRCH:
+                raise RuntimeError(
+                    "SO_PEERPIDFD peer exited before identity pinning (ESRCH)"
                 ) from exc
             raise
         if len(raw) != struct.calcsize("i"):
