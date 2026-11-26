@@ -95,6 +95,7 @@ class TcbRunHandle:
     start_intent_record_path: Path | None = None
     controller_nonce: str = ""
     start_intent_sha256: str = ""
+    operation_capability_hashes: Mapping[str, str] = field(default_factory=dict)
     systemd_job_result: str = ""
     systemd_pin: object | None = None
     cgroup_proof_fds: dict[str, tuple[int, int, int]] = field(default_factory=dict)
@@ -535,6 +536,7 @@ class SystemdTcbController:
         peer_gid: int,
         backend_start_time: str,
         backend_boot_id: str,
+        operation_capability_hashes: Mapping[str, str],
     ) -> tuple[Path, str, str]:
         """Durably reserve one single-use unit name before systemd side effects.
 
@@ -557,6 +559,17 @@ class SystemdTcbController:
             raise TcbBlocked("start intent backend start time is malformed")
         if type(backend_boot_id) is not str or not backend_boot_id:
             raise TcbBlocked("start intent backend boot identity is malformed")
+        capability_names = {"verify_prelaunch", "finalize", "abort"}
+        if (
+            type(operation_capability_hashes) is not dict
+            or set(operation_capability_hashes) != capability_names
+            or any(
+                type(value) is not str
+                or _SHA256_RE.fullmatch(value) is None
+                for value in operation_capability_hashes.values()
+            )
+        ):
+            raise TcbBlocked("start intent operation capability hashes are malformed")
 
         nonce = secrets.token_hex(32)
         target = self.state_dir / f"{run_id}.start-intent.json"
@@ -570,6 +583,7 @@ class SystemdTcbController:
             "created_unix_ns": time.time_ns(),
             "policy_digest": policy_digest,
             "payload_digest": payload_digest,
+            "operation_capability_hashes": dict(operation_capability_hashes),
             "backend_owner": {
                 "pid": peer_pid,
                 "uid": peer_uid,
@@ -710,7 +724,7 @@ class SystemdTcbController:
             if type(record) is not dict or set(record) != {
                 "schema", "sequence", "run_id", "unit_name", "controller_nonce",
                 "boot_id", "created_unix_ns", "policy_digest", "payload_digest",
-                "backend_owner",
+                "operation_capability_hashes", "backend_owner",
             }:
                 raise ValueError("start-intent record shape is invalid")
             canonical = StopRecoveryJournal.canonical_bytes(record)
@@ -733,6 +747,14 @@ class SystemdTcbController:
                 or _SHA256_RE.fullmatch(record["policy_digest"]) is None
                 or type(record["payload_digest"]) is not str
                 or _SHA256_RE.fullmatch(record["payload_digest"]) is None
+                or type(record["operation_capability_hashes"]) is not dict
+                or set(record["operation_capability_hashes"]) != {
+                    "verify_prelaunch", "finalize", "abort"
+                }
+                or any(
+                    type(value) is not str or _SHA256_RE.fullmatch(value) is None
+                    for value in record["operation_capability_hashes"].values()
+                )
                 or type(record["backend_owner"]) is not dict
                 or set(record["backend_owner"]) != {
                     "pid", "uid", "gid", "process_start_time", "boot_id"
@@ -767,6 +789,7 @@ class SystemdTcbController:
             "boot_id": record["boot_id"],
             "policy_digest": record["policy_digest"],
             "payload_digest": record["payload_digest"],
+            "operation_capability_hashes": dict(record["operation_capability_hashes"]),
             "backend_owner": dict(record["backend_owner"]),
         }
 
@@ -1133,6 +1156,7 @@ class SystemdTcbController:
     def begin_run(
         self, *, run_id: str, policy_manifest: Mapping[str, Any],
         payload_fd: int, peer_pid: int, peer_uid: int, peer_gid: int,
+        operation_capability_hashes: Mapping[str, str],
     ) -> TcbRunHandle:
         # Recheck at the controller boundary immediately before any WAL or systemd side effect.
         self._assert_startup_admission(run_id)
@@ -1182,6 +1206,7 @@ class SystemdTcbController:
             peer_gid=peer_gid,
             backend_start_time=str(owner["process_start_time"]),
             backend_boot_id=str(owner["boot_id"]),
+            operation_capability_hashes=operation_capability_hashes,
         )
         intent_record, observed_digest = self._read_start_intent_record(run_id)
         if (
@@ -1340,6 +1365,7 @@ class SystemdTcbController:
                 start_intent_record_path=start_intent_path,
                 controller_nonce=controller_nonce,
                 start_intent_sha256=observed_digest,
+                operation_capability_hashes=dict(operation_capability_hashes),
                 systemd_job_result="done",
                 systemd_pin=unit_pin,
             )
@@ -1853,6 +1879,9 @@ class SystemdTcbController:
                     start_intent_record_path=self.state_dir / f"{run_id}.start-intent.json",
                     controller_nonce=controller_nonce,
                     start_intent_sha256=start_intent_digest,
+                    operation_capability_hashes=dict(
+                        self._read_start_intent_record(run_id)[0]["operation_capability_hashes"]
+                    ),
                     systemd_pin=unit_pin,
                 )
                 self._pin_cgroup_proof_files(handle)
