@@ -52,10 +52,10 @@ def test_closed_cgroup_proof_fd_is_unknown_not_dead(tmp_path):
     root.mkdir()
     parent = tmp_path
     contents = {
-        "cgroup.events": "populated 0\\n",
+        "cgroup.events": "populated 0\n",
         "cgroup.procs": "",
-        "pids.current": "0\\n",
-        "memory.events": "oom_kill 0\\n",
+        "pids.current": "0\n",
+        "memory.events": "oom_kill 0\n",
     }
     for name, value in contents.items():
         (root / name).write_text(value, encoding="ascii")
@@ -103,10 +103,10 @@ def test_cgroup_proof_snapshot_reads_pinned_memory_events(tmp_path):
     root = tmp_path / "run"
     root.mkdir()
     contents = {
-        "cgroup.events": "populated 0\\n",
+        "cgroup.events": "populated 0\n",
         "cgroup.procs": "",
-        "pids.current": "0\\n",
-        "memory.events": "low 0\\nhigh 0\\nmax 0\\noom 0\\noom_kill 3\\n",
+        "pids.current": "0\n",
+        "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 3\n",
     }
     for name, value in contents.items():
         (root / name).write_text(value, encoding="ascii")
@@ -498,8 +498,8 @@ def test_tcb_rejects_systemd_unit_policy_drift_even_when_cgroup_files_match(tmp_
         "memory.oom.group": "1",
     }
     for name, value in root_values.items():
-        (root / name).write_text(value + "\\n", encoding="ascii")
-    (leaf / "cgroup.type").write_text("domain\\n", encoding="ascii")
+        (root / name).write_text(value + "\n", encoding="ascii")
+    (leaf / "cgroup.type").write_text("domain\n", encoding="ascii")
     (leaf / "cgroup.subtree_control").write_text("", encoding="ascii")
     root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
