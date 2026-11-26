@@ -149,7 +149,7 @@ def test_oom_counter_uses_the_enrollment_pinned_memory_events_fd(tmp_path):
     root = tmp_path / "run"
     root.mkdir()
     memory_events = root / "memory.events"
-    memory_events.write_text("low 0\\nhigh 0\\noom 0\\noom_kill 4\\n", encoding="ascii")
+    memory_events.write_text("low 0\nhigh 0\noom 0\noom_kill 4\n", encoding="ascii")
     fd = os.open(memory_events, os.O_RDONLY)
     st = os.fstat(fd)
     handle = SimpleNamespace(
