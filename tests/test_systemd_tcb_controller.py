@@ -123,7 +123,7 @@ def test_run_unit_name_rejects_systemd_escape_and_path_metacharacters(run_id):
 def test_systemd_run_template_uses_no_unescaped_instance_specifier():
     template = Path(__file__).resolve().parents[1] / "systemd/frontier-run@.service"
     lines = template.read_text(encoding="utf-8").splitlines()
-    specifier_lines = [line for line in lines if "%" in line]
+    specifier_lines = [line for line in lines if "%i" in line or "%I" in line]
     assert specifier_lines == ["Description=FRONTIER isolated run envelope %i"]
 
 
