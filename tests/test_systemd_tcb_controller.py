@@ -94,11 +94,37 @@ def test_worker_must_not_share_tcb_uid_or_gid():
 
 def test_run_unit_name_is_strictly_scoped():
     controller = object.__new__(SystemdTcbController)
-    assert controller._unit_name("run-" + "a" * 24) == (
-        "frontier-run@run-" + "a" * 24 + ".service"
-    )
+    run_id = "run-" + "a" * 24
+    assert controller._unit_name(run_id) == f"frontier-run@{run_id}.service"
+
+
+@pytest.mark.parametrize(
+    "run_id",
+    [
+        "attacker.service",
+        "../run-" + "a" * 24,
+        "run-" + "a" * 23,
+        "run-" + "a" * 25,
+        "RUN-" + "a" * 24,
+        "run-" + "A" * 24,
+        "run-" + "a" * 23 + "/",
+        "run-" + "a" * 23 + "@",
+        "run-" + "a" * 23 + "\\\\",
+        "run-" + "a" * 23 + "é",
+        "run-" + "a" * 24 + ".service",
+    ],
+)
+def test_run_unit_name_rejects_systemd_escape_and_path_metacharacters(run_id):
+    controller = object.__new__(SystemdTcbController)
     with pytest.raises(ValueError):
-        controller._unit_name("attacker.service")
+        controller._unit_name(run_id)
+
+
+def test_systemd_run_template_uses_no_unescaped_instance_specifier():
+    template = Path(__file__).resolve().parents[1] / "systemd/frontier-run@.service"
+    lines = template.read_text(encoding="utf-8").splitlines()
+    specifier_lines = [line for line in lines if "%" in line]
+    assert specifier_lines == ["Description=FRONTIER isolated run envelope %i"]
 
 
 def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
