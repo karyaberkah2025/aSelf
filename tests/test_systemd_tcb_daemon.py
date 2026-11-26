@@ -629,7 +629,7 @@ def test_recovered_owner_pidfd_fdinfo_mismatch_fails_closed_and_closes_fd(
         path_text = str(path)
         if path_text.startswith("/proc/self/fdinfo/"):
             observed_pidfd.append(int(path_text.rsplit("/", 1)[1]))
-            return f"pos:\\t0\\nflags:\\t02000002\\nPid:\\t{pid + 1}\\n"
+            return f"pos:\t0\nflags:\t02000002\nPid:\t{pid + 1}\n"
         return original_read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read_text)
