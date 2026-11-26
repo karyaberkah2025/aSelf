@@ -989,9 +989,14 @@ def main():
             "ExecStart=/usr/bin/python3 -m sandbox.tcb_anchor_broker",
             f"ExecStart={anchor_wrapper_path}",
         ).replace(
-            "StateDirectory=frontier-wal-anchor\nStateDirectoryMode=0700\n", ""
+            "StateDirectory=frontier-wal-anchor",
+            f"StateDirectory=frontier-wal-anchor-runtime-{token}",
         ).replace(
-            "RuntimeDirectory=frontier-wal-anchor\nRuntimeDirectoryMode=0710\n", ""
+            "RuntimeDirectory=frontier-wal-anchor",
+            f"RuntimeDirectory=frontier-wal-anchor-runtime-{token}",
+        ).replace(
+            "RuntimeDirectoryMode=0710",
+            "RuntimeDirectoryMode=0710\nRuntimeDirectoryPreserve=yes",
         ).replace(
             "ReadWritePaths=/var/lib/frontier-wal-anchor /run/frontier-wal-anchor",
             f"ReadWritePaths={anchor_state_dir} {anchor_runtime_parent}",
