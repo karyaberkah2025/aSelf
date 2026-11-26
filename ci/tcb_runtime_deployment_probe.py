@@ -100,11 +100,25 @@ def account_create(name, uid, owner_marker):
     # may choose from SYS_GID_MIN rather than the allocated UID, which breaks
     # the intended one-to-one principal identity check.
     run(["groupadd", "--gid", str(uid), name])
-    run([
-        "useradd", "--uid", str(uid), "--gid", str(uid),
-        "--comment", owner_marker,
-        "--no-create-home", "--shell", "/usr/sbin/nologin", name,
-    ])
+    try:
+        run([
+            "useradd", "--uid", str(uid), "--gid", str(uid),
+            "--comment", owner_marker,
+            "--no-create-home", "--shell", "/usr/sbin/nologin", name,
+        ])
+    except BaseException:
+        # groupadd succeeded in this invocation but useradd did not. Remove
+        # only the exact empty GID we just allocated; never infer ownership
+        # from a pre-existing same-name group during general cleanup.
+        group = run(["getent", "group", name], check=False)
+        if group.returncode == 0:
+            fields = group.stdout.rstrip("\n").split(":")
+            if (
+                len(fields) == 4 and fields[0] == name
+                and fields[2] == str(uid) and fields[3] == ""
+            ):
+                run(["groupdel", name], check=True)
+        raise
     created = run(["getent", "passwd", name], check=False)
     fields = created.stdout.rstrip("\n").split(":") if created.returncode == 0 else []
     if (
@@ -125,25 +139,16 @@ def account_remove(name, expected_uid, owner_marker):
 
     user = run(["getent", "passwd", name], check=False)
     if user.returncode == 2:
-        # Account creation may have completed groupadd but failed before
-        # useradd. Remove only the exact empty GID allocated by this probe.
+        # A missing user does not authorize deletion of a same-name group.
+        # But a remaining group is a cleanup failure, not a successful no-op.
         group = run(["getent", "group", name], check=False)
         if group.returncode == 2:
             return
-        if group.returncode != 0:
-            raise RuntimeError(f"cannot determine whether primary group remains for {name}")
-        group_fields = group.stdout.rstrip("\n").split(":")
-        if (
-            len(group_fields) != 4 or group_fields[0] != name
-            or group_fields[2] != str(expected_uid) or group_fields[3] != ""
-        ):
+        if group.returncode == 0:
             raise RuntimeError(
-                f"user {name} is absent but its same-name group is not the empty allocated GID"
+                f"user {name} is absent but a same-name primary group remains; refusing unproven removal"
             )
-        run(["groupdel", name], check=True)
-        if run(["getent", "group", name], check=False).returncode == 0:
-            raise RuntimeError(f"orphan primary group remains after cleanup: {name}")
-        return
+        raise RuntimeError(f"cannot determine whether primary group remains for {name}")
     if user.returncode != 0:
         raise RuntimeError(f"cannot safely inspect account {name}: getent rc={user.returncode}")
     fields = user.stdout.rstrip("\n").split(":")
