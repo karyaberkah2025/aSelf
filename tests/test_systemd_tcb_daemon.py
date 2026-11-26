@@ -626,10 +626,10 @@ def test_tcb_peer_identity_is_pinned_to_noninheritable_pidfd():
 @pytest.mark.parametrize(
     "fdinfo_text",
     [
-        "pos:\\t0\\nflags:\\t02000002\\nPid:\\t999999\\n",
-        "pos:\\t0\\nflags:\\t02000002\\n",
-        "pos:\\t0\\nflags:\\t02000002\\nPid:\\n",
-        "pos:\\t0\\nflags:\\t02000002\\nPid:\\t{pid}\\nPid:\\t{pid}\\n",
+        "pos:\t0\nflags:\t02000002\nPid:\t999999\n",
+        "pos:\t0\nflags:\t02000002\n",
+        "pos:\t0\nflags:\t02000002\nPid:\n",
+        "pos:\t0\nflags:\t02000002\nPid:\t{pid}\nPid:\t{pid}\n",
     ],
     ids=["wrong-pid", "missing-pid", "malformed-pid", "duplicate-pid"],
 )
