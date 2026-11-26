@@ -466,7 +466,12 @@ class SystemdTcbDaemon:
         security invariant that no unproven peer regains run authority.
         """
         now = time.monotonic()
-        for item in self.startup_recovery:
+        retry_schedule = getattr(self, "_pending_reap_retry_at", None)
+        if type(retry_schedule) is not dict:
+            retry_schedule = {}
+            self._pending_reap_retry_at = retry_schedule
+        recovery_items = getattr(self, "startup_recovery", ())
+        for item in recovery_items:
             if type(item) is not dict or item.get("status") != "CAPABILITY_REBIND_PENDING":
                 continue
             run_id = item.get("run_id")
@@ -474,14 +479,14 @@ class SystemdTcbDaemon:
                 item["status"] = "CAPABILITY_REBIND_BLOCKED"
                 item["reason"] = "pending recovery omitted a canonical run ID"
                 continue
-            retry_at = self._pending_reap_retry_at.get(run_id, 0.0)
+            retry_at = retry_schedule.get(run_id, 0.0)
             if now < retry_at:
                 continue
             handle = self.controller._runs.get(run_id)
             if handle is None:
                 item["status"] = "CAPABILITY_REBIND_BLOCKED"
                 item["reason"] = "pending recovery has no identity-bearing TCB handle"
-                self._pending_reap_retry_at.pop(run_id, None)
+                retry_schedule.pop(run_id, None)
                 continue
             try:
                 self.controller.stop_exact_invocation(handle.identity, 8.0)
@@ -509,7 +514,7 @@ class SystemdTcbDaemon:
                     "TCB autonomously stopped the recovered run after daemon restart; "
                     f"trust_verdict={verdict.status}:{verdict.code}"
                 )
-                self._pending_reap_retry_at.pop(run_id, None)
+                retry_schedule.pop(run_id, None)
                 self.controller.configure_startup_admission(self.startup_recovery)
             except Exception as exc:
                 # Keep the identity-bearing handle and UnitPin. The selector
@@ -519,7 +524,7 @@ class SystemdTcbDaemon:
                     "TCB autonomous cleanup is pending retry: "
                     f"{type(exc).__name__}: {str(exc)[:256]}"
                 )
-                self._pending_reap_retry_at[run_id] = now + 1.0
+                retry_schedule[run_id] = now + 1.0
 
     def _revoke_operation_capabilities(self, run_id: str) -> None:
         record = self._operation_capabilities.pop(run_id, None)
@@ -827,7 +832,7 @@ class SystemdTcbDaemon:
 
                 deadlines = [deadline for _peer, deadline, _reserved in clients.values()]
                 timeout = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
-                if self._pending_reap_retry_at:
+                if getattr(self, "_pending_reap_retry_at", None):
                     timeout = 1.0 if timeout is None else min(timeout, 1.0)
                 if stop_event is not None:
                     timeout = 0.05 if timeout is None else min(timeout, 0.05)
