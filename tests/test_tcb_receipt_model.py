@@ -102,6 +102,27 @@ def test_request_id_with_different_digest_is_rejected():
     assert h.apply_count == 1
 
 
+def test_request_operation_must_match_canonical_body():
+    h = Harness()
+    with pytest.raises(ValueError):
+        h.ledger.execute(
+            request_id=REQUEST_ID, operation="finalize",
+            request=REQUEST, peer=PEER, apply_effect=h.apply,
+            reconcile=h.reconcile,
+        )
+    assert h.apply_count == 0
+
+
+def test_mutant_false_not_applied_reconciliation_is_detected_by_effect_counter():
+    h = Harness()
+    with pytest.raises(InjectedCrash):
+        h.execute(fault_at="after_effect")
+    # Mutation: lie that an already-created external effect does not exist.
+    h.reconcile = lambda _request_id, _digest: ("NOT_APPLIED", None)
+    h.execute()
+    assert h.apply_count == 2  # the negative control exposes duplicate apply attempts
+
+
 def test_request_id_is_bound_to_peer_identity():
     h = Harness()
     h.execute()
