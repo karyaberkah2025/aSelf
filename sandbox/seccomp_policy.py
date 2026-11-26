@@ -21,6 +21,7 @@ from typing import Iterable
 
 SCMP_ACT_ALLOW = 0x7FFF0000
 SCMP_ACT_ERRNO = 0x00050000 | errno.EPERM
+SCMP_CMP_EQ = 4
 SCMP_CMP_MASKED_EQ = 7
 PROT_EXEC = 0x4
 
