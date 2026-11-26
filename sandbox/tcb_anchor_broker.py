@@ -419,33 +419,15 @@ class AnchorBroker:
         peer_pid, peer_uid, peer_gid = struct.unpack("3i", raw)
         pidfd = -1
         try:
-            try:
-                raw_pidfd = conn.getsockopt(
-                    socket.SOL_SOCKET, _SO_PEERPIDFD, struct.calcsize("i")
-                )
-                if len(raw_pidfd) != struct.calcsize("i"):
-                    raise OSError(errno.EPROTO, "SO_PEERPIDFD returned an invalid descriptor length")
-                pidfd = struct.unpack("i", raw_pidfd)[0]
-                if pidfd < 0:
-                    raise OSError(errno.EBADF, "SO_PEERPIDFD returned a negative descriptor")
-                os.set_inheritable(pidfd, False)
-            except OSError as exc:
-                response = {
-                    "ok": False,
-                    "error": "SO_PEERPIDFD_REQUIRED",
-                    "errno": exc.errno,
-                }
-                conn.send(_canonical(response))
-                return
-            authorized, start_time = self._peer_is_authorized(
-                peer_pid, peer_uid, peer_gid
-            )
-            if not authorized or start_time is None or not self._pidfd_alive(pidfd):
-                conn.send(_canonical({"ok": False, "error": "UNAUTHORIZED_PEER"}))
-                return
-
             if not hasattr(socket, "SO_PASSCRED") or not hasattr(socket, "SCM_CREDENTIALS"):
-                conn.send(_canonical({"ok": False, "error": "PER_MESSAGE_CREDENTIALS_UNAVAILABLE"}))
+                conn.send(_canonical({
+                    "ok": False, "error": "PER_MESSAGE_CREDENTIALS_UNAVAILABLE"
+                }))
+                return
+            if not hasattr(socket, "MSG_CMSG_CLOEXEC"):
+                conn.send(_canonical({
+                    "ok": False, "error": "MSG_CMSG_CLOEXEC_REQUIRED"
+                }))
                 return
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             conn.settimeout(float(self.timeout_seconds))
@@ -453,18 +435,14 @@ class AnchorBroker:
                 socket.CMSG_SPACE(struct.calcsize("3i"))
                 + socket.CMSG_SPACE(4 * struct.calcsize("i"))
             )
-            # The broker closes every received descriptor below. CLOEXEC
-            # additionally prevents a concurrent exec path from inheriting a
-            # descriptor during the short interval between recvmsg and close.
-            if not hasattr(socket, "MSG_CMSG_CLOEXEC"):
-                raise AnchorBrokerError(
-                    "MSG_CMSG_CLOEXEC is required to receive ancillary FDs safely"
-                )
-            recv_flags = socket.MSG_CMSG_CLOEXEC
+            # Receive and close every SCM_RIGHTS descriptor before any early
+            # peer-authentication rejection. Otherwise an unsupported
+            # SO_PEERPIDFD kernel path can return before recvmsg(), leaving
+            # attacker-supplied descriptors queued on the accepted socket.
             packet, ancillary, flags, _address = conn.recvmsg(
                 _MAX_PACKET + 1,
                 ancillary_space,
-                recv_flags,
+                socket.MSG_CMSG_CLOEXEC,
             )
             rights_received = self._close_received_rights(ancillary)
             message_credentials = self._message_credentials(ancillary)
@@ -472,23 +450,66 @@ class AnchorBroker:
                 flags & getattr(socket, "MSG_CTRUNC", 0)
                 or flags & getattr(socket, "MSG_TRUNC", 0)
             ):
-                response = {"ok": False, "error": "ANCILLARY_DATA_REJECTED"}
-            elif rights_received:
-                response = {"ok": False, "error": "UNEXPECTED_SCM_RIGHTS"}
-            elif message_credentials != (peer_pid, peer_uid, peer_gid):
-                response = {"ok": False, "error": "MESSAGE_SENDER_IDENTITY_MISMATCH"}
-            elif not packet or len(packet) > _MAX_PACKET:
-                response = {"ok": False, "error": "INVALID_PACKET_SIZE"}
-            else:
-                try:
-                    request = json.loads(packet.decode("utf-8", "strict"))
-                    response = self._dispatch(request)
-                except Exception as exc:
-                    response = {
-                        "ok": False,
-                        "error": "ANCHOR_REQUEST_REJECTED",
-                        "detail": type(exc).__name__,
-                    }
+                conn.send(_canonical({
+                    "ok": False, "error": "ANCILLARY_DATA_REJECTED"
+                }))
+                return
+            if rights_received:
+                conn.send(_canonical({
+                    "ok": False, "error": "UNEXPECTED_SCM_RIGHTS"
+                }))
+                return
+            if message_credentials != (peer_pid, peer_uid, peer_gid):
+                conn.send(_canonical({
+                    "ok": False, "error": "MESSAGE_SENDER_IDENTITY_MISMATCH"
+                }))
+                return
+            if not packet or len(packet) > _MAX_PACKET:
+                conn.send(_canonical({"ok": False, "error": "INVALID_PACKET_SIZE"}))
+                return
+
+            # SO_PEERPIDFD is fetched from the accepted socket itself, after
+            # ancillary FDs are drained. It remains the kernel's identity pin
+            # for this connection; no pidfd_open(numeric_pid) fallback exists.
+            try:
+                raw_pidfd = conn.getsockopt(
+                    socket.SOL_SOCKET, _SO_PEERPIDFD, struct.calcsize("i")
+                )
+                if len(raw_pidfd) != struct.calcsize("i"):
+                    raise OSError(
+                        errno.EPROTO,
+                        "SO_PEERPIDFD returned an invalid descriptor length",
+                    )
+                pidfd = struct.unpack("i", raw_pidfd)[0]
+                if pidfd < 0:
+                    raise OSError(
+                        errno.EBADF, "SO_PEERPIDFD returned a negative descriptor"
+                    )
+                os.set_inheritable(pidfd, False)
+            except OSError as exc:
+                conn.send(_canonical({
+                    "ok": False,
+                    "error": "SO_PEERPIDFD_REQUIRED",
+                    "errno": exc.errno,
+                }))
+                return
+
+            authorized, start_time = self._peer_is_authorized(
+                peer_pid, peer_uid, peer_gid
+            )
+            if not authorized or start_time is None or not self._pidfd_alive(pidfd):
+                conn.send(_canonical({"ok": False, "error": "UNAUTHORIZED_PEER"}))
+                return
+
+            try:
+                request = json.loads(packet.decode("utf-8", "strict"))
+                response = self._dispatch(request)
+            except Exception as exc:
+                response = {
+                    "ok": False,
+                    "error": "ANCHOR_REQUEST_REJECTED",
+                    "detail": type(exc).__name__,
+                }
 
             # Revalidate the same connected process after request receipt.
             # pidfd prevents PID reuse; starttime + cgroup + credentials
