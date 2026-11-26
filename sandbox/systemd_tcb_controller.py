@@ -48,6 +48,21 @@ _INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
 
+def _normalize_invocation_id(value: object) -> str | None:
+    """Normalize systemd Unit.InvocationID (D-Bus ay) to canonical hex."""
+    if type(value) is str:
+        return value if _INVOCATION_ID_RE.fullmatch(value) else None
+    if type(value) is bytes and len(value) == 16:
+        return value.hex()
+    if (
+        type(value) in (list, tuple)
+        and len(value) == 16
+        and all(type(item) is int and 0 <= item <= 255 for item in value)
+    ):
+        return bytes(value).hex()
+    return None
+
+
 class TcbBlocked(RuntimeError):
     """TCB admission or finalization failed closed."""
 
@@ -1248,7 +1263,9 @@ class SystemdTcbController:
                 ("InvocationID", "ControlGroup", "ActiveState"),
                 interfaces={"ControlGroup": SERVICE_IFACE},
             )
-            invocation_id = start_properties.get("InvocationID")
+            invocation_id = _normalize_invocation_id(
+                start_properties.get("InvocationID")
+            )
             control_group = start_properties.get("ControlGroup")
             active_state = start_properties.get("ActiveState")
             if (
@@ -1847,7 +1864,9 @@ class SystemdTcbController:
                     interfaces={"ControlGroup": SERVICE_IFACE},
                 )
                 if (
-                    live_properties.get("InvocationID") != identity.invocation_id
+                    _normalize_invocation_id(
+                        live_properties.get("InvocationID")
+                    ) != identity.invocation_id
                     or live_properties.get("ControlGroup") != identity.control_group
                     or live_properties.get("ActiveState") != "active"
                 ):
