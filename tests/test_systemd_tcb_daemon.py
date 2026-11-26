@@ -483,11 +483,9 @@ def test_tcb_operation_capability_is_rejected_after_owner_process_exit():
 
 def test_remote_tcb_run_never_renders_operation_secrets_in_repr():
     from sandbox.systemd_tcb_client import RemoteTcbRun
-    from sandbox.run_envelope import RunEnvelopeIdentity
+    from types import SimpleNamespace
 
-    identity = RunEnvelopeIdentity.__new__(RunEnvelopeIdentity)
-    # Use a minimal instance only to exercise dataclass repr behavior.
-    object.__setattr__(identity, "run_id", "run-" + "c" * 24)
+    identity = SimpleNamespace(run_id="run-" + "c" * 24)
     run = RemoteTcbRun(
         identity=identity,
         enrollment_signature={},
@@ -507,6 +505,106 @@ def test_remote_tcb_run_never_renders_operation_secrets_in_repr():
 
 
 
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
+def test_tcb_peer_identity_is_pinned_to_noninheritable_pidfd():
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    peer_socket, client_socket = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    pidfd = -1
+    try:
+        peer = _peer_credentials(peer_socket)
+        pidfd, start_time, source = daemon._pin_peer_pidfd(peer_socket, peer)
+        assert start_time == daemon._process_start_time(peer[0])
+        assert daemon._pidfd_alive(pidfd)
+        assert os.get_inheritable(pidfd) is False
+        assert source in {"SO_PEERPIDFD", "PIDFD_OPEN_STARTTIME_BRACKET"}
+    finally:
+        if pidfd >= 0:
+            os.close(pidfd)
+        peer_socket.close()
+        client_socket.close()
+
+
+def test_tcb_handler_denies_same_uid_run_operation_without_capability(monkeypatch):
+    class Controller:
+        tcb_authority_present = True
+        expected_public_key_fingerprint = "a" * 64
+        _runs = {"run-" + "d" * 24: object()}
+        mutation_count = 0
+
+        @staticmethod
+        def policy_binding():
+            return {}
+
+        def verify_prelaunch_policy(self, _handle):
+            self.mutation_count += 1
+            return {"verified": True}
+
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    daemon.backend_gid = os.getgid()
+    daemon.allowed_client_uids = {os.getuid()}
+    daemon.controller = Controller()
+    daemon._operation_capabilities = {}
+    daemon.startup_recovery = ()
+    peer = (os.getpid(), os.getuid(), os.getgid())
+    pidfd = os.pidfd_open(peer[0], 0)
+    daemon._register_operation_capabilities(
+        "run-" + "d" * 24,
+        peer,
+        pidfd,
+        daemon._process_start_time(peer[0]),
+        "TEST_PIDFD",
+    )
+    replies = []
+    monkeypatch.setattr(
+        systemd_tcb_daemon, "_send", lambda _conn, payload, **_kwargs: replies.append(payload)
+    )
+    try:
+        daemon._handle_packet(
+            object(),
+            peer,
+            json.dumps({"op": "verify_prelaunch", "run_id": "run-" + "d" * 24}).encode(),
+            [],
+        )
+        assert replies[-1]["error"] == "TCB_OPERATION_CAPABILITY_DENIED"
+        assert daemon.controller.mutation_count == 0
+    finally:
+        daemon._revoke_operation_capabilities("run-" + "d" * 24)
+
+
+def test_tcb_ping_only_discloses_callers_own_active_run_ids(monkeypatch):
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    daemon.backend_gid = os.getgid()
+    daemon.allowed_client_uids = {os.getuid()}
+    daemon.controller = _PingController()
+    daemon.startup_recovery = ()
+    daemon._operation_capabilities = {}
+    owner = (os.getpid(), os.getuid(), os.getgid())
+    run_id = "run-" + "e" * 24
+    pidfd = os.pidfd_open(owner[0], 0)
+    daemon._register_operation_capabilities(
+        run_id, owner, pidfd, daemon._process_start_time(owner[0]), "TEST_PIDFD"
+    )
+    daemon.controller._runs = {run_id: object(), "run-" + "f" * 24: object()}
+    replies = []
+    monkeypatch.setattr(
+        systemd_tcb_daemon, "_send", lambda _conn, payload, **_kwargs: replies.append(payload)
+    )
+    try:
+        daemon._handle_packet(object(), owner, b'{"op":"ping"}', [])
+        assert replies[-1]["active_run_ids"] == [run_id]
+    finally:
+        daemon._revoke_operation_capabilities(run_id)
+
+
+
 def _start_selector_daemon(tmp_path: Path, *, max_connections=8, timeout=1.0):
     socket_path = tmp_path / "tcb-selector.sock"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -522,6 +620,7 @@ def _start_selector_daemon(tmp_path: Path, *, max_connections=8, timeout=1.0):
     daemon.request_timeout_seconds = timeout
     daemon.max_active_connections = max_connections
     daemon.max_request_bytes = 4096
+    daemon._operation_capabilities = {}
     daemon.controller = _PingController()
     daemon.startup_recovery = ()
 
