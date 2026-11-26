@@ -38,6 +38,9 @@ def test_systemd_invocation_id_normalizes_dbus_byte_array(value):
         [0] * 15,
         [0] * 15 + [256],
         "not-a-systemd-invocation-id",
+        "0" * 32,
+        bytes(16),
+        [0] * 16,
     ],
 )
 def test_systemd_invocation_id_rejects_malformed_dbus_values(value):
@@ -88,6 +91,52 @@ def test_closed_cgroup_proof_fd_is_unknown_not_dead(tmp_path):
         for name, (fd, _dev, _ino) in proof_fds.items():
             if name == "cgroup.events":
                 continue
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        os.close(root_fd)
+        os.close(parent_fd)
+
+
+def test_cgroup_proof_snapshot_reads_pinned_memory_events(tmp_path):
+    root = tmp_path / "run"
+    root.mkdir()
+    contents = {
+        "cgroup.events": "populated 0\\n",
+        "cgroup.procs": "",
+        "pids.current": "0\\n",
+        "memory.events": "low 0\\nhigh 0\\nmax 0\\noom 0\\noom_kill 3\\n",
+    }
+    for name, value in contents.items():
+        (root / name).write_text(value, encoding="ascii")
+    root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    parent_fd = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    proof_fds = {}
+    try:
+        root_st = os.fstat(root_fd)
+        parent_st = os.fstat(parent_fd)
+        for name in contents:
+            fd = os.open(root / name, os.O_RDONLY)
+            st = os.fstat(fd)
+            proof_fds[name] = (fd, st.st_dev, st.st_ino)
+        handle = SimpleNamespace(
+            root_pin=SimpleNamespace(fd=root_fd),
+            parent_pin=SimpleNamespace(fd=parent_fd),
+            identity=SimpleNamespace(
+                cgroup_dev=root_st.st_dev,
+                cgroup_ino=root_st.st_ino,
+                parent_dev=parent_st.st_dev,
+                parent_ino=parent_st.st_ino,
+            ),
+            cgroup_proof_fds=proof_fds,
+        )
+        controller = object.__new__(SystemdTcbController)
+        snapshot = controller._read_cgroup_proof_snapshot(handle)
+        assert snapshot["state"] == "empty"
+        assert snapshot["oom_kill_count"] == 3
+    finally:
+        for fd, _dev, _ino in proof_fds.values():
             try:
                 os.close(fd)
             except OSError:
