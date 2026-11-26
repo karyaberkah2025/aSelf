@@ -831,8 +831,10 @@ def main():
             )
         account_owner_marker = f"FRONTIER_TCB_PROBE_{uuid.uuid4().hex}"
         for name, uid in zip(names, ids):
-            account_create(name, uid, account_owner_marker)
+            # Register cleanup ownership before the first mutating useradd
+            # call so a post-create readback failure cannot leak an account.
             created_accounts.append((name, uid, account_owner_marker))
+            account_create(name, uid, account_owner_marker)
         tcb = pwd.getpwnam("frontier-tcb")
         backend = pwd.getpwnam("frontier-backend")
         worker = pwd.getpwnam("frontier-worker")
