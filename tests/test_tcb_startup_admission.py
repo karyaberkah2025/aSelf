@@ -18,7 +18,9 @@ class _ReplySocket:
 
 def _controller(recovery):
     controller = SystemdTcbController.__new__(SystemdTcbController)
-    controller.tcb_authority_present = False
+    # Make the read-only authority property false without bypassing its contract.
+    controller.tcb_uid = -1
+    controller.tcb_gid = -1
     controller.configure_startup_admission(recovery)
     return controller
 
