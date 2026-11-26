@@ -476,10 +476,11 @@ def evaluate_run_envelope(
         "control_group_current_matches": control_group_after_stop_matches,
         "restart_disabled": observation.restart_policy == "no",
         "restart_count_zero": observation.n_restarts == 0,
-        "unit_result_recorded": bool(observation.unit_result),
-        "oom_attribution_recorded": (
-            type(observation.oom_kill_count) is int and observation.oom_kill_count >= 0
+        "unit_result_safe": observation.unit_result == "success",
+        "oom_kill_zero": (
+            type(observation.oom_kill_count) is int and observation.oom_kill_count == 0
         ),
+        "no_unproven_finalizer_attribution": observation.finalizer_kill_attributed is False,
     }
     failed = tuple(name for name, passed in checks.items() if passed is not True)
     if failed:

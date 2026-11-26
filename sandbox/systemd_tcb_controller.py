@@ -910,13 +910,14 @@ class SystemdTcbController:
             or not stat.S_ISREG(st.st_mode)
         ):
             raise OSError(getattr(os, "ESTALE", 116), f"pinned cgroup proof identity changed: {name}")
-        os.lseek(fd, 0, os.SEEK_SET)
         chunks = []
+        offset = 0
         while True:
-            chunk = os.read(fd, 4096)
+            chunk = os.pread(fd, 4096, offset)
             if not chunk:
                 break
             chunks.append(chunk)
+            offset += len(chunk)
         return b"".join(chunks)
 
     def _read_cgroup_proof_snapshot(self, handle: TcbRunHandle) -> dict[str, object]:
@@ -1122,6 +1123,7 @@ class SystemdTcbController:
         "TERMINATED_ORPHAN_VERIFIED",
     })
     _STARTUP_QUARANTINE_STATUSES = frozenset({
+        "CAPABILITY_REBIND_PENDING",
         "QUARANTINED",
         "QUARANTINED_NO_ENROLLMENT",
         "QUARANTINED_START_JOB_NO_ENROLLMENT",
@@ -2273,10 +2275,10 @@ class SystemdTcbController:
         handle.oom_kill_count = (
             observed_oom if type(observed_oom) is int and observed_oom >= 0 else None
         )
-        handle.finalizer_kill_attributed = (
-            handle.oom_kill_count == 0
-            and handle.unit_result == "signal"
-        )
+        # Result=signal is not provenance: it may represent seccomp, an
+        # external kill, or another termination path. Until the TCB records
+        # an independently authenticated finalizer action, never attribute it.
+        handle.finalizer_kill_attributed = False
         if (
             handle.restart_policy != "no"
             or handle.n_restarts is None
@@ -2488,8 +2490,9 @@ class SystemdTcbController:
             dead is True,
             restart_policy == "no",
             n_restarts == 0,
-            bool(unit_result),
-            type(oom_kill_count) is int and oom_kill_count >= 0,
+            unit_result == "success",
+            type(oom_kill_count) is int and oom_kill_count == 0,
+            handle.finalizer_kill_attributed is False,
             stop_wal_verified is True,
             cgroup_snapshot_verified is True,
         ))

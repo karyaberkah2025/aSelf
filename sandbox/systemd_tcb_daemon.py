@@ -398,45 +398,14 @@ class SystemdTcbDaemon:
         }
         return dict(tokens or {})
 
-    def _pin_recovered_peer_pidfd(self, identity) -> tuple[int, str]:
-        """Rebind a recovered live owner only when boot/PID/starttime all match."""
-        pid = identity.backend_pid
-        if identity.backend_boot_id != self.controller._current_boot_id():
-            raise RuntimeError("recovered backend belongs to a different boot epoch")
-        before = self._process_start_time(pid)
-        if before != identity.backend_start_time:
-            raise RuntimeError("recovered backend PID/starttime no longer matches enrollment")
-        opener = getattr(os, "pidfd_open", None)
-        if opener is None:
-            raise RuntimeError("pidfd_open is unavailable for recovered owner rebinding")
-        pidfd = opener(pid, 0)
-        try:
-            os.set_inheritable(pidfd, False)
-            after = self._process_start_time(pid)
-            if before != after or after != identity.backend_start_time:
-                raise RuntimeError("recovered backend changed while pidfd was opened")
-            if not self._pidfd_alive(pidfd):
-                raise RuntimeError("recovered backend exited during pidfd rebinding")
-            status = Path(f"/proc/{pid}/status").read_text(encoding="ascii")
-            uid_line = next(line for line in status.splitlines() if line.startswith("Uid:"))
-            gid_line = next(line for line in status.splitlines() if line.startswith("Gid:"))
-            uid_fields = [int(value, 10) for value in uid_line.split()[1:]]
-            gid_fields = [int(value, 10) for value in gid_line.split()[1:]]
-            if (
-                len(uid_fields) != 4 or len(gid_fields) != 4
-                or uid_fields[1] != identity.backend_uid
-                or gid_fields[1] != identity.backend_gid
-            ):
-                raise RuntimeError("recovered backend effective UID/GID differs from enrollment")
-            if self._pidfd_target_pid(pidfd) != str(pid):
-                raise RuntimeError("recovered pidfd fdinfo does not identify the enrolled PID")
-            return pidfd, after
-        except BaseException:
-            os.close(pidfd)
-            raise
-
     def _restore_recovered_operation_capabilities(self) -> None:
-        """Restore only hash-bound capabilities for independently adopted live owners."""
+        """Quarantine recovered owners until a fresh authenticated rebind exists.
+
+        A saved numeric PID plus start-time is not a reconnect credential.
+        pidfd_open(saved_pid) would bind whichever process currently owns that
+        PID, not prove it is the process authenticated during enrollment.
+        This daemon version deliberately restores no operation capabilities.
+        """
         live_statuses = {"ADOPTED_LIVE_OWNER", "PRESERVED_PENDING_LIVE_OWNER"}
         for item in self.startup_recovery:
             if type(item) is not dict or item.get("status") not in live_statuses:
@@ -448,27 +417,32 @@ class SystemdTcbDaemon:
                 item["reason"] = "recovery status has no identity-bearing controller handle"
                 continue
             identity = handle.identity
-            hashes = getattr(handle, "operation_capability_hashes", None)
-            pidfd = -1
-            try:
-                if type(hashes) is not dict:
-                    raise RuntimeError("durable operation capability hashes are missing")
-                pidfd, start_time = self._pin_recovered_peer_pidfd(identity)
-                self._register_operation_capabilities(
-                    run_id,
-                    (identity.backend_pid, identity.backend_uid, identity.backend_gid),
-                    pidfd,
-                    start_time,
-                    "PIDFD_OPEN_RECOVERY_STARTTIME_FDINFO",
-                    capability_hashes_hex=hashes,
-                )
-                pidfd = -1
-            except Exception as exc:
+            if identity.backend_boot_id != self.controller._current_boot_id():
                 item["status"] = "CAPABILITY_REBIND_BLOCKED"
-                item["reason"] = f"{type(exc).__name__}: {str(exc)[:200]}"
-            finally:
-                if pidfd >= 0:
-                    os.close(pidfd)
+                item["reason"] = "recovered backend belongs to a different boot epoch"
+                continue
+            hashes = getattr(handle, "operation_capability_hashes", None)
+            if (
+                type(hashes) is not dict
+                or set(hashes) != set(_TCB_OPERATIONS)
+                or any(
+                    type(value) is not str
+                    or len(value) != 64
+                    or any(ch not in "0123456789abcdef" for ch in value)
+                    for value in hashes.values()
+                )
+            ):
+                item["status"] = "CAPABILITY_REBIND_BLOCKED"
+                item["reason"] = "durable operation capability hashes are missing or malformed"
+                continue
+            # Per-run quarantine: admission remains denied until a future
+            # reconnect protocol authenticates a fresh SO_PEERPIDFD and
+            # durably rotates the capability epoch before issuing new tokens.
+            item["status"] = "CAPABILITY_REBIND_PENDING"
+            item["reason"] = (
+                "fresh authenticated SO_PEERPIDFD reconnect and durable capability "
+                "epoch rotation are required; saved-PID restoration is disabled"
+            )
 
     def _revoke_operation_capabilities(self, run_id: str) -> None:
         record = self._operation_capabilities.pop(run_id, None)
