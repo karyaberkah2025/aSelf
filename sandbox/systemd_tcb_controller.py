@@ -1231,7 +1231,7 @@ class SystemdTcbController:
             # LoadUnit + Ref pins the exact Unit object before StartUnit. The
             # signal match and Subscribe are installed before the start job.
             try:
-                from sandbox.systemd_unit_pin import SystemdUnitPin
+                from sandbox.systemd_unit_pin import SystemdUnitPin, SERVICE_IFACE
             except Exception as exc:
                 raise TcbBlocked("real Jeepney/SystemdUnitPin is required before systemd start") from exc
             unit_pin = SystemdUnitPin(
@@ -1246,7 +1246,8 @@ class SystemdTcbController:
             )
             start_properties = unit_pin.read_properties(
                 ("InvocationID", "ControlGroup", "ActiveState"),
-                            )
+                interfaces={"ControlGroup": SERVICE_IFACE},
+            )
             invocation_id = start_properties.get("InvocationID")
             control_group = start_properties.get("ControlGroup")
             active_state = start_properties.get("ActiveState")
@@ -1837,13 +1838,14 @@ class SystemdTcbController:
                     | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
                 )
 
-                from sandbox.systemd_unit_pin import SystemdUnitPin
+                from sandbox.systemd_unit_pin import SystemdUnitPin, SERVICE_IFACE
                 unit_pin = SystemdUnitPin(
                     unit_name, timeout=float(timeout_seconds) + 5.0, hold_ref=True
                 )
                 live_properties = unit_pin.read_properties(
                     ("InvocationID", "ControlGroup", "ActiveState"),
-                                    )
+                    interfaces={"ControlGroup": SERVICE_IFACE},
+                )
                 if (
                     live_properties.get("InvocationID") != identity.invocation_id
                     or live_properties.get("ControlGroup") != identity.control_group
