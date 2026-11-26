@@ -132,7 +132,7 @@ def account_remove(name, expected_uid, owner_marker):
             return
         if group.returncode != 0:
             raise RuntimeError(f"cannot determine whether primary group remains for {name}")
-        group_fields = group.stdout.rstrip("\\n").split(":")
+        group_fields = group.stdout.rstrip("\n").split(":")
         if (
             len(group_fields) != 4 or group_fields[0] != name
             or group_fields[2] != str(expected_uid) or group_fields[3] != ""
@@ -175,7 +175,7 @@ def account_remove(name, expected_uid, owner_marker):
         raise RuntimeError(f"created account remains after cleanup: {name}")
     group_after = run(["getent", "group", name], check=False)
     if group_after.returncode == 0:
-        group_fields = group_after.stdout.rstrip("\\n").split(":")
+        group_fields = group_after.stdout.rstrip("\n").split(":")
         if (
             len(group_fields) != 4 or group_fields[0] != name
             or group_fields[2] != str(expected_uid) or group_fields[3] != ""
