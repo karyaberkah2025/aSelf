@@ -219,6 +219,16 @@ jobs:
           test -s evidence/github_actions_preflight.json
           grep -Fx 'STRICT_LIFECYCLE_STATUS=PASS' evidence/github_actions_lifecycle_status.txt
 
+      - name: Run real TCB systemd restart and capability-recovery probe
+        env:
+          FRONTIER_TCB_RUNTIME_EVIDENCE: evidence/github_actions_tcb_runtime_deployment.json
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts evidence
+          python_bin="$(command -v python)"
+          sudo -E "${python_bin}" -B ci/tcb_runtime_deployment_probe.py 2>&1 | tee artifacts/tcb-runtime-deployment.log
+          grep -F '"status": "PASS"' evidence/github_actions_tcb_runtime_deployment.json
+
       - name: Compile Python source and embedded test helpers
         run: python -m compileall -q -f ci sandbox tests
 
