@@ -95,7 +95,7 @@ def account_create(name, uid, owner_marker):
     if run(["getent", "passwd", name], check=False).returncode == 0:
         raise RuntimeError(f"reserved runtime test account already exists: {name}")
     run([
-        "useradd", "--system", "--uid", str(uid), "--user-group",
+        "useradd", "--uid", str(uid), "--user-group",
         "--comment", owner_marker,
         "--no-create-home", "--shell", "/usr/sbin/nologin", name,
     ])
