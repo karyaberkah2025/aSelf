@@ -1075,16 +1075,67 @@ def main():
                 f"WAL anchor service start failed rc={anchor_start.returncode}: "
                 + anchor_start.stderr[-2000:]
             )
-        if not anchor_runtime_parent.is_dir():
-            raise RuntimeError("WAL anchor runtime directory was not created")
-        anchor_runtime_st = anchor_runtime_parent.lstat()
-        if (
-            not stat.S_ISDIR(anchor_runtime_st.st_mode)
-            or anchor_runtime_st.st_uid != 0
-            or anchor_runtime_st.st_gid != tcb.pw_gid
-            or stat.S_IMODE(anchor_runtime_st.st_mode) != 0o710
-        ):
-            raise RuntimeError("WAL anchor runtime directory owner/mode is not trusted")
+        # Type=simple only confirms process launch. Wait for the broker to
+        # finish pinning/chowning its runtime directory and bind its socket
+        # before inspecting the final DAC identity.
+        anchor_ready_deadline = time.monotonic() + 10.0
+        anchor_runtime_st = None
+        anchor_socket_st = None
+        while time.monotonic() < anchor_ready_deadline:
+            try:
+                candidate_dir = anchor_runtime_parent.lstat()
+                candidate_socket = anchor_socket_path.lstat()
+            except FileNotFoundError:
+                time.sleep(0.05)
+                continue
+            if (
+                stat.S_ISDIR(candidate_dir.st_mode)
+                and not stat.S_ISLNK(candidate_dir.st_mode)
+                and candidate_dir.st_uid == 0
+                and candidate_dir.st_gid == tcb.pw_gid
+                and stat.S_IMODE(candidate_dir.st_mode) == 0o710
+                and stat.S_ISSOCK(candidate_socket.st_mode)
+                and candidate_socket.st_uid == 0
+                and candidate_socket.st_gid == tcb.pw_gid
+                and stat.S_IMODE(candidate_socket.st_mode) == 0o660
+            ):
+                anchor_runtime_st = candidate_dir
+                anchor_socket_st = candidate_socket
+                break
+            time.sleep(0.05)
+        if anchor_runtime_st is None or anchor_socket_st is None:
+            active = run(
+                ["systemctl", "is-active", anchor_service], check=False, timeout=8
+            ).stdout.strip()
+            journal = run(
+                ["journalctl", "-u", anchor_service, "-n", "30", "--no-pager"],
+                check=False, timeout=8,
+            ).stdout[-4000:]
+            observed_dir = None
+            observed_socket = None
+            try:
+                st = anchor_runtime_parent.lstat()
+                observed_dir = {
+                    "uid": st.st_uid, "gid": st.st_gid,
+                    "mode": oct(stat.S_IMODE(st.st_mode)),
+                    "is_dir": stat.S_ISDIR(st.st_mode),
+                }
+            except OSError as exc:
+                observed_dir = f"{type(exc).__name__}: {exc}"
+            try:
+                st = anchor_socket_path.lstat()
+                observed_socket = {
+                    "uid": st.st_uid, "gid": st.st_gid,
+                    "mode": oct(stat.S_IMODE(st.st_mode)),
+                    "is_socket": stat.S_ISSOCK(st.st_mode),
+                }
+            except OSError as exc:
+                observed_socket = f"{type(exc).__name__}: {exc}"
+            raise RuntimeError(
+                "WAL anchor broker did not reach verified socket readiness: "
+                f"active={active!r} dir={observed_dir!r} "
+                f"socket={observed_socket!r} journal={journal!r}"
+            )
         anchor_runtime_identity = (
             anchor_runtime_st.st_dev, anchor_runtime_st.st_ino,
             anchor_runtime_st.st_uid, anchor_runtime_st.st_gid,
