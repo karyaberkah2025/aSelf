@@ -11,7 +11,7 @@ from sandbox.tcb_state_wal import JournalIntegrityError, StopRecoveryJournal
 _JOB_PATH_RE = re.compile(r"/org/freedesktop/systemd1/job/([1-9][0-9]*)\Z", re.ASCII)
 _SERVICE_IFACE = "org.freedesktop.systemd1.Service"
 
-_INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}\\Z", re.ASCII)
+_INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
 
 
 def _normalize_invocation_id(value: object) -> str | None:
