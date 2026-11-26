@@ -185,6 +185,7 @@ class RunEnvelopeIdentity:
         if (
             type(self.invocation_id) is not str
             or _INVOCATION_ID_RE.fullmatch(self.invocation_id) is None
+            or self.invocation_id == "0" * 32
         ):
             raise ValueError("systemd invocation_id is malformed")
         if type(self.control_group) is not str or not self.control_group.startswith("/"):
