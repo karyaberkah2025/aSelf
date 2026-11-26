@@ -332,6 +332,19 @@ class StopRecoveryJournal:
                 "root_dev", "root_ino", "parent_dev", "parent_ino",
                 "job_path", "oom_kill_count",
             }
+            has_explicit_oom_state = "oom_evidence_status" in body
+            if has_explicit_oom_state:
+                common.add("oom_evidence_status")
+            oom_count = body.get("oom_kill_count")
+            oom_status = body.get(
+                "oom_evidence_status",
+                "OBSERVED" if cls._nonnegative_int(oom_count) else "UNKNOWN",
+            )
+            oom_pair_valid = (
+                oom_status == "OBSERVED" and cls._nonnegative_int(oom_count)
+            ) or (
+                oom_status == "UNKNOWN" and oom_count is None
+            )
             if (
                 type(mode) is not str
                 or not cls._nonnegative_int(body.get("root_dev"))
@@ -339,9 +352,9 @@ class StopRecoveryJournal:
                 or not cls._nonnegative_int(body.get("parent_dev"))
                 or not cls._nonnegative_int(body.get("parent_ino"))
                 or not cls._job_path(body.get("job_path"))
-                or not cls._nonnegative_int(body.get("oom_kill_count"))
+                or not oom_pair_valid
             ):
-                raise JournalIntegrityError("CLEANUP_VERIFIED identity/counter fields are malformed")
+                raise JournalIntegrityError("CLEANUP_VERIFIED identity/OOM evidence fields are malformed")
             if mode in {"DIRECT", "DIRECT_GC_RECOVERY"}:
                 expected = common | {
                     "mode", "cgroup_state", "path_state", "populated",
@@ -349,6 +362,7 @@ class StopRecoveryJournal:
                 }
                 if (
                     set(body) != expected
+                    or oom_status != "OBSERVED"
                     or body.get("cgroup_state") != "empty"
                     or body.get("path_state") not in {"same", "absent"}
                     or type(body.get("populated")) is not int

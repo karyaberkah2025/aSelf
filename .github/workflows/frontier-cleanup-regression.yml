@@ -234,7 +234,7 @@ jobs:
           mkdir -p artifacts evidence
           python_bin="$(command -v python)"
           sudo -E "${python_bin}" -B ci/tcb_runtime_deployment_probe.py 2>&1 | tee artifacts/tcb-runtime-deployment.log
-          grep -F '"status": "PASS"' evidence/github_actions_tcb_runtime_deployment.json
+          grep -E '"status": "PASS(_QUARANTINED)?"' evidence/github_actions_tcb_runtime_deployment.json
 
       - name: Compile Python source and embedded test helpers
         run: python -m compileall -q -f ci sandbox tests

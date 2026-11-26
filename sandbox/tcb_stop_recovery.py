@@ -423,10 +423,27 @@ class StopRecoveryCoordinator:
                             "anchored cleanup does not prove direct emptiness or prior Unit GC"
                         )
                     persisted_oom = cleanup.get("oom_kill_count")
-                    if type(persisted_oom) is not int or persisted_oom < 0:
-                        raise StopRecoveryBlocked("anchored cleanup omitted its OOM counter")
+                    persisted_oom_status = cleanup.get(
+                        "oom_evidence_status",
+                        "OBSERVED" if type(persisted_oom) is int and persisted_oom >= 0 else "UNKNOWN",
+                    )
+                    if direct_cleanup and (
+                        persisted_oom_status != "OBSERVED"
+                        or type(persisted_oom) is not int
+                        or persisted_oom < 0
+                    ):
+                        raise StopRecoveryBlocked(
+                            "direct-empty cleanup requires a readable final OOM counter"
+                        )
+                    if not (
+                        persisted_oom_status == "OBSERVED"
+                        and type(persisted_oom) is int and persisted_oom >= 0
+                        or persisted_oom_status == "UNKNOWN" and persisted_oom is None
+                    ):
+                        raise StopRecoveryBlocked("anchored cleanup OOM state is malformed")
                     snapshot = dict(snapshot)
                     snapshot["oom_kill_count"] = persisted_oom
+                    snapshot["oom_evidence_status"] = persisted_oom_status
                     if entries[-1].event != "UNIT_GC_VERIFIED":
                         head = self.journal.append(
                             "UNIT_GC_VERIFIED",
@@ -586,6 +603,7 @@ class StopRecoveryCoordinator:
                                 "parent_ino": self.identity.parent_ino,
                                 "job_path": job["job_path"],
                                 "oom_kill_count": oom_count,
+                                "oom_evidence_status": "OBSERVED",
                             },
                         )
                     return StopRecoveryResult(
@@ -594,10 +612,11 @@ class StopRecoveryCoordinator:
                     )
                 if dead_gc_candidate:
                     oom_count = snapshot.get("oom_kill_count")
-                    if type(oom_count) is not int or oom_count < 0:
-                        raise StopRecoveryBlocked(
-                            "Unit-GC cleanup proof omitted a valid pinned OOM counter"
-                        )
+                    oom_evidence_status = (
+                        "OBSERVED"
+                        if type(oom_count) is int and oom_count >= 0
+                        else "UNKNOWN"
+                    )
                     pin.close()
                     pin = None
                     try:
@@ -624,9 +643,20 @@ class StopRecoveryCoordinator:
                                 "parent_ino": self.identity.parent_ino,
                                 "job_path": job["job_path"],
                                 "oom_kill_count": oom_count,
+                                "oom_evidence_status": oom_evidence_status,
                             },
                         )
                         head, entries = self.journal.verify()
+                    else:
+                        cleanup_entry = next(
+                            entry for entry in reversed(entries)
+                            if entry.event == "CLEANUP_VERIFIED"
+                        )
+                        oom_count = cleanup_entry.body.get("oom_kill_count")
+                        oom_evidence_status = cleanup_entry.body.get(
+                            "oom_evidence_status",
+                            "OBSERVED" if type(oom_count) is int and oom_count >= 0 else "UNKNOWN",
+                        )
                     if entries[-1].event != "UNIT_GC_VERIFIED":
                         head = self.journal.append(
                             "UNIT_GC_VERIFIED",
@@ -636,6 +666,9 @@ class StopRecoveryCoordinator:
                                 "job_path": job["job_path"],
                             },
                         )
+                    snapshot = dict(snapshot)
+                    snapshot["oom_kill_count"] = oom_count
+                    snapshot["oom_evidence_status"] = oom_evidence_status
                     return StopRecoveryResult(
                         "VERIFIED_GC", "done", after, snapshot,
                         head.sequence, head.digest, None,

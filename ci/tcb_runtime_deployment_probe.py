@@ -404,8 +404,15 @@ def _termination_mode_is_closed(observation: dict) -> bool:
         and observation.get("n_restarts") == 0
         and isinstance(observation.get("unit_result"), str)
         and bool(observation.get("unit_result"))
-        and type(observation.get("oom_kill_count")) is int
-        and observation.get("oom_kill_count") >= 0
+        and (
+            type(observation.get("oom_kill_count")) is int
+            and observation.get("oom_kill_count") >= 0
+            or (
+                observation.get("termination_mode") == "VERIFIED_GC"
+                and observation.get("oom_evidence_status") == "UNKNOWN"
+                and observation.get("oom_kill_count") is None
+            )
+        )
         and isinstance(observation.get("unit_name"), str)
         and re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\.service", observation.get("unit_name", "")) is not None
         and observation.get("control_group") == "/system.slice/" + observation.get("unit_name", "")
@@ -622,8 +629,25 @@ try:
         "restart_prelaunch_verified": post_restart_prelaunch.get("verified") is True,
     }}
     Path({str(final_path)!r}).write_text(json.dumps(result, sort_keys=True), encoding="utf-8")
-    if verdict.get("status") != "VERIFIED" or verdict.get("code") != "RUN_ENVELOPE_CLOSED":
-        raise RuntimeError("TCB did not close the run envelope: " + repr(verdict))
+    quarantined_gc = (
+        verdict.get("status") == "QUARANTINED"
+        and verdict.get("code") == "ERR_OOM_EVIDENCE_UNKNOWN"
+        and observation.get("oom_evidence_status") == "UNKNOWN"
+        and observation.get("oom_kill_count") is None
+        and observation.get("termination_mode") == "VERIFIED_GC"
+        and observation.get("unit_gc_verified") is True
+        and observation.get("stop_wal_verified") is True
+        and observation.get("cgroup_snapshot_verified") is True
+        and observation.get("confinement_policy_preserved") is True
+    )
+    verified = (
+        verdict.get("status") == "VERIFIED"
+        and verdict.get("code") == "RUN_ENVELOPE_CLOSED"
+    )
+    if not (verified or quarantined_gc):
+        raise RuntimeError("TCB returned neither VERIFIED nor the narrowly allowed OOM quarantine: " + repr(verdict))
+    if quarantined_gc and final.get("ok") is True:
+        raise RuntimeError("TCB must not mark an OOM-unknown artifact as trusted/ok")
     for required in (
         "process_enumeration_complete", "process_set_empty",
         "resource_policy_verified", "confinement_policy_preserved",
@@ -632,15 +656,28 @@ try:
     ):
         if observation.get(required) is not True:
             raise RuntimeError(f"TCB final observation is not closed for {{required}}: " + repr(observation))
-    if (
-        observation.get("systemd_job_result") != "done"
-        or observation.get("cgroup_fd_state") != "empty"
-        or observation.get("cgroup_procs_empty") is not True
-        or observation.get("pids_current") != 0
-        or observation.get("cgroup_path_state") not in ("same_ino", "absent")
-        or observation.get("unit_loaded") is not True
-    ):
-        raise RuntimeError("TCB final observation lacks direct pinned-cgroup proof: " + repr(observation))
+    direct_proof = (
+        observation.get("systemd_job_result") == "done"
+        and observation.get("cgroup_fd_state") == "empty"
+        and observation.get("cgroup_procs_empty") is True
+        and observation.get("pids_current") == 0
+        and observation.get("cgroup_path_state") in ("same_ino", "absent")
+        and observation.get("unit_loaded") is True
+    )
+    gc_cleanup_proof = (
+        observation.get("systemd_job_result") == "done"
+        and observation.get("termination_mode") == "VERIFIED_GC"
+        and observation.get("unit_gc_verified") is True
+        and observation.get("cgroup_root_removed") is True
+        and observation.get("cgroup_path_state") == "absent"
+        and observation.get("unit_loaded") is False
+        and observation.get("stop_wal_verified") is True
+        and observation.get("oom_evidence_status") == "UNKNOWN"
+        and observation.get("oom_kill_count") is None
+        and verdict.get("status") == "QUARANTINED"
+    )
+    if not (direct_proof or gc_cleanup_proof):
+        raise RuntimeError("TCB final observation lacks direct cleanup or exact Unit-GC proof: " + repr(observation))
 except BaseException as primary_error:
     if not run_closed:
         try:
@@ -1179,8 +1216,17 @@ def main():
             str(socket_path),
         ], check=False, timeout=8)
         evidence["rt65_worker_tcb_socket_access"] = {
+            "command": "runuser -u frontier-worker -- python -c socket.connect(TCB_SOCKET)",
+            "uid": worker.pw_uid,
+            "gid": worker.pw_gid,
+            "socket_path": str(socket_path),
             "returncode": worker_socket_probe.returncode,
+            "stdout": worker_socket_probe.stdout[-500:],
             "stderr": worker_socket_probe.stderr[-500:],
+            "meaning": (
+                "EACCES_DENIED" if worker_socket_probe.returncode == 0
+                else "UNEXPECTED_CONNECT_OR_ERRNO"
+            ),
         }
         if worker_socket_probe.returncode != 0:
             raise RuntimeError("untrusted worker could access or unexpectedly fail on TCB socket: "
@@ -1396,11 +1442,18 @@ def main():
         }
         evidence["final_observation"] = final.get("observation", {})
         evidence["final_verdict"] = final.get("verdict", {})
-        if final.get("ok") is not True or final.get("attestation_bundle_present") is not True:
-            raise RuntimeError("TCB did not return a signed finalization bundle")
         verdict = final.get("verdict", {})
-        if verdict.get("status") != "VERIFIED" or verdict.get("code") != "RUN_ENVELOPE_CLOSED":
-            raise RuntimeError("TCB attestation verdict is not VERIFIED: " + repr(verdict))
+        quarantined_gc = (
+            verdict.get("status") == "QUARANTINED"
+            and verdict.get("code") == "ERR_OOM_EVIDENCE_UNKNOWN"
+        )
+        if (final.get("ok") is not True and not quarantined_gc) or final.get("attestation_bundle_present") is not True:
+            raise RuntimeError("TCB did not return a signed finalization/explicit quarantine result")
+        if not (
+            verdict.get("status") == "VERIFIED" and verdict.get("code") == "RUN_ENVELOPE_CLOSED"
+            or quarantined_gc
+        ):
+            raise RuntimeError("TCB attestation verdict is neither VERIFIED nor explicit OOM quarantine: " + repr(verdict))
         observation = final.get("observation", {})
         if not _termination_mode_is_closed(observation):
             raise RuntimeError(
@@ -1415,7 +1468,7 @@ def main():
             raise RuntimeError("TCB did not authenticate persisted enrollment evidence")
         if final.get("restart_prelaunch_verified") is not True:
             raise RuntimeError("original backend capability was not restored after daemon restart")
-        evidence["status"] = "PASS"
+        evidence["status"] = "PASS_QUARANTINED" if quarantined_gc else "PASS"
     finally:
         active_exception = sys.exc_info()[0] is not None
         cleanup_errors: list[str] = []

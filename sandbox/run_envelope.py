@@ -282,6 +282,7 @@ class RunEnvelopeObservation:
     n_restarts: int | None = None
     unit_result: str = ""
     oom_kill_count: int | None = None
+    oom_evidence_status: str = "OBSERVED"
     finalizer_kill_attributed: bool = False
     control_group_current: str = ""
     stop_wal_verified: bool = False
@@ -476,12 +477,45 @@ def evaluate_run_envelope(
         "restart_disabled": observation.restart_policy == "no",
         "restart_count_zero": observation.n_restarts == 0,
         "unit_result_recorded": bool(observation.unit_result),
+        "oom_evidence_status_valid": observation.oom_evidence_status in {"OBSERVED", "UNKNOWN"},
         "oom_attribution_recorded": (
-            type(observation.oom_kill_count) is int and observation.oom_kill_count >= 0
+            observation.oom_evidence_status == "OBSERVED"
+            and type(observation.oom_kill_count) is int
+            and observation.oom_kill_count >= 0
+        ),
+        "oom_counter_zero": (
+            observation.oom_evidence_status == "OBSERVED"
+            and type(observation.oom_kill_count) is int
+            and observation.oom_kill_count == 0
         ),
     }
     failed = tuple(name for name, passed in checks.items() if passed is not True)
     if failed:
+        non_oom_failures = tuple(
+            name for name in failed
+            if name not in {"oom_attribution_recorded", "oom_counter_zero"}
+        )
+        if (
+            not non_oom_failures
+            and observation.oom_evidence_status == "UNKNOWN"
+            and observation.oom_kill_count is None
+        ):
+            return RunEnvelopeVerdict(
+                "QUARANTINED",
+                "ERR_OOM_EVIDENCE_UNKNOWN",
+                ("cleanup is proven, but final OOM evidence was lost after Unit-GC; artifact is not trusted",),
+            )
+        if (
+            not non_oom_failures
+            and observation.oom_evidence_status == "OBSERVED"
+            and type(observation.oom_kill_count) is int
+            and observation.oom_kill_count > 0
+        ):
+            return RunEnvelopeVerdict(
+                "UNTRUSTED",
+                "ERR_OOM_OBSERVED",
+                ("one or more OOM kills were observed; artifact is not trusted",),
+            )
         return RunEnvelopeVerdict(
             "INCOMPLETE",
             "ERR_RUN_ENVELOPE_NOT_CLOSED",

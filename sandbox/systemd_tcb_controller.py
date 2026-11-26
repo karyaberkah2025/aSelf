@@ -2447,11 +2447,22 @@ class SystemdTcbController:
         invocation_current = str(post_properties.get("InvocationID") or "")
         control_group_current = str(post_properties.get("ControlGroup") or "")
         oom_kill_count = snapshot.get("oom_kill_count")
+        cleanup_oom_body = dict(cleanup_entries[-1].body) if cleanup_entries else {}
         if type(oom_kill_count) is not int or oom_kill_count < 0:
-            cleanup_oom = cleanup_entries[-1].body.get("oom_kill_count") if cleanup_entries else None
+            cleanup_oom = cleanup_oom_body.get("oom_kill_count")
             oom_kill_count = (
                 cleanup_oom if type(cleanup_oom) is int and cleanup_oom >= 0 else None
             )
+        oom_evidence_status = snapshot.get("oom_evidence_status")
+        if oom_evidence_status not in {"OBSERVED", "UNKNOWN"}:
+            oom_evidence_status = cleanup_oom_body.get("oom_evidence_status")
+        if oom_evidence_status not in {"OBSERVED", "UNKNOWN"}:
+            oom_evidence_status = (
+                "OBSERVED" if type(oom_kill_count) is int and oom_kill_count >= 0
+                else "UNKNOWN"
+            )
+        if oom_evidence_status == "UNKNOWN":
+            oom_kill_count = None
 
         inactive = post_properties.get("ActiveState") == "inactive"
         dead = post_properties.get("SubState") == "dead"
@@ -2483,7 +2494,6 @@ class SystemdTcbController:
             restart_policy == "no",
             n_restarts == 0,
             bool(unit_result),
-            type(oom_kill_count) is int and oom_kill_count >= 0,
             stop_wal_verified is True,
             cgroup_snapshot_verified is True,
         ))
@@ -2523,6 +2533,7 @@ class SystemdTcbController:
             n_restarts=n_restarts,
             unit_result=unit_result,
             oom_kill_count=oom_kill_count if type(oom_kill_count) is int else None,
+            oom_evidence_status=oom_evidence_status,
             finalizer_kill_attributed=handle.finalizer_kill_attributed,
             subtree_kill_requested=stop_job_done,
             cgroup_root_removed=removed,

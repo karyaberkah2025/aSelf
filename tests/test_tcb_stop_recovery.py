@@ -151,7 +151,7 @@ def setup(tmp_path, *, pin=None, cgroup=None, path_state="same", loaded=True):
         unit_pin_factory=lambda *_args, **_kwargs: pin,
         cgroup_reader=lambda: snapshot,
         path_reader=lambda: path_state,
-        unit_is_loaded=lambda _unit: not loaded,
+        unit_is_loaded=lambda _unit: loaded,
         pre_stop_provenance={
             "run_start_intent": start_body,
             "start_intent_sha256": "f" * 64,
@@ -454,3 +454,26 @@ def test_blocked_stop_returns_the_live_unit_pin_to_its_controller(tmp_path):
     assert captured.value.unit_pin is pin
     assert pin.closed is False
     pin.close()
+
+
+def test_unit_gc_cleanup_records_unknown_oom_without_forging_zero(tmp_path):
+    identity, journal, _pin, coordinator = setup(
+        tmp_path,
+        cgroup={
+            "state": "dead", "populated": None, "procs_empty": None,
+            "pids_current": None, "oom_kill_count": None,
+            "root_dev": 11, "root_ino": 22,
+            "parent_dev": 33, "parent_ino": 44,
+        },
+        path_state="absent",
+        loaded=False,
+    )
+    result = coordinator.execute()
+    assert result.mode == "VERIFIED_GC"
+    assert result.cgroup_snapshot["oom_kill_count"] is None
+    assert result.cgroup_snapshot["oom_evidence_status"] == "UNKNOWN"
+    entries = journal.verify()[1]
+    cleanup = next(entry for entry in entries if entry.event == "CLEANUP_VERIFIED")
+    assert cleanup.body["oom_kill_count"] is None
+    assert cleanup.body["oom_evidence_status"] == "UNKNOWN"
+    assert entries[-1].event == "UNIT_GC_VERIFIED"
