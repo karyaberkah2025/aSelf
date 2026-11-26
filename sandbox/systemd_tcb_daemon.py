@@ -217,7 +217,8 @@ class SystemdTcbDaemon:
             raise ValueError("max_request_bytes must be an exact integer in [1, 65536]")
         self.max_request_bytes = max_request_bytes
         self._operation_capabilities: dict[str, dict] = {}
-        self.socket_path = Path(config.get("socket_path", "/run/frontier-tcb/control.sock"))        anchor_socket = config.get("wal_anchor_socket")
+        self.socket_path = Path(config.get("socket_path", "/run/frontier-tcb/control.sock"))
+        anchor_socket = config.get("wal_anchor_socket")
         if type(anchor_socket) is not str or not anchor_socket.startswith("/"):
             raise ValueError("wal_anchor_socket must be configured as an absolute root-broker socket path")
         self.wal_anchor = SocketMonotonicAnchor(anchor_socket)
