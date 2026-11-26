@@ -484,6 +484,19 @@ def evaluate_run_envelope(
     }
     failed = tuple(name for name, passed in checks.items() if passed is not True)
     if failed:
+        if (
+            failed == ("oom_kill_zero",)
+            and verified_gc
+            and observation.oom_kill_count is None
+        ):
+            return RunEnvelopeVerdict(
+                "QUARANTINED",
+                "ERR_OOM_EVIDENCE_UNKNOWN",
+                (
+                    "cleanup is proven, but Unit-GC removed the final OOM evidence; "
+                    "artifact must not be admitted as trusted",
+                ),
+            )
         return RunEnvelopeVerdict(
             "INCOMPLETE",
             "ERR_RUN_ENVELOPE_NOT_CLOSED",

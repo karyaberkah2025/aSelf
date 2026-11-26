@@ -365,7 +365,8 @@ def test_missing_oom_counter_blocks_cleanup_and_preserves_unit_pin(tmp_path):
     assert "CLEANUP_VERIFIED" not in events
 
 
-def test_unit_gc_recovery_requires_saved_stop_and_poststop_wal(tmp_path):
+@pytest.mark.parametrize("legacy_oom_count", [None, 0])
+def test_unit_gc_recovery_requires_saved_stop_and_poststop_wal(tmp_path, legacy_oom_count):
     identity, journal, pin, _coordinator = setup(
         tmp_path,
         cgroup={
@@ -429,7 +430,7 @@ def test_unit_gc_recovery_requires_saved_stop_and_poststop_wal(tmp_path):
         "parent_dev": identity.parent_dev,
         "parent_ino": identity.parent_ino,
         "job_path": job["job_path"],
-        "oom_kill_count": 0,
+        "oom_kill_count": legacy_oom_count,
     })
 
     def must_not_create_pin(*_args, **_kwargs):
@@ -458,6 +459,7 @@ def test_unit_gc_recovery_requires_saved_stop_and_poststop_wal(tmp_path):
     result = coordinator.execute()
     assert result.mode == "VERIFIED_GC"
     assert result.unit_pin is None
+    assert result.cgroup_snapshot["oom_kill_count"] is None
     assert journal.verify()[1][-1].event == "UNIT_GC_VERIFIED"
 
 

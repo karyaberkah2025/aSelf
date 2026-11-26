@@ -435,11 +435,18 @@ class StopRecoveryCoordinator:
                         raise StopRecoveryBlocked(
                             "anchored cleanup does not prove direct emptiness or prior Unit GC"
                         )
-                    persisted_oom = cleanup.get("oom_kill_count")
-                    if type(persisted_oom) is not int or persisted_oom < 0:
-                        raise StopRecoveryBlocked("anchored cleanup omitted its OOM counter")
                     snapshot = dict(snapshot)
-                    snapshot["oom_kill_count"] = persisted_oom
+                    if direct_cleanup:
+                        persisted_oom = cleanup.get("oom_kill_count")
+                        if type(persisted_oom) is not int or persisted_oom < 0:
+                            raise StopRecoveryBlocked(
+                                "anchored direct-empty cleanup omitted its OOM counter"
+                            )
+                        snapshot["oom_kill_count"] = persisted_oom
+                    else:
+                        # Unit-GC destroys the ability to prove that a prior
+                        # pinned counter was the final cgroup counter.
+                        snapshot["oom_kill_count"] = None
                     if entries[-1].event != "UNIT_GC_VERIFIED":
                         head = self.journal.append(
                             "UNIT_GC_VERIFIED",
@@ -606,11 +613,11 @@ class StopRecoveryCoordinator:
                         head.sequence, head.digest, n_restarts, pin,
                     )
                 if dead_gc_candidate:
-                    oom_count = snapshot.get("oom_kill_count")
-                    if type(oom_count) is not int or oom_count < 0:
-                        raise StopRecoveryBlocked(
-                            "Unit-GC cleanup proof omitted a valid pinned OOM counter"
-                        )
+                    # A counter sampled before Unit-GC is not a final OOM
+                    # snapshot. Cleanup can proceed, but trust remains unknown.
+                    oom_count = None
+                    snapshot = dict(snapshot)
+                    snapshot["oom_kill_count"] = None
                     pin.close()
                     pin = None
                     try:
@@ -636,7 +643,7 @@ class StopRecoveryCoordinator:
                                 "parent_dev": self.identity.parent_dev,
                                 "parent_ino": self.identity.parent_ino,
                                 "job_path": job["job_path"],
-                                "oom_kill_count": oom_count,
+                                "oom_kill_count": None,
                             },
                         )
                         head, entries = self.journal.verify()
@@ -649,6 +656,7 @@ class StopRecoveryCoordinator:
                                 "job_path": job["job_path"],
                             },
                         )
+                    snapshot["oom_kill_count"] = None
                     return StopRecoveryResult(
                         "VERIFIED_GC", "done", after, snapshot,
                         head.sequence, head.digest, None,

@@ -340,7 +340,15 @@ class StopRecoveryJournal:
                 or not cls._nonnegative_int(body.get("parent_dev"))
                 or not cls._nonnegative_int(body.get("parent_ino"))
                 or not cls._job_path(body.get("job_path"))
-                or not cls._nonnegative_int(body.get("oom_kill_count"))
+                or (
+                    mode in {"DIRECT", "DIRECT_GC_RECOVERY"}
+                    and not cls._nonnegative_int(body.get("oom_kill_count"))
+                )
+                or (
+                    mode == "VERIFIED_GC"
+                    and body.get("oom_kill_count") is not None
+                    and not cls._nonnegative_int(body.get("oom_kill_count"))
+                )
             ):
                 raise JournalIntegrityError("CLEANUP_VERIFIED identity/counter fields are malformed")
             if mode in {"DIRECT", "DIRECT_GC_RECOVERY"}:
@@ -604,6 +612,7 @@ class StopRecoveryJournal:
                 or cleanup.get("parent_ino") != stop.get("parent_ino")
                 or (
                     type(stop.get("oom_kill_count_before")) is int
+                    and cleanup.get("oom_kill_count") is not None
                     and cleanup.get("oom_kill_count") < stop["oom_kill_count_before"]
                 )
             ):

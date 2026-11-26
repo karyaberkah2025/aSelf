@@ -2455,7 +2455,11 @@ class SystemdTcbController:
         invocation_current = str(post_properties.get("InvocationID") or "")
         control_group_current = str(post_properties.get("ControlGroup") or "")
         oom_kill_count = snapshot.get("oom_kill_count")
-        if type(oom_kill_count) is not int or oom_kill_count < 0:
+        if termination_mode == "VERIFIED_GC":
+            # A legacy WAL integer can predate Unit-GC and is not a final
+            # cgroup OOM snapshot. Never promote it into trust evidence.
+            oom_kill_count = None
+        elif type(oom_kill_count) is not int or oom_kill_count < 0:
             cleanup_oom = cleanup_entries[-1].body.get("oom_kill_count") if cleanup_entries else None
             oom_kill_count = (
                 cleanup_oom if type(cleanup_oom) is int and cleanup_oom >= 0 else None
@@ -2491,7 +2495,6 @@ class SystemdTcbController:
             restart_policy == "no",
             n_restarts == 0,
             unit_result == "success",
-            type(oom_kill_count) is int and oom_kill_count == 0,
             handle.finalizer_kill_attributed is False,
             stop_wal_verified is True,
             cgroup_snapshot_verified is True,

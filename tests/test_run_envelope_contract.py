@@ -94,6 +94,21 @@ def observation(item: RunEnvelopeIdentity) -> RunEnvelopeObservation:
     )
 
 
+def test_unit_gc_without_final_oom_evidence_is_quarantined():
+    item = identity()
+    seen = replace(
+        observation(item),
+        termination_mode="VERIFIED_GC",
+        unit_gc_verified=True,
+        populated=None,
+        oom_kill_count=None,
+    )
+    verdict = evaluate_run_envelope(item, seen)
+    assert verdict.status == "QUARANTINED"
+    assert verdict.code == "ERR_OOM_EVIDENCE_UNKNOWN"
+    assert not verdict.verified
+
+
 def test_run_envelope_requires_full_identity_and_independent_closure():
     item = identity()
     item.validate()
