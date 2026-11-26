@@ -490,38 +490,30 @@ def test_tcb_operation_capability_is_rejected_after_owner_process_exit():
         daemon._revoke_operation_capabilities("run-" + "b" * 24)
 
 
-@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
-def test_recovered_operation_capabilities_rebind_to_same_live_owner():
+def test_recovered_operation_capabilities_remain_pending_without_authenticated_reconnect():
     from types import SimpleNamespace
-    import hashlib
 
     daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
         systemd_tcb_daemon.SystemdTcbDaemon
     )
     daemon._operation_capabilities = {}
     pid = os.getpid()
-    start_time = daemon._process_start_time(pid)
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
     run_id = "run-" + "7" * 24
     peer = (pid, os.getuid(), os.getgid())
-    tokens = {
-        "verify_prelaunch": "1" * 64,
-        "finalize": "2" * 64,
-        "abort": "3" * 64,
-    }
-    hashes = {
-        name: hashlib.sha256(token.encode("ascii")).hexdigest()
-        for name, token in tokens.items()
-    }
     identity = SimpleNamespace(
         run_id=run_id,
         backend_pid=pid,
         backend_uid=peer[1],
         backend_gid=peer[2],
-        backend_start_time=start_time,
+        backend_start_time=daemon._process_start_time(pid),
         backend_boot_id=boot_id,
     )
-    handle = SimpleNamespace(identity=identity, operation_capability_hashes=hashes)
+    handle = SimpleNamespace(identity=identity, operation_capability_hashes={
+        "verify_prelaunch": "1" * 64,
+        "finalize": "2" * 64,
+        "abort": "3" * 64,
+    })
     daemon.controller = SimpleNamespace(
         _runs={run_id: handle},
         _current_boot_id=lambda: boot_id,
@@ -530,14 +522,11 @@ def test_recovered_operation_capabilities_rebind_to_same_live_owner():
 
     daemon._restore_recovered_operation_capabilities()
 
-    assert daemon.startup_recovery[0]["status"] == "ADOPTED_LIVE_OWNER"
-    assert daemon._authorize_run_operation(
-        peer, run_id, "finalize", {"capability": tokens["finalize"]}
-    )
+    assert daemon.startup_recovery[0]["status"] == "CAPABILITY_REBIND_PENDING"
+    assert run_id not in daemon._operation_capabilities
     assert not daemon._authorize_run_operation(
-        peer, run_id, "abort", {"capability": tokens["finalize"]}
+        peer, run_id, "finalize", {"capability": "2" * 64}
     )
-    daemon._revoke_operation_capabilities(run_id)
 
 
 def test_recovered_capability_rebind_rejects_different_boot_epoch():
@@ -602,42 +591,23 @@ def test_remote_tcb_run_never_renders_operation_secrets_in_repr():
 
 
 
-@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
-def test_recovered_owner_pidfd_fdinfo_mismatch_fails_closed_and_closes_fd(
-    monkeypatch,
-):
+def test_recovered_peer_pidfd_never_reopens_saved_pid(monkeypatch):
     from types import SimpleNamespace
 
     daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
         systemd_tcb_daemon.SystemdTcbDaemon
     )
-    pid = os.getpid()
-    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
-    daemon.controller = SimpleNamespace(_current_boot_id=lambda: boot_id)
-    identity = SimpleNamespace(
-        backend_pid=pid,
-        backend_start_time=daemon._process_start_time(pid),
-        backend_boot_id=boot_id,
-        backend_uid=os.getuid(),
-        backend_gid=os.getgid(),
-    )
-    original_read_text = Path.read_text
-    observed_pidfd = []
+    identity = SimpleNamespace(backend_pid=os.getpid())
+    calls = []
 
-    def read_text(path, *args, **kwargs):
-        path_text = str(path)
-        if path_text.startswith("/proc/self/fdinfo/"):
-            observed_pidfd.append(int(path_text.rsplit("/", 1)[1]))
-            return f"pos:\t0\nflags:\t02000002\nPid:\t{pid + 1}\n"
-        return original_read_text(path, *args, **kwargs)
+    def forbidden(pid, flags=0):
+        calls.append((pid, flags))
+        raise AssertionError("pidfd_open(saved_pid) must never be used for recovery")
 
-    monkeypatch.setattr(Path, "read_text", read_text)
-    with pytest.raises(RuntimeError, match="fdinfo"):
+    monkeypatch.setattr(os, "pidfd_open", forbidden)
+    with pytest.raises(RuntimeError, match="authenticated reconnect"):
         daemon._pin_recovered_peer_pidfd(identity)
-    assert len(observed_pidfd) == 1
-    with pytest.raises(OSError) as exc_info:
-        os.fstat(observed_pidfd[0])
-    assert exc_info.value.errno == errno.EBADF
+    assert calls == []
 
 
 def test_tcb_peer_identity_is_pinned_to_noninheritable_pidfd():
@@ -652,7 +622,7 @@ def test_tcb_peer_identity_is_pinned_to_noninheritable_pidfd():
         assert start_time == daemon._process_start_time(peer[0])
         assert daemon._pidfd_alive(pidfd)
         assert os.get_inheritable(pidfd) is False
-        assert source in {"SO_PEERPIDFD", "PIDFD_OPEN_STARTTIME_BRACKET"}
+        assert source == "SO_PEERPIDFD"
     finally:
         if pidfd >= 0:
             os.close(pidfd)

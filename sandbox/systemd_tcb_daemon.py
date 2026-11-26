@@ -26,7 +26,7 @@ from sandbox.fd_hygiene import close_fds, cmsg_cloexec_flag, extract_scm_rights_
 
 _UCRED = struct.Struct("3i")
 _MAX_RIGHTS_FDS = 8
-_SO_PEERPIDFD = 77  # Linux UAPI; use pidfd_open fallback only when unavailable.
+_SO_PEERPIDFD = 77  # Linux UAPI; mandatory for initial peer identity binding.
 _TCB_OPERATIONS = ("verify_prelaunch", "finalize", "abort")
 
 
@@ -292,32 +292,22 @@ class SystemdTcbDaemon:
         conn: socket.socket,
         peer_credentials: tuple[int, int, int],
     ) -> tuple[int, str, str]:
-        """Pin the SO_PEERCRED process; prefer SO_PEERPIDFD and verify starttime."""
+        """Require the kernel-atomic peer pidfd; never reconstruct identity from a PID."""
         pid, _uid, _gid = peer_credentials
         before = self._process_start_time(pid)
-        pidfd = -1
-        source = ""
         try:
             raw = conn.getsockopt(
                 socket.SOL_SOCKET, _SO_PEERPIDFD, struct.calcsize("i")
             )
-            if len(raw) != struct.calcsize("i"):
-                raise OSError(errno.EPROTO, "SO_PEERPIDFD returned an invalid descriptor")
-            pidfd = struct.unpack("i", raw)[0]
-            if pidfd < 0:
-                raise OSError(errno.EBADF, "SO_PEERPIDFD returned a negative descriptor")
-            source = "SO_PEERPIDFD"
         except OSError as exc:
-            if exc.errno not in {
-                errno.ENOPROTOOPT, errno.EINVAL, errno.EOPNOTSUPP,
-                getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
-            }:
-                raise
-            opener = getattr(os, "pidfd_open", None)
-            if opener is None:
-                raise RuntimeError("kernel/Python does not provide pidfd_open") from exc
-            pidfd = opener(pid, 0)
-            source = "PIDFD_OPEN_STARTTIME_BRACKET"
+            raise RuntimeError(
+                "SO_PEERPIDFD is mandatory; this kernel/socket cannot safely authenticate TCB peers"
+            ) from exc
+        if len(raw) != struct.calcsize("i"):
+            raise RuntimeError("SO_PEERPIDFD returned an invalid descriptor length")
+        pidfd = struct.unpack("i", raw)[0]
+        if pidfd < 0:
+            raise RuntimeError("SO_PEERPIDFD returned a negative descriptor")
         try:
             os.set_inheritable(pidfd, False)
             if os.get_inheritable(pidfd):
@@ -329,7 +319,7 @@ class SystemdTcbDaemon:
                 raise RuntimeError("peer pidfd fdinfo does not identify SO_PEERCRED PID")
             if not self._pidfd_alive(pidfd):
                 raise RuntimeError("peer process exited while its identity was being pinned")
-            return pidfd, after, source
+            return pidfd, after, "SO_PEERPIDFD"
         except BaseException:
             os.close(pidfd)
             raise
@@ -394,49 +384,19 @@ class SystemdTcbDaemon:
             "process_start_time": process_start_time,
             "pidfd": pidfd,
             "pidfd_source": pidfd_source,
+            "pidfd_inode": os.fstat(pidfd).st_ino,
             "capability_hashes": hashes,
         }
         return dict(tokens or {})
 
     def _pin_recovered_peer_pidfd(self, identity) -> tuple[int, str]:
-        """Rebind a recovered live owner only when boot/PID/starttime all match."""
-        pid = identity.backend_pid
-        if identity.backend_boot_id != self.controller._current_boot_id():
-            raise RuntimeError("recovered backend belongs to a different boot epoch")
-        before = self._process_start_time(pid)
-        if before != identity.backend_start_time:
-            raise RuntimeError("recovered backend PID/starttime no longer matches enrollment")
-        opener = getattr(os, "pidfd_open", None)
-        if opener is None:
-            raise RuntimeError("pidfd_open is unavailable for recovered owner rebinding")
-        pidfd = opener(pid, 0)
-        try:
-            os.set_inheritable(pidfd, False)
-            after = self._process_start_time(pid)
-            if before != after or after != identity.backend_start_time:
-                raise RuntimeError("recovered backend changed while pidfd was opened")
-            if not self._pidfd_alive(pidfd):
-                raise RuntimeError("recovered backend exited during pidfd rebinding")
-            status = Path(f"/proc/{pid}/status").read_text(encoding="ascii")
-            uid_line = next(line for line in status.splitlines() if line.startswith("Uid:"))
-            gid_line = next(line for line in status.splitlines() if line.startswith("Gid:"))
-            uid_fields = [int(value, 10) for value in uid_line.split()[1:]]
-            gid_fields = [int(value, 10) for value in gid_line.split()[1:]]
-            if (
-                len(uid_fields) != 4 or len(gid_fields) != 4
-                or uid_fields[1] != identity.backend_uid
-                or gid_fields[1] != identity.backend_gid
-            ):
-                raise RuntimeError("recovered backend effective UID/GID differs from enrollment")
-            if self._pidfd_target_pid(pidfd) != str(pid):
-                raise RuntimeError("recovered pidfd fdinfo does not identify the enrolled PID")
-            return pidfd, after
-        except BaseException:
-            os.close(pidfd)
-            raise
+        """Refuse PID-based recovery: only an authenticated reconnect may rebind authority."""
+        raise RuntimeError(
+            "CAPABILITY_REBIND_PENDING: recovered owners must reconnect and present a fresh SO_PEERPIDFD"
+        )
 
     def _restore_recovered_operation_capabilities(self) -> None:
-        """Restore only hash-bound capabilities for independently adopted live owners."""
+        """Quarantine recovered capabilities until the owner authenticates a fresh reconnect."""
         live_statuses = {"ADOPTED_LIVE_OWNER", "PRESERVED_PENDING_LIVE_OWNER"}
         for item in self.startup_recovery:
             if type(item) is not dict or item.get("status") not in live_statuses:
@@ -448,27 +408,15 @@ class SystemdTcbDaemon:
                 item["reason"] = "recovery status has no identity-bearing controller handle"
                 continue
             identity = handle.identity
-            hashes = getattr(handle, "operation_capability_hashes", None)
-            pidfd = -1
-            try:
-                if type(hashes) is not dict:
-                    raise RuntimeError("durable operation capability hashes are missing")
-                pidfd, start_time = self._pin_recovered_peer_pidfd(identity)
-                self._register_operation_capabilities(
-                    run_id,
-                    (identity.backend_pid, identity.backend_uid, identity.backend_gid),
-                    pidfd,
-                    start_time,
-                    "PIDFD_OPEN_RECOVERY_STARTTIME_FDINFO",
-                    capability_hashes_hex=hashes,
-                )
-                pidfd = -1
-            except Exception as exc:
+            if identity.backend_boot_id != self.controller._current_boot_id():
                 item["status"] = "CAPABILITY_REBIND_BLOCKED"
-                item["reason"] = f"{type(exc).__name__}: {str(exc)[:200]}"
-            finally:
-                if pidfd >= 0:
-                    os.close(pidfd)
+                item["reason"] = "backend belongs to a different boot epoch"
+                continue
+            item["status"] = "CAPABILITY_REBIND_PENDING"
+            item["reason"] = (
+                "startup never calls pidfd_open(saved_pid); a fresh authenticated reconnect "
+                "with SO_PEERPIDFD and the original capability proof is required"
+            )
 
     def _revoke_operation_capabilities(self, run_id: str) -> None:
         record = self._operation_capabilities.pop(run_id, None)

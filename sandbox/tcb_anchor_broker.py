@@ -7,6 +7,7 @@ WAL head stored in this root-owned directory.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import math
@@ -24,6 +25,7 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _ZERO = "0" * 64
 _SCHEMA = "frontier-monotonic-anchor-v1"
 _MAX_PACKET = 4096
+_SO_PEERPIDFD = 77  # Linux UAPI; fail closed if the kernel does not implement it.
 
 
 class AnchorBrokerError(RuntimeError):
@@ -417,14 +419,23 @@ class AnchorBroker:
         peer_pid, peer_uid, peer_gid = struct.unpack("3i", raw)
         pidfd = -1
         try:
-            if not hasattr(os, "pidfd_open"):
-                response = {"ok": False, "error": "PIDFD_UNAVAILABLE"}
-                conn.send(_canonical(response))
-                return
             try:
-                pidfd = os.pidfd_open(peer_pid, 0)
-            except OSError:
-                conn.send(_canonical({"ok": False, "error": "PEER_PIDFD_UNAVAILABLE"}))
+                raw_pidfd = conn.getsockopt(
+                    socket.SOL_SOCKET, _SO_PEERPIDFD, struct.calcsize("i")
+                )
+                if len(raw_pidfd) != struct.calcsize("i"):
+                    raise OSError(errno.EPROTO, "SO_PEERPIDFD returned an invalid descriptor length")
+                pidfd = struct.unpack("i", raw_pidfd)[0]
+                if pidfd < 0:
+                    raise OSError(errno.EBADF, "SO_PEERPIDFD returned a negative descriptor")
+                os.set_inheritable(pidfd, False)
+            except OSError as exc:
+                response = {
+                    "ok": False,
+                    "error": "SO_PEERPIDFD_REQUIRED",
+                    "errno": exc.errno,
+                }
+                conn.send(_canonical(response))
                 return
             authorized, start_time = self._peer_is_authorized(
                 peer_pid, peer_uid, peer_gid
