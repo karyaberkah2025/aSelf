@@ -160,4 +160,9 @@ def test_ping_returns_health_only_without_recovery_or_policy_details():
     conn = _ReplySocket()
     daemon._handle_packet(conn, (1234, 61001, 61001), b'{"op":"ping"}', [])
     response = json.loads(conn.sent[0].decode("utf-8"))
-    assert response == {"ok": True, "tcb_authority_present": False}
+    assert response == {
+        "ok": True,
+        "tcb_authority_present": False,
+        "startup_recovery_complete": True,
+        "public_key_fingerprint": daemon.controller.expected_public_key_fingerprint,
+    }
