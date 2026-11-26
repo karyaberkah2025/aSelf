@@ -19,17 +19,21 @@ def _normalize_invocation_id(value: object) -> str | None:
     if type(value) is str:
         if value == "":
             return ""
-        return value if _INVOCATION_ID_RE.fullmatch(value) else None
+        if _INVOCATION_ID_RE.fullmatch(value) and value != "0" * 32:
+            return value
+        return None
     if type(value) is bytes:
         if value == b"":
             return ""
-        return value.hex() if len(value) == 16 else None
+        if len(value) == 16 and value != bytes(16):
+            return value.hex()
+        return None
     if type(value) in (list, tuple):
         if len(value) == 0:
             return ""
         if len(value) == 16 and all(
             type(item) is int and 0 <= item <= 255 for item in value
-        ):
+        ) and any(item != 0 for item in value):
             return bytes(value).hex()
     return None
 
@@ -294,6 +298,15 @@ class StopRecoveryCoordinator:
     def execute(self) -> StopRecoveryResult:
         pin = None
         try:
+            enrolled_invocation_id = getattr(self.identity, "invocation_id", None)
+            if (
+                type(enrolled_invocation_id) is not str
+                or _INVOCATION_ID_RE.fullmatch(enrolled_invocation_id) is None
+                or enrolled_invocation_id == "0" * 32
+            ):
+                raise StopRecoveryBlocked(
+                    "enrolled InvocationID is empty, null, or malformed"
+                )
             head, entries = self.journal.verify()
             if not entries or entries[0].event != "RUN_START_INTENT":
                 raise StopRecoveryBlocked("anchored RUN_START_INTENT is missing")
