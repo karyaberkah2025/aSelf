@@ -87,7 +87,7 @@ def test_backend_reopens_tcb_pinned_leaf_and_checks_all_inode_anchors(tmp_path):
 
 
 def test_backend_rejects_leaf_path_replacement_after_tcb_pin(tmp_path):
-    run, leaf = _make_remote_run(tmp_path)
+    run, leaf, source_cgroup = _make_remote_run(tmp_path)
     try:
         old_leaf = leaf.with_name("init-pinned")
         leaf.rename(old_leaf)
@@ -96,29 +96,29 @@ def test_backend_rejects_leaf_path_replacement_after_tcb_pin(tmp_path):
         procs.write_text("", encoding="ascii")
         os.chmod(procs, 0o644)
         with pytest.raises(SandboxUnavailable, match="TCB-pinned directory"):
-            _open_verified_tcb_cgroup_target(run)
+            _open_verified_tcb_cgroup_target(run, source_cgroup_path=source_cgroup)
     finally:
         run.close()
 
 
 def test_backend_rejects_non_writable_target_cgroup_procs(tmp_path):
-    run, leaf = _make_remote_run(tmp_path)
+    run, leaf, source_cgroup = _make_remote_run(tmp_path)
     try:
         os.chmod(leaf / "cgroup.procs", 0o444)
         with pytest.raises(SandboxUnavailable, match="not writable only by the trusted backend"):
-            _open_verified_tcb_cgroup_target(run)
+            _open_verified_tcb_cgroup_target(run, source_cgroup_path=source_cgroup)
     finally:
         run.close()
 
 
 def test_backend_rejects_symlink_in_cgroup_leaf_path(tmp_path):
-    run, leaf = _make_remote_run(tmp_path)
+    run, leaf, source_cgroup = _make_remote_run(tmp_path)
     try:
         old_leaf = leaf.with_name("init-real")
         leaf.rename(old_leaf)
         leaf.symlink_to(old_leaf, target_is_directory=True)
         with pytest.raises(SandboxUnavailable):
-            _open_verified_tcb_cgroup_target(run)
+            _open_verified_tcb_cgroup_target(run, source_cgroup_path=source_cgroup)
     finally:
         run.close()
 
