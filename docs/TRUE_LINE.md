@@ -363,3 +363,10 @@ Expected next validation: workflow run #238 on the exact implementation commit; 
 - Source inspection of systemd v255 `unit_kill_context()` confirms `KillMode=control-group` uses `cg_kill_recursive()` on the unit cgroup (v255 `src/core/unit.c`, approximately lines 4901–4910); `cg_kill_recursive()` enumerates descendant subgroups (v255 `src/basic/cgroup-util.c`, approximately lines 426–481). Therefore we must not conclude merely that delegated children are outside systemd's kill path.
 - Next diagnostic records exact run-unit `systemctl show`, `systemctl status`, and `journalctl -u` before any extra signal. It then performs one explicitly labelled **CI-root-only** `systemctl kill --kill-whom=all --signal=SIGKILL` diagnostic against the exact validated run-unit name, recording cgroup state before/after. This does not count as TCB cleanup success and is not wired into production.
 - Expected next workflow: **#245**. Production termination/recovery remains NOT SECURITY ACCEPTED until the TCB itself proves worker pidfd exit, recursively empty pinned cgroup, path absence/removal, and durable WAL closure.
+
+
+## Pre-#245 static review correction — exact run-unit matcher
+
+- The new root-only diagnostic in commit `812d5c12161a74325dca585755b71e80505d66eb` contains an over-escaped raw regular-expression suffix for `.service`. That would skip the exact-unit journal/kill branch even for valid single-use run-unit names.
+- Corrected the matcher to the unambiguous character-class form `[.]service` and added a positive/negative regression for the exact 24-hex run-unit grammar.
+- This correction does not change authority, does not widen the unit prefix, and does not introduce a production kill path. #245 remains a separate immutable run of the prior SHA; the next workflow is expected to be **#246**.

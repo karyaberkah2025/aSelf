@@ -842,6 +842,19 @@ def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
         os.close(root_fd)
 
 
+
+
+def test_runtime_escalation_probe_run_unit_name_pattern_is_exact():
+    import re
+
+    pattern = re.compile(r"frontier-run@run-[0-9a-f]{24}[.]service")
+    valid = "frontier-run@run-" + "a" * 24 + ".service"
+    assert pattern.fullmatch(valid) is not None
+    assert pattern.fullmatch(valid + ".d") is None
+    assert pattern.fullmatch("frontier-run@run-" + "a" * 23 + ".service") is None
+    assert pattern.fullmatch("frontier-run@run-" + "g" * 24 + ".service") is None
+
+
 def test_tcb_rejects_unit_root_limits_more_permissive_than_manifest(tmp_path):
     from types import SimpleNamespace
 

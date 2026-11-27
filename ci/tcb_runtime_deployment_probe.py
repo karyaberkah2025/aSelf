@@ -1974,7 +1974,7 @@ def main():
             if (
                 type(unit_name) is str
                 and re.fullmatch(
-                    r"frontier-run@run-[0-9a-f]{24}\\.service", unit_name
+                    r"frontier-run@run-[0-9a-f]{24}[.]service", unit_name
                 )
             ):
                 show = run([
