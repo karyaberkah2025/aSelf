@@ -504,6 +504,7 @@ def test_live_unit_pin_is_closed_once_before_confirmed_unit_gc(tmp_path):
     result = coordinator.execute()
 
     assert result.mode == "VERIFIED_GC"
+    assert result.pre_stop_n_restarts is None
     assert result.unit_pin is None
     assert result.cgroup_snapshot["oom_kill_count"] is None
     assert pin.closed is True

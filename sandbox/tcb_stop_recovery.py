@@ -60,7 +60,7 @@ class StopRecoveryResult:
     cgroup_snapshot: Mapping[str, object]
     wal_sequence: int
     wal_digest: str
-    pre_stop_n_restarts: int
+    pre_stop_n_restarts: int | None
     unit_pin: object | None
 
 
@@ -659,7 +659,7 @@ class StopRecoveryCoordinator:
                     snapshot["oom_kill_count"] = None
                     return StopRecoveryResult(
                         "VERIFIED_GC", "done", after, snapshot,
-                        head.sequence, head.digest, None,
+                        head.sequence, head.digest, None, None,
                     )
                 if self.clock() >= deadline:
                     raise StopRecoveryBlocked("cgroup termination/cleanup proof timed out")
