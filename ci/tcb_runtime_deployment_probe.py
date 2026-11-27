@@ -51,6 +51,26 @@ def _diagnostic_unit_name(run_id: object) -> str | None:
     return f"frontier-run@{run_id}.service"
 
 
+def _diagnostic_cgroup_paths(
+    delegated_parent: object, unit_name: object, orphan_path: object
+) -> tuple[Path, Path] | None:
+    """Return diagnostic paths only when run, delegated parent, and leaf all agree."""
+    if type(delegated_parent) is not str or not delegated_parent.startswith("/"):
+        return None
+    parts = delegated_parent.split("/")[1:]
+    if not parts or any(not part or part in {".", ".."} for part in parts):
+        return None
+    if type(unit_name) is not str or re.fullmatch(
+        r"frontier-run@run-[0-9a-f]{24}[.]service", unit_name, re.ASCII
+    ) is None:
+        return None
+    expected_root = Path("/sys/fs/cgroup") / delegated_parent.lstrip("/") / unit_name
+    expected_leaf = expected_root / "init"
+    if type(orphan_path) is not str or orphan_path != str(expected_leaf):
+        return None
+    return expected_root, expected_leaf
+
+
 def run(argv, *, check=True, timeout=30, env=None):
     result = subprocess.run(
         argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -2081,6 +2101,9 @@ def main():
                             raise RuntimeError("cgroup path is not a real directory")
                         sample["dev"] = st.st_dev
                         sample["ino"] = st.st_ino
+                        sample["uid"] = st.st_uid
+                        sample["gid"] = st.st_gid
+                        sample["mode"] = oct(stat.S_IMODE(st.st_mode))
                     except Exception as exc:
                         sample["path_error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
                         return sample
@@ -2124,6 +2147,9 @@ def main():
                             )
                     return sample
 
+                diagnostic_paths = _diagnostic_cgroup_paths(
+                    delegated_parent, unit_name, worker_failure.get("orphan_cgroup_path")
+                )
                 if observed_cgroup == expected_cgroup:
                     cgroup_root = Path("/sys/fs/cgroup") / observed_cgroup.lstrip("/")
                     leaf_path = cgroup_root / "init"
@@ -2167,6 +2193,18 @@ def main():
                         and after["unit_root"].get("pids_current") == 0
                         and after["unit_root"].get("direct_pids") == []
                     )
+                elif observed_cgroup == "" and diagnostic_paths is not None:
+                    cgroup_root, leaf_path = diagnostic_paths
+                    escalation["cgroup_after_systemd_cleared_controlgroup"] = {
+                        "reason": "CONTROLGROUP_EMPTY_BUT_RUN_AND_ORPHAN_PATH_MATCH",
+                        "unit_root": sample_cgroup(cgroup_root),
+                        "delegated_init": sample_cgroup(leaf_path),
+                        "authority": "ROOT_DIAGNOSTIC_METADATA_ONLY_NO_KILL",
+                    }
+                    escalation["root_systemctl_kill_all"] = {
+                        "status": "NOT_RUN_CONTROLGROUP_PROPERTY_EMPTY",
+                        "reason": "Only read-only sampling of the exact run-derived orphan path is permitted",
+                    }
                 else:
                     escalation["root_systemctl_kill_all"] = {
                         "status": "NOT_RUN_CONTROLGROUP_IDENTITY_MISMATCH"

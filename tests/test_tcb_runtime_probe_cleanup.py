@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ci.tcb_runtime_deployment_probe import (
+    _diagnostic_cgroup_paths,
     _diagnostic_unit_name,
     _register_owned_path,
     _remove_owned_path,
@@ -354,3 +355,24 @@ def test_diagnostic_unit_name_uses_only_canonical_run_ids():
     assert _diagnostic_unit_name("run-" + "g" * 24) is None
     assert _diagnostic_unit_name("../run-" + "a" * 24) is None
     assert _diagnostic_unit_name(None) is None
+
+
+
+def test_diagnostic_cgroup_paths_require_parent_unit_and_orphan_leaf_match():
+    run_id = "run-" + "a" * 24
+    unit = f"frontier-run@{run_id}.service"
+    expected_root = Path("/sys/fs/cgroup/system.slice/frontier-test.slice") / unit
+    expected_leaf = expected_root / "init"
+    result = _diagnostic_cgroup_paths(
+        "/system.slice/frontier-test.slice", unit, str(expected_leaf)
+    )
+    assert result == (expected_root, expected_leaf)
+    assert _diagnostic_cgroup_paths(
+        "/system.slice/frontier-test.slice", unit, str(expected_root / "other")
+    ) is None
+    assert _diagnostic_cgroup_paths(
+        "/system.slice/../system.slice", unit, str(expected_leaf)
+    ) is None
+    assert _diagnostic_cgroup_paths(
+        "/system.slice/frontier-test.slice", "frontier-run@bad.service", str(expected_leaf)
+    ) is None
