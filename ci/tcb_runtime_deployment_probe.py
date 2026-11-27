@@ -663,6 +663,7 @@ def _backend_privilege_identity():
         "ruid_euid_suid": list(os.getresuid()),
         "rgid_egid_sgid": list(os.getresgid()),
         "supplementary_groups": list(os.getgroups()),
+        "additional_supplementary_groups": sorted(set(os.getgroups()) - {os.getegid()}),
         "CapEff": values.get("CapEff"),
         "CapPrm": values.get("CapPrm"),
         "CapInh": values.get("CapInh"),
@@ -677,7 +678,7 @@ if (
     or len(set(backend_launcher_identity["rgid_egid_sgid"])) != 1
     or backend_launcher_identity["ruid_euid_suid"][0] == 0
     or backend_launcher_identity["rgid_egid_sgid"][0] == 0
-    or backend_launcher_identity["supplementary_groups"] != []
+    or backend_launcher_identity["additional_supplementary_groups"] != []
     or any(
         backend_launcher_identity.get(name) != "0000000000000000"
         for name in ("CapEff", "CapPrm", "CapInh", "CapBnd", "CapAmb")
@@ -1749,16 +1750,13 @@ def main():
             "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
             f"--unit={backend_unit}", f"--slice={delegated_slice}",
             "--property=Type=exec",
-            # systemd's User=/Group= setup retains the primary GID in getgroups().
-            # Start with only SETUID/SETGID, then setpriv clears all groups and
-            # drops every capability before the Python backend is executed.
-            "--property=User=root",
-            "--property=Group=root",
+            f"--property=User={backend.pw_name}",
+            f"--property=Group={backend.pw_gid}",
             "--property=SupplementaryGroups=",
-            "--property=NoNewPrivileges=no",
-            "--property=CapabilityBoundingSet=CAP_SETUID CAP_SETGID",
+            "--property=NoNewPrivileges=yes",
+            "--property=CapabilityBoundingSet=",
             "--property=AmbientCapabilities=",
-            "--property=RestrictSUIDSGID=no",
+            "--property=RestrictSUIDSGID=yes",
             "--property=KillMode=control-group",
             "--property=Restart=no",
             "--property=RuntimeMaxSec=180s",
@@ -1767,7 +1765,6 @@ def main():
             "--setenv=LANG=C.UTF-8",
             "--setenv=LC_ALL=C",
             *[f"--setenv={name}={backend_env[name]}" for name in bwrap_pin_names],
-            *backend_privilege_prefix,
             str(python), str(backend_script),
         ]
         backend_proc = subprocess.Popen(
