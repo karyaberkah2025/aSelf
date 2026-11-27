@@ -148,6 +148,22 @@ class StopRecoveryJournal:
             and control.name == unit_name
         )
 
+    @classmethod
+    def _valid_post_stop_control_group(
+        cls,
+        control_group: object,
+        unit_name: str,
+    ) -> bool:
+        """Validate post-stop ControlGroup shape; exact identity is cross-linked later."""
+        if type(control_group) is not str:
+            return False
+        if control_group == "":
+            return True
+        group = PurePosixPath(control_group)
+        return cls._valid_run_cgroup_binding(
+            group.parent.as_posix(), control_group, unit_name
+        )
+
     @staticmethod
     def _job_path(value: object) -> bool:
         return (
@@ -352,8 +368,9 @@ class StopRecoveryJournal:
                     properties["InvocationID"] != ""
                     and re.fullmatch(r"[0-9a-f]{32}", properties["InvocationID"]) is None
                 )
-                or type(properties.get("ControlGroup")) is not str
-                or properties["ControlGroup"] not in ("", f"/system.slice/{unit_name}")
+                or not cls._valid_post_stop_control_group(
+                    properties.get("ControlGroup"), unit_name
+                )
                 or properties.get("ActiveState") != "inactive"
                 or properties.get("SubState") != "dead"
                 or properties.get("Restart") != "no"

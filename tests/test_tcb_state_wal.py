@@ -295,6 +295,39 @@ def test_wal_accepts_run_under_dedicated_delegated_slice(tmp_path):
         "/system.slice/system-frontiertest.slice/../escape.slice",
     ],
 )
+def test_wal_post_stop_properties_accepts_enrolled_dynamic_control_group(tmp_path):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    properties = post_stop_body(j)
+    properties["properties"]["ControlGroup"] = stop_intent_body(j)["control_group"]
+
+    j.append("POST_STOP_PROPERTIES", properties)
+    head, entries = j.verify()
+    assert head.sequence == 5
+    assert entries[-1].body["properties"]["ControlGroup"] == (
+        "/system.slice/system-frontiertest.slice/"
+        f"frontier-run@{j.run_id}.service"
+    )
+
+
+def test_wal_post_stop_properties_must_match_exact_stop_intent_control_group(tmp_path):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    properties = post_stop_body(j)
+    properties["properties"]["ControlGroup"] = (
+        "/system.slice/system-frontier-other.slice/"
+        f"frontier-run@{j.run_id}.service"
+    )
+
+    with pytest.raises(
+        JournalIntegrityError,
+        match="POST_STOP_PROPERTIES does not match the anchored Stop job/STOP_INTENT",
+    ):
+        j.append("POST_STOP_PROPERTIES", properties)
+
+
 def test_wal_rejects_non_delegated_or_noncanonical_stop_parent(
     tmp_path, invalid_parent_path
 ):

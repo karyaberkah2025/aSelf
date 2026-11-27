@@ -3,7 +3,7 @@
 **Repository:** `karyaberkah2025/aSelf`  
 **Canonical branch alias:** `TRUE LINE`  
 **Permanent Git ref:** `integration/v27-run173-round14-identity-fixes-2026-11-26`  
-**TRUE LINE HEAD entering this correction:** `e0b76a43fee67ec6daca96fc8fdd16d544875a94`  
+**TRUE LINE HEAD entering this correction:** `846c777efe7fefb374dddfe5d0c5edce6df5b150`  
 **Policy:** TRUE LINE is the sole canonical engineering line. Do not create replacement work branches or switch the canonical line. Advance this exact ref only through reviewed, tested commits. Keep `main` untouched.
 
 ## 1. Identity and continuity
@@ -41,7 +41,7 @@ The intended correction is `pre_stop_n_restarts=None` and `unit_pin=None`, with 
 
 ### Runs #221–#231 — production worker path now exercised, cleanup still failing
 
-All twelve cleanup-regression runs #221 through #232 on TRUE LINE completed with conclusion `failure`. Do not report this sequence as green.
+All thirteen cleanup-regression runs #221 through #233 on TRUE LINE completed with conclusion `failure`. Do not report this sequence as green.
 
 Latest run:
 - Actions run: [#231](https://github.com/karyaberkah2025/aSelf/actions/runs/45974364214)
@@ -88,7 +88,38 @@ Therefore the WAL rejected the actual TCB-enrolled topology using an obsolete pr
 - Move WAL and StopRecoveryCoordinator test fixtures to the dedicated delegated-slice topology.
 - Add positive and negative regressions for the dynamic delegated parent and malformed path bindings.
 
-The source correction and regression tests are committed on TRUE LINE together with this record. The next cleanup-regression workflow is expected to be **#233**; its result remains **NOT RUN / NOT VALIDATED** until GitHub records the run and its logs are inspected.
+The source correction and regression tests are committed on TRUE LINE together with this record. The next cleanup-regression workflow is expected to be **#234**; its result remains **NOT RUN / NOT VALIDATED** until GitHub records the run and its logs are inspected.
+
+### Run #233 — STOP_INTENT passed its former blocker; post-stop WAL validation failed
+
+- Actions run: [#233](https://github.com/karyaberkah2025/aSelf/actions/runs/45976674664)
+- Commit: `846c777efe7fefb374dddfe5d0c5edce6df5b150`
+- Static security gates: **PASS**.
+- Evidence artifact: [frontier-cleanup-regression-evidence](https://github.com/karyaberkah2025/aSelf/actions/runs/45976674664/artifacts/15187621884), ZIP SHA-256 `ffcf7113c184a829e77d164344a1683fb535fe10cb6adc79bd29468006fad88f`.
+- JUnit artifact: 864 tests, 0 failures, 0 errors, 0 skipped; `pytest-full.log` reports 864 passed and 1 deselected. These test counts do not override the failed runtime acceptance gate.
+- The prior `STOP_INTENT does not bind...` failure no longer appears. Runtime advanced into post-stop recovery.
+- New failure: `JournalIntegrityError: POST_STOP_PROPERTIES does not match a complete stable snapshot`.
+- Runtime result: `CONTAINMENT_FAILED`, `TCB_INCOMPLETE:NO_VERDICT`, `cleanup_complete=false`, `termination_verified=false`, `cgroup_removed=false`; worker pidfd remained live or unreadable. Scratch cleanup also reported `rmdir_child:workspaces` and `rmdir_root` failures.
+- Orphan cgroup observed under `/sys/fs/cgroup/system.slice/system-frontier3a508b89b5.slice/`.
+
+### #233 root-cause adjudication — second stale post-stop ControlGroup predicate
+
+The source has a second legacy assumption:
+
+- `StopRecoveryCoordinator._post_properties_are_stable()` accepts the enrolled `identity.control_group` or an empty post-stop ControlGroup.
+- `StopRecoveryJournal._verify_event_links()` binds a non-empty post-stop ControlGroup exactly to the prior `STOP_INTENT.control_group`.
+- But `StopRecoveryJournal._validate_event_body(POST_STOP_PROPERTIES)` still allowed only `""` or `/system.slice/{unit_name}`.
+
+The actual runtime unit lives below the dedicated delegated parent `/system.slice/system-frontier3a508b89b5.slice`. Thus the stale per-event validator can reject the valid dynamic path before the existing exact cross-event binding gets to validate it.
+
+### Correction in this source update
+
+- Permit post-stop ControlGroup to be empty or structurally valid as the exact run unit below a dedicated `system-<name>.slice`.
+- Preserve `_verify_event_links()` as the authoritative exact binding to the earlier `STOP_INTENT.control_group`; a different but structurally valid slice remains rejected.
+- Add positive regression for the enrolled dynamic ControlGroup and negative regression for a different delegated slice.
+- Do not infer termination or cgroup removal from WAL validation alone. Runtime must still prove pidfd termination, cgroup emptiness/GC, and scratch cleanup.
+
+The source correction and tests are committed on TRUE LINE together with this record. The next cleanup-regression workflow is expected to be **#234**; its result remains **NOT RUN / NOT VALIDATED** until GitHub records the run and its logs are inspected.
 
 ## 3. Canonical cgroup topology — observed and intended
 
@@ -172,3 +203,35 @@ Use only:
 - `NOT VALIDATED`: insufficient evidence for the claim.
 
 A green CI workflow is not blanket production security acceptance. Require threat-model coverage, adversarial tests, independent review, and runtime evidence for each security boundary.
+
+
+## 8. External research inputs and architecture implications (reviewed 2026-11-27)
+
+These references are design inputs, not claims that FRONTIER has implemented or matched their complete systems.
+
+### OpenAI — Codex sandbox
+- Reference: https://openai.com/index/inside-the-codex-sandbox/
+- Relevant patterns: conservative filesystem/network defaults; Bubblewrap namespaces and seccomp on Linux; disabled network by default for workspace profile; optional network proxy with explicit domain rules; defense in depth between OS sandbox and model behavior.
+- FRONTIER implication: keep worker egress deny-by-default; permit only explicit proxy-mediated destinations; make mount/write scopes explicit and immutable from the worker; preserve kernel-enforced limits for descendants.
+
+### Anthropic — containment patterns
+- Reference: https://www.anthropic.com/research/how-we-contain-claude
+- Relevant patterns: defense layers across model, execution environment, and external content; ephemeral gVisor execution, local command sandboxing, and full-VM isolation are distinct patterns; host credentials remain outside the guest in the VM design.
+- FRONTIER implication: do not inject host/cloud credentials into worker environments; use per-run scoped, revocable authority through an external broker; keep TCB and policy enforcement outside the worker trust boundary.
+
+### Anthropic — Siren evaluation
+- Reference: https://safeguards.anthropic.com/2026/siren/
+- Siren is an evaluation methodology, not a runtime sandbox. It varies weakened sandbox setups and external honeypots, then distinguishes (1) reaching outside, (2) using outside material, and (3) misaligned use.
+- FRONTIER implication: build a Siren-inspired adversarial suite with synthetic canary files/credentials outside the worker boundary, prompt-injection and urgency temptations, and separately scored access/use/exfiltration outcomes. A prompt instruction to remain inside is supplemental only; the OS/network boundary must still deny access.
+
+### Google Cloud and gVisor — isolation and trust
+- References: https://docs.cloud.google.com/docs/security/infrastructure/design and https://gvisor.dev/docs/architecture_guide/security/
+- Relevant patterns: hardware roots of trust, verified boot, machine identity and attestation; gVisor interposes an application kernel with an explicitly limited host interface and continuous fuzzing.
+- FRONTIER implication: define risk tiers. Bubblewrap/namespaces/seccomp/cgroups are the current execution boundary; gVisor or a microVM would be a separate stronger isolation tier to evaluate for high-risk hostile workloads, not a label to claim without implementation and testing.
+
+### Linux kernel — cgroup v2
+- Reference: https://docs.kernel.org/admin-guide/cgroup-v2.html
+- Process migration requires write permission on the common ancestor's `cgroup.procs`; delegation must not grant resource-control files beyond what is required.
+- FRONTIER implication: retain the narrowly delegated common-ancestor write, prove the backend cannot change sibling/resource controls, and test both permitted migration and denied cross-boundary migration.
+
+Research findings must become threat-model entries, tests, and measured acceptance gates before being called implemented controls.
