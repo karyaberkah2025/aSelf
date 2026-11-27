@@ -3,7 +3,7 @@
 **Repository:** `karyaberkah2025/aSelf`  
 **Canonical branch alias:** `TRUE LINE`  
 **Permanent Git ref:** `integration/v27-run173-round14-identity-fixes-2026-11-26`  
-**TRUE LINE HEAD entering this correction:** `a8a9a0c78c9243098b22f7bb76108fc0bbb7dbcb`  
+**TRUE LINE HEAD entering this correction:** `e88a3b4f1be5d7197576976614c5a4ec2c1b5617`  
 **Policy:** TRUE LINE is the sole canonical engineering line. Do not create replacement work branches or switch the canonical line. Advance this exact ref only through reviewed, tested commits. Keep `main` untouched.
 
 ## 1. Identity and continuity
@@ -41,7 +41,7 @@ The intended correction is `pre_stop_n_restarts=None` and `unit_pin=None`, with 
 
 ### Runs #221–#231 — production worker path now exercised, cleanup still failing
 
-All fifteen cleanup-regression runs #221 through #235 on TRUE LINE completed with conclusion `failure`. Do not report this sequence as green.
+All sixteen cleanup-regression runs #221 through #236 on TRUE LINE completed with conclusion `failure`. Do not report this sequence as green.
 
 Latest run:
 - Actions run: [#231](https://github.com/karyaberkah2025/aSelf/actions/runs/45974364214)
@@ -152,6 +152,14 @@ The parametrization is moved back onto `test_wal_rejects_non_delegated_or_noncan
 ### #235 corrective action
 
 The negative fixture now uses `/system.slice/system-other.slice`, which satisfies the same dedicated-slice syntax as the TCB configuration but is not the slice recorded in `STOP_INTENT`. It therefore tests the intended control: the structural validator permits a well-formed delegated path, while `_verify_event_links()` must reject a different enrolled ControlGroup. This changes only the regression fixture, not runtime source.
+
+## ExitType=cgroup consistency correction (candidate)
+
+- Run #236 executed at `e88a3b4f1be5d7197576976614c5a4ec2c1b5617` and completed `failure`. WAL regressions and pytest passed (866 passed, 1 deselected), but real TCB cleanup remained blocked.
+- The run envelope is template-backed: TCB invokes `SystemdUnitPin.start_and_wait()` for `frontier-run@<run-id>.service`; it is not created by direct `StartTransientUnit`. The runtime deployment probe separately creates its backend runner with `systemd-run`.
+- This candidate binds `ExitType=cgroup` in the TCB policy digest, installed run template, and transient backend runner in the deployment probe. Tests assert policy and template.
+- systemd keeps the service running while any process remains in its cgroup with `ExitType=cgroup`. Requires systemd >=250 and cannot combine with `Type=oneshot`; FRONTIER uses `Type=exec`. This does not replace pidfd, inode, cgroup.events, WAL, or subtree-empty proofs.
+- Candidate validation must confirm systemd version, observed ExitType at enrollment and prelaunch, digest rejection of drift, and real cleanup. Until then NOT VALIDATED. Expected workflow run #237.
 
 ## 3. Canonical cgroup topology — observed and intended
 

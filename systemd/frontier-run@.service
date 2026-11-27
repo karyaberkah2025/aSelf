@@ -5,6 +5,9 @@ Documentation=man:systemd.service(5)
 
 [Service]
 Type=exec
+# Keep the unit active while any process remains in its cgroup.
+# TCB still independently verifies the pinned subtree and worker PIDFD.
+ExitType=cgroup
 Slice=system-frontierruntime.slice
 User=frontier-backend
 Group=frontier-backend

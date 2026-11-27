@@ -1751,6 +1751,7 @@ def main():
             "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
             f"--unit={backend_unit}", f"--slice={delegated_slice}",
             "--property=Type=exec",
+            "--property=ExitType=cgroup",
             # setpriv must clear the primary GID from getgroups() and drop
             # its temporary SETUID/SETGID/SETPCAP authority before Python runs.
             "--property=User=root",

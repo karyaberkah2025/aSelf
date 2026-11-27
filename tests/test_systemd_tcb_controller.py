@@ -326,6 +326,7 @@ def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
     second, _ = controller._canonical_policy_digest(changed)
     assert first != second
     assert policy["Type"] == "exec"
+    assert policy["ExitType"] == "cgroup"
     assert policy["Restart"] == "no"
     assert policy["Slice"] == "system-frontiertest.slice"
     assert policy["Delegate"] == "yes"
@@ -340,6 +341,7 @@ def test_run_template_pins_one_shot_control_group_lifecycle():
         encoding="utf-8"
     )
     assert "Type=exec" in unit
+    assert "ExitType=cgroup" in unit
     assert "Restart=no" in unit
     assert "KillMode=control-group" in unit
     assert "OOMPolicy=kill" in unit

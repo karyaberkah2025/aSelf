@@ -560,6 +560,7 @@ class SystemdTcbController:
         return {
             "systemd_unit_policy": {
                 "Type": "exec",
+                "ExitType": "cgroup",
                 "Restart": "no",
                 "User": "frontier-backend",
                 "Slice": PurePosixPath(
