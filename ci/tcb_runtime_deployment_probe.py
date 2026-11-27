@@ -663,7 +663,7 @@ def _backend_privilege_identity():
         "ruid_euid_suid": list(os.getresuid()),
         "rgid_egid_sgid": list(os.getresgid()),
         "supplementary_groups": list(os.getgroups()),
-        "additional_supplementary_groups": sorted(set(os.getgroups()) - {os.getegid()}),
+        "additional_supplementary_groups": sorted(set(os.getgroups()) - {{os.getegid()}}),
         "CapEff": values.get("CapEff"),
         "CapPrm": values.get("CapPrm"),
         "CapInh": values.get("CapInh"),
