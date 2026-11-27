@@ -1861,7 +1861,7 @@ class SystemdTcbController:
                 if not wal_entries or wal_entries[0].event != "RUN_START_INTENT":
                     raise TcbBlocked("startup anchored RUN_START_INTENT is missing")
 
-                parent_pin = CgroupDirectoryPin.open(system_slice)
+                parent_pin = CgroupDirectoryPin.open(delegated_parent)
                 if (parent_pin.device, parent_pin.inode) != (
                     identity.parent_dev, identity.parent_ino
                 ):
