@@ -43,6 +43,8 @@ def test_authenticated_dynamic_host_worker_principal_is_accepted():
         (62002, 0),
         (True, 62002),
         (62002, True),
+        ([62002], 62002),
+        (62002, {"gid": 62002}),
     ],
 )
 def test_invalid_or_colliding_host_worker_principal_is_rejected(worker_uid, worker_gid):
