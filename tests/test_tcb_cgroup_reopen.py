@@ -122,13 +122,24 @@ def test_backend_rejects_symlink_in_cgroup_leaf_path(tmp_path):
     finally:
         run.close()
 
-def test_backend_rejects_missing_common_ancestor_cgroup_migration_authority(tmp_path):
-    if os.geteuid() == 0:
-        pytest.skip("root bypasses DAC permissions; run this assertion as the backend UID")
+def test_backend_rejects_missing_common_ancestor_cgroup_migration_authority(tmp_path, monkeypatch):
     run, leaf, source_cgroup = _make_remote_run(tmp_path)
+    common_ancestor = leaf.parent.parent
+    real_open = os.open
+
+    def deny_common_ancestor_write(path, flags, *args, **kwargs):
+        dir_fd = kwargs.get("dir_fd")
+        if path == "cgroup.procs" and dir_fd is not None:
+            try:
+                opened_path = Path(os.readlink(f"/proc/self/fd/{dir_fd}"))
+            except OSError:
+                opened_path = None
+            if opened_path == common_ancestor and flags & os.O_WRONLY:
+                raise PermissionError(13, "Permission denied", path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_common_ancestor_write)
     try:
-        common_procs = leaf.parent.parent / "cgroup.procs"
-        os.chmod(common_procs, 0o444)
         with pytest.raises(SandboxUnavailable, match="common-ancestor cgroup.procs"):
             _open_verified_tcb_cgroup_target(run, source_cgroup_path=source_cgroup)
     finally:
