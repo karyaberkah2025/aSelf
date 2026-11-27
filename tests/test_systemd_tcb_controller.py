@@ -342,7 +342,7 @@ def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
     assert policy["ExitType"] == "cgroup"
     assert policy["Restart"] == "no"
     assert policy["Slice"] == "system-frontiertest.slice"
-    assert policy["Delegate"] == "yes"
+    assert policy["Delegate"] is True
     assert policy["DelegateSubgroup"] == "init"
     assert policy["KillMode"] == "control-group"
     assert policy["Delegate"] is True
@@ -400,9 +400,11 @@ def test_pinned_dbus_policy_rejects_dropins_and_daemon_reload_drift():
     handle = SimpleNamespace(systemd_pin=FakePin())
     observed = controller._read_pinned_unit_policy(handle, policy)
     assert observed == policy
-    assert "DropInPaths" not in seen["interfaces"]
-    assert "NeedDaemonReload" not in seen["interfaces"]
     assert seen["interfaces"]["ExitType"] == "org.freedesktop.systemd1.Service"
+    assert seen["interfaces"]["Delegate"] == "org.freedesktop.systemd1.Service"
+    assert seen["interfaces"]["Slice"] == "org.freedesktop.systemd1.Service"
+    assert seen["interfaces"]["DropInPaths"] == "org.freedesktop.systemd1.Unit"
+    assert seen["interfaces"]["NeedDaemonReload"] == "org.freedesktop.systemd1.Unit"
 
     policy["DropInPaths"] = ["/etc/systemd/system/frontier-run@.service.d/override.conf"]
     observed = controller._read_pinned_unit_policy(handle, {
@@ -420,6 +422,53 @@ def test_pinned_dbus_policy_rejects_dropins_and_daemon_reload_drift():
     })
     assert observed["NeedDaemonReload"] is True
     assert observed != {**policy, "NeedDaemonReload": False}
+
+
+
+
+
+@pytest.mark.parametrize(
+    ("property_name", "bad_value"),
+    [
+        ("Delegate", "yes"),
+        ("SendSIGKILL", "yes"),
+        ("NeedDaemonReload", "no"),
+        ("KillSignal", "SIGTERM"),
+        ("TimeoutStopUSec", "5s"),
+        ("DropInPaths", "not-an-array"),
+    ],
+)
+def test_pinned_dbus_policy_rejects_wrong_wire_types(property_name, bad_value):
+    controller = object.__new__(SystemdTcbController)
+
+    class FakePin:
+        _closed = False
+
+        def read_properties(self, names, *, interfaces=None):
+            return {name: bad_value if name == property_name else (
+                [] if name == "DropInPaths" else (
+                    False if name == "NeedDaemonReload" else (
+                        True if name in {"Delegate", "SendSIGKILL"} else (
+                            15 if name == "KillSignal" else (
+                                5_000_000 if name == "TimeoutStopUSec" else "cgroup"
+                            )
+                        )
+                    )
+                )
+            ) for name in names}
+
+    with pytest.raises(TcbBlocked):
+        controller._read_pinned_unit_policy(
+            SimpleNamespace(systemd_pin=FakePin()),
+            {
+                "Delegate": True,
+                "SendSIGKILL": True,
+                "NeedDaemonReload": False,
+                "KillSignal": 15,
+                "TimeoutStopUSec": 5_000_000,
+                "DropInPaths": [],
+            },
+        )
 
 
 def test_pinned_dbus_policy_fails_closed_without_live_unit_reference():

@@ -2191,9 +2191,12 @@ class SystemdTcbController:
 
         names = tuple(expected_policy)
         interfaces = {
-            name: _SYSTEMD_SERVICE_IFACE
+            name: (
+                _SYSTEMD_UNIT_IFACE
+                if name in {"DropInPaths", "NeedDaemonReload"}
+                else _SYSTEMD_SERVICE_IFACE
+            )
             for name in names
-            if name not in {"DropInPaths", "NeedDaemonReload"}
         }
         raw = reader(names, interfaces=interfaces)
         if not isinstance(raw, Mapping) or set(raw) != set(names):

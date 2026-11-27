@@ -1775,6 +1775,7 @@ def main():
             "--property=KillSignal=SIGTERM",
             "--property=FinalKillSignal=SIGKILL",
             "--property=SendSIGKILL=yes",
+            "--property=TimeoutStopSec=5s",
             "--property=TimeoutStopFailureMode=terminate",
             # setpriv must clear the primary GID from getgroups() and drop
             # its temporary SETUID/SETGID/SETPCAP authority before Python runs.

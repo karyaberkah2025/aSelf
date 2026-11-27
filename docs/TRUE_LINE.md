@@ -296,3 +296,12 @@ Adjudication boundaries:
 - A green Actions run is not security acceptance. In particular, a post-stop property diagnosis must identify the failed predicate before a later cleanup fix can be claimed.
 
 Expected next validation: workflow run #238 on the exact implementation commit; all results remain NOT RUN until GitHub reports and its logs/evidence are inspected.
+
+
+## Actions #238 — test-fixture correction and D-Bus interface audit
+
+- Actions run [#238](https://github.com/karyaberkah2025/aSelf/actions/runs/45986405971), commit `0a1e28f25e915bc29d862c32afbb9ad398666415`: static security gates **PASS**; focused cleanup/WAL pytest **FAIL** with 868 passed, 1 failed, 1 deselected. The only failure was a stale test assertion expecting `Delegate == "yes"` after its D-Bus policy representation had intentionally become boolean `True`. Runtime deployment/recovery probe was **NOT RUN**.
+- Before retry, the D-Bus interface mapping was checked against the official systemd 262 interface description: `DropInPaths` and `NeedDaemonReload` are generic Unit properties; `ExitType`, `Delegate`, `DelegateSubgroup`, `Slice`, `KillSignal`, `FinalKillSignal`, `SendSIGKILL`, resource limits, and stop properties are Service properties. The reader now passes explicit interface names for both classes rather than relying on the default interface.
+- Added strict negative tests for incorrect D-Bus wire types and assertions for the Unit/Service interface split. The test assertion now expects boolean `Delegate=True`.
+- The runtime backend transient unit now explicitly sets `TimeoutStopSec=5s` in addition to SIGTERM, SIGKILL, SendSIGKILL, and TimeoutStopFailureMode.
+- These are source/test corrections only; #238 remains FAIL and provides no runtime cleanup/recovery verdict. The next workflow number expected is #239.
