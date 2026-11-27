@@ -1962,7 +1962,161 @@ def main():
         go.touch(mode=0o444)
         out, err = backend_proc.communicate(timeout=45)
         if backend_proc.returncode != 0:
-            raise RuntimeError(f"backend post-restart/finalize failed\n{out}\n{err}")
+            # Preserve the pre-escalation systemd evidence before the probe's
+            # outer finally block stops/cleans any remaining test units. This is
+            # deliberately root-only diagnostics, not TCB cleanup evidence.
+            unit_name = report.get("unit_name")
+            escalation: dict[str, object] = {
+                "authority": "CI_ROOT_ONLY_DIAGNOSTIC_NOT_TCB_RECOVERY",
+                "not_tcb_cleanup_evidence": True,
+                "unit_name": unit_name,
+            }
+            if (
+                type(unit_name) is str
+                and re.fullmatch(
+                    r"frontier-run@run-[0-9a-f]{24}\\.service", unit_name
+                )
+            ):
+                show = run([
+                    "systemctl", "show", unit_name,
+                    "--property=ActiveState", "--property=SubState",
+                    "--property=Result", "--property=InvocationID",
+                    "--property=ControlGroup", "--property=KillMode",
+                    "--property=KillSignal", "--property=FinalKillSignal",
+                    "--property=SendSIGKILL", "--property=TimeoutStopUSec",
+                ], check=False, timeout=8)
+                status = run(
+                    ["systemctl", "status", "--no-pager", "--full", unit_name],
+                    check=False, timeout=8,
+                )
+                journal = run(
+                    [
+                        "journalctl", "-b", "--no-pager",
+                        "-o", "short-monotonic", "-u", unit_name,
+                    ],
+                    check=False, timeout=10,
+                )
+                escalation["unit_show"] = {
+                    "returncode": show.returncode,
+                    "stdout": show.stdout[-6000:],
+                    "stderr": show.stderr[-1000:],
+                }
+                escalation["unit_status"] = {
+                    "returncode": status.returncode,
+                    "stdout": status.stdout[-6000:],
+                    "stderr": status.stderr[-1000:],
+                }
+                escalation["unit_journal_before_kill"] = {
+                    "returncode": journal.returncode,
+                    "stdout": journal.stdout[-12000:],
+                    "stderr": journal.stderr[-1000:],
+                }
+
+                properties = {}
+                for line in show.stdout.splitlines():
+                    key, sep, value = line.partition("=")
+                    if sep:
+                        properties[key] = value
+                observed_cgroup = properties.get("ControlGroup")
+                expected_cgroup = f"{delegated_parent}/{unit_name}"
+                escalation["expected_control_group"] = expected_cgroup
+                escalation["observed_control_group"] = observed_cgroup
+
+                def sample_cgroup(path: Path) -> dict[str, object]:
+                    sample: dict[str, object] = {
+                        "path": str(path),
+                        "meaning": "DIAGNOSTIC_ONLY_NOT_CLEANUP_EVIDENCE",
+                    }
+                    try:
+                        st = path.lstat()
+                        if not stat.S_ISDIR(st.st_mode):
+                            raise RuntimeError("cgroup path is not a real directory")
+                        sample["dev"] = st.st_dev
+                        sample["ino"] = st.st_ino
+                    except Exception as exc:
+                        sample["path_error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
+                        return sample
+                    for filename in ("cgroup.events", "cgroup.procs", "pids.current"):
+                        try:
+                            raw = (path / filename).read_text(encoding="ascii").strip()
+                            if filename == "cgroup.events":
+                                values = {}
+                                for row in raw.splitlines():
+                                    fields = row.split()
+                                    if len(fields) == 2 and fields[1].isdecimal():
+                                        values[fields[0]] = int(fields[1], 10)
+                                sample["events"] = values
+                            elif filename == "pids.current":
+                                sample["pids_current"] = int(raw, 10) if raw.isdecimal() else None
+                            else:
+                                pids = []
+                                for item in raw.splitlines():
+                                    if item.isdecimal() and int(item, 10) > 0:
+                                        pids.append(int(item, 10))
+                                sample["direct_pids"] = pids[:32]
+                                sample["direct_pid_count"] = len(pids)
+                        except Exception as exc:
+                            sample.setdefault("file_errors", {})[filename] = (
+                                f"{type(exc).__name__}: {str(exc)[:160]}"
+                            )
+                    return sample
+
+                if observed_cgroup == expected_cgroup:
+                    cgroup_root = Path("/sys/fs/cgroup") / observed_cgroup.lstrip("/")
+                    leaf_path = cgroup_root / "init"
+                    escalation["cgroup_before_kill"] = {
+                        "unit_root": sample_cgroup(cgroup_root),
+                        "delegated_init": sample_cgroup(leaf_path),
+                    }
+                    kill = run([
+                        "systemctl", "kill",
+                        "--kill-whom=all", "--signal=SIGKILL", unit_name,
+                    ], check=False, timeout=10)
+                    escalation["root_systemctl_kill_all"] = {
+                        "command": "systemctl kill --kill-whom=all --signal=SIGKILL <exact-run-unit>",
+                        "returncode": kill.returncode,
+                        "stdout": kill.stdout[-2000:],
+                        "stderr": kill.stderr[-2000:],
+                    }
+                    deadline = time.monotonic() + 5.0
+                    after = {
+                        "unit_root": sample_cgroup(cgroup_root),
+                        "delegated_init": sample_cgroup(leaf_path),
+                    }
+                    while time.monotonic() < deadline:
+                        after = {
+                            "unit_root": sample_cgroup(cgroup_root),
+                            "delegated_init": sample_cgroup(leaf_path),
+                        }
+                        events = after["unit_root"].get("events", {})
+                        if (
+                            isinstance(events, dict)
+                            and events.get("populated") == 0
+                            and after["unit_root"].get("pids_current") == 0
+                            and after["unit_root"].get("direct_pids") == []
+                        ):
+                            break
+                        time.sleep(0.1)
+                    escalation["cgroup_after_root_only_kill"] = after
+                    escalation["root_only_kill_cleared_unit_cgroup"] = (
+                        isinstance(after["unit_root"].get("events"), dict)
+                        and after["unit_root"]["events"].get("populated") == 0
+                        and after["unit_root"].get("pids_current") == 0
+                        and after["unit_root"].get("direct_pids") == []
+                    )
+                else:
+                    escalation["root_systemctl_kill_all"] = {
+                        "status": "NOT_RUN_CONTROLGROUP_IDENTITY_MISMATCH"
+                    }
+            else:
+                escalation["status"] = "NOT_RUN_INVALID_UNIT_NAME"
+
+            evidence["post_stop_systemd_escalation_diagnostic"] = escalation
+            raise RuntimeError(
+                "backend post-restart/finalize failed; root-only systemd diagnostic captured\n"
+                + json.dumps(escalation, sort_keys=True)[:18000]
+                + f"\n{out}\n{err}"
+            )
         if not final_path.is_file():
             raise RuntimeError("backend did not persist final TCB attestation")
         final = json.loads(final_path.read_text(encoding="utf-8"))
