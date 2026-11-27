@@ -11,7 +11,7 @@ from sandbox.run_envelope import RunEnvelopeIdentity, build_enrollment_record_di
 from sandbox.systemd_tcb_client import RemoteTcbRun
 
 
-def _make_remote_run(tmp_path: Path) -> tuple[RemoteTcbRun, Path]:
+def _make_remote_run(tmp_path: Path) -> tuple[RemoteTcbRun, Path, Path]:
     run_id = "run-" + "a" * 24
     unit_name = f"frontier-run@{run_id}.service"
     parent = tmp_path / "sys" / "fs" / "cgroup" / "system.slice"
@@ -21,6 +21,14 @@ def _make_remote_run(tmp_path: Path) -> tuple[RemoteTcbRun, Path]:
     procs = leaf / "cgroup.procs"
     procs.write_text("", encoding="ascii")
     os.chmod(procs, 0o644)
+    # The backend source and the enrolled run target are sibling cgroups.
+    # Their common ancestor must expose a writable cgroup.procs for migration.
+    common_procs = parent / "cgroup.procs"
+    common_procs.write_text("", encoding="ascii")
+    os.chmod(common_procs, 0o644)
+    source_cgroup = parent / "frontier-backend.service" / "init"
+    source_cgroup.mkdir(parents=True)
+    (source_cgroup / "cgroup.procs").write_text("", encoding="ascii")
     root_stat = root.stat()
     parent_stat = parent.stat()
     provisional = RunEnvelopeIdentity(
@@ -61,13 +69,13 @@ def _make_remote_run(tmp_path: Path) -> tuple[RemoteTcbRun, Path]:
         worker_uid=worker_id,
         worker_gid=worker_id,
     )
-    return run, leaf
+    return run, leaf, source_cgroup
 
 
 def test_backend_reopens_tcb_pinned_leaf_and_checks_all_inode_anchors(tmp_path):
-    run, leaf = _make_remote_run(tmp_path)
+    run, leaf, source_cgroup = _make_remote_run(tmp_path)
     try:
-        reopened_fd = _open_verified_tcb_cgroup_target(run)
+        reopened_fd = _open_verified_tcb_cgroup_target(run, source_cgroup_path=source_cgroup)
         try:
             reopened = os.fstat(reopened_fd)
             pinned = os.fstat(run.leaf_fd)
@@ -111,5 +119,17 @@ def test_backend_rejects_symlink_in_cgroup_leaf_path(tmp_path):
         leaf.symlink_to(old_leaf, target_is_directory=True)
         with pytest.raises(SandboxUnavailable):
             _open_verified_tcb_cgroup_target(run)
+    finally:
+        run.close()
+
+def test_backend_rejects_missing_common_ancestor_cgroup_migration_authority(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses DAC permissions; run this assertion as the backend UID")
+    run, leaf, source_cgroup = _make_remote_run(tmp_path)
+    try:
+        common_procs = leaf.parent.parent / "cgroup.procs"
+        os.chmod(common_procs, 0o444)
+        with pytest.raises(SandboxUnavailable, match="common-ancestor cgroup.procs"):
+            _open_verified_tcb_cgroup_target(run, source_cgroup_path=source_cgroup)
     finally:
         run.close()
