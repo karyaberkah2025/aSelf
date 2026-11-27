@@ -828,8 +828,11 @@ try:
 
         host_uids = [int(value) for value in str(os_evidence.get("uid", "")).split()]
         host_gids = [int(value) for value in str(os_evidence.get("gid", "")).split()]
-        if host_uids != [os.getuid()] * 4 or host_gids != [os.getgid()] * 4:
-            raise RuntimeError("worker host credentials differ from the backend clone3 identity")
+        if (
+            host_uids != [worker_uid] * 4
+            or host_gids != [worker_gid] * 4
+        ):
+            raise RuntimeError("host supervisor did not observe the configured production worker UID/GID")
         if not os_evidence.get("uid_map", "").strip() or not os_evidence.get("gid_map", "").strip():
             raise RuntimeError("host supervisor could not read worker uid_map/gid_map")
 
@@ -843,10 +846,10 @@ try:
                     return host_start + namespace_id - namespace_start
             return None
 
-        if _mapped_host_id(os_evidence["uid_map"], 65534) != os.getuid():
-            raise RuntimeError("namespace UID 65534 is not mapped to the backend host UID")
-        if _mapped_host_id(os_evidence["gid_map"], 65534) != os.getgid():
-            raise RuntimeError("namespace GID 65534 is not mapped to the backend host GID")
+        if _mapped_host_id(os_evidence["uid_map"], 65534) != worker_uid:
+            raise RuntimeError("namespace UID 65534 is not mapped to the configured host worker UID")
+        if _mapped_host_id(os_evidence["gid_map"], 65534) != worker_gid:
+            raise RuntimeError("namespace GID 65534 is not mapped to the configured host worker GID")
         if [entry.get("fd") for entry in os_evidence.get("host_fd_entries", [])] != [0, 1, 2]:
             raise RuntimeError("host supervisor observed inherited non-stdio FDs at worker admission")
 
@@ -1163,6 +1166,11 @@ def main():
         tcb = pwd.getpwnam("frontier-tcb")
         backend = pwd.getpwnam("frontier-backend")
         worker = pwd.getpwnam("frontier-worker")
+        # The production clone3 worker principal is the numeric nobody identity.
+        # frontier-worker (62002) remains only a separate DAC negative-control
+        # account for the legacy direct socket/cgroup access probes.
+        production_worker_uid = 65534
+        production_worker_gid = 65534
 
         config_dir.mkdir(mode=0o755)
         os.chown(config_dir, 0, 0)
@@ -1220,8 +1228,8 @@ def main():
             "cc", "-O2", "-Wall", "-Wextra", "-Werror",
             f"-DFRONTIER_BACKEND_UID={backend.pw_uid}",
             f"-DFRONTIER_BACKEND_GID={backend.pw_gid}",
-            f"-DFRONTIER_WORKER_UID={worker.pw_uid}",
-            f"-DFRONTIER_WORKER_GID={worker.pw_gid}",
+            f"-DFRONTIER_WORKER_UID={production_worker_uid}",
+            f"-DFRONTIER_WORKER_GID={production_worker_gid}",
             "-o", str(launcher),
             str(repo_path / "sandbox/frontier_clone3_launcher.c"),
         ])
@@ -1249,8 +1257,8 @@ def main():
             "tcb_gid": tcb.pw_gid,
             "backend_uid": backend.pw_uid,
             "backend_gid": backend.pw_gid,
-            "worker_uid": worker.pw_uid,
-            "worker_gid": worker.pw_gid,
+            "worker_uid": production_worker_uid,
+            "worker_gid": production_worker_gid,
             "allowed_client_uids": [backend.pw_uid],
             "socket_path": str(socket_path),
             "private_key_path": str(state_dir / "ed25519-private.raw"),
@@ -1548,6 +1556,28 @@ def main():
         evidence["rt67_env_override"] = "BLOCKED_AS_EXPECTED"
 
         backend_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C"}
+        # Pass only root-verified Bubblewrap identity pins to the backend
+        # process. TCB trust-anchor variables are deliberately not inherited.
+        bwrap_pin_names = (
+            "FRONTIER_BWRAP_PATH",
+            "FRONTIER_BWRAP_SHA256",
+            "FRONTIER_BWRAP_ST_DEV",
+            "FRONTIER_BWRAP_ST_INO",
+            "FRONTIER_BWRAP_PACKAGE",
+            "FRONTIER_BWRAP_PACKAGE_VERSION",
+            "FRONTIER_BWRAP_PACKAGE_ARCH",
+            "FRONTIER_BWRAP_ANCHOR_METHOD",
+        )
+        missing_bwrap_pins = [
+            name for name in bwrap_pin_names
+            if not os.environ.get(name)
+        ]
+        if missing_bwrap_pins:
+            raise RuntimeError(
+                "verified Bubblewrap identity pins unavailable to backend launcher: "
+                + ",".join(missing_bwrap_pins)
+            )
+        backend_env.update({name: os.environ[name] for name in bwrap_pin_names})
         backend_proc = subprocess.Popen(
             [RUNUSER, "-u", "frontier-backend", "--", str(python), str(backend_script)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
