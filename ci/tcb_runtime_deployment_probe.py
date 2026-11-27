@@ -861,11 +861,11 @@ try:
             "worker-source-probe", "worker-input-probe"
         )
         worker_run_id = getattr(worker_result, "run_id", None)
-        worker_failure = {
+        worker_failure = {{
             "schema": "frontier-worker-failure-diagnostic-v1",
             "run_id": worker_run_id,
             "unit_name": (
-                f"frontier-run@{worker_run_id}.service"
+                f"frontier-run@{{worker_run_id}}.service"
                 if type(worker_run_id) is str else None
             ),
             "execution_status": getattr(worker_result, "execution_status", None),
@@ -879,7 +879,7 @@ try:
             "orphan_cgroup_path": getattr(worker_result, "orphan_cgroup_path", None),
             "report_artifact_id": getattr(worker_result, "report_artifact_id", None),
             "verification_artifact_id": getattr(worker_result, "verification_artifact_id", None),
-        }
+        }}
         Path({str(failure_path)!r}).write_text(
             json.dumps(worker_failure, sort_keys=True), encoding="utf-8"
         )
