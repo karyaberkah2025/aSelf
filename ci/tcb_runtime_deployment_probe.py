@@ -33,6 +33,7 @@ RUNUSER = shutil.which("runuser") or next(
     (candidate for candidate in ("/usr/sbin/runuser", "/sbin/runuser") if Path(candidate).is_file()),
     None,
 )
+SETPRIV = shutil.which("setpriv")
 EVIDENCE = Path(os.environ.get(
     "FRONTIER_TCB_RUNTIME_EVIDENCE",
     "evidence/github_actions_tcb_runtime_deployment.json",
@@ -1091,6 +1092,8 @@ def main():
         raise RuntimeError("must run as root")
     if RUNUSER is None:
         raise RuntimeError("util-linux runuser is required for distinct-UID runtime probes")
+    if SETPRIV is None:
+        raise RuntimeError("util-linux setpriv is required to launch the backend with the production no-capability/NNP contract")
     if not Path("/run/systemd/system").is_dir():
         raise RuntimeError("BLOCKED: systemd is not PID 1 on this runner")
     if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
@@ -1594,7 +1597,17 @@ def main():
             "FRONTIER_CGROUP_PARENT": cgroup_parent,
         }
         backend_proc = subprocess.Popen(
-            [RUNUSER, "-u", "frontier-backend", "--", str(python), str(backend_script)],
+            [
+                SETPRIV,
+                "--reuid", str(backend.pw_uid),
+                "--regid", str(backend.pw_gid),
+                "--clear-groups",
+                "--bounding-set=-all",
+                "--inh-caps=-all",
+                "--ambient-caps=-all",
+                "--no-new-privs",
+                str(python), str(backend_script),
+            ],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", env=backend_env,
         )
@@ -1609,6 +1622,42 @@ def main():
         report = json.loads(ready.read_text(encoding="utf-8"))
         if report.get("unit_name") not in started_units:
             started_units.append(report["unit_name"])
+        backend_status_lines = Path(f"/proc/{report['backend_pid']}/status").read_text(
+            encoding="ascii"
+        ).splitlines()
+        backend_status = {
+            key: value.strip()
+            for line in backend_status_lines
+            if (separator := line.partition(":"))[1]
+            for key, value in [(separator[0], separator[2])]
+        }
+        backend_uid_values = [int(value) for value in backend_status["Uid"].split()]
+        backend_gid_values = [int(value) for value in backend_status["Gid"].split()]
+        backend_groups = [int(value) for value in backend_status.get("Groups", "").split()]
+        zero_capabilities = all(
+            backend_status.get(name) == "0000000000000000"
+            for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
+        )
+        if (
+            backend_uid_values != [backend.pw_uid] * 4
+            or backend_gid_values != [backend.pw_gid] * 4
+            or backend_groups
+            or backend_status.get("NoNewPrivs") != "1"
+            or not zero_capabilities
+        ):
+            raise RuntimeError("backend process did not start with the required no-capability/NNP identity")
+        evidence["backend_launch_security_context"] = {
+            "uid": backend_uid_values,
+            "gid": backend_gid_values,
+            "groups": backend_groups,
+            "NoNewPrivs": backend_status.get("NoNewPrivs"),
+            "CapInh": backend_status.get("CapInh"),
+            "CapPrm": backend_status.get("CapPrm"),
+            "CapEff": backend_status.get("CapEff"),
+            "CapBnd": backend_status.get("CapBnd"),
+            "CapAmb": backend_status.get("CapAmb"),
+            "verified": True,
+        }
         evidence["backend_enrollment"] = {
             "backend_pid": report["backend_pid"],
             "backend_uid": report["backend_uid"],
