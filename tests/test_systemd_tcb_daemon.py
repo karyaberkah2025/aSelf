@@ -46,7 +46,7 @@ def _config(**overrides):
         "launcher_path": "/unused/launcher",
         "launcher_sha256": "b" * 64,
         "wal_anchor_socket": "/unused/anchor.sock",
-        "delegated_parent": "/system.slice/frontier-runtime-test.slice",
+        "delegated_parent": "/system.slice/system-frontiertest.slice",
     }
     value.update(overrides)
     return value

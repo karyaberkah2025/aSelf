@@ -309,7 +309,7 @@ class SystemdTcbController:
         launcher_path: str | Path,
         launcher_sha256: str,
         cgroup_root: str | Path = "/sys/fs/cgroup",
-        delegated_parent: str = "/system.slice/frontier-runtime.slice",
+        delegated_parent: str = "/system.slice/system-frontierruntime.slice",
         systemd_run: str = "/usr/bin/systemd-run",
         systemctl: str = "/usr/bin/systemctl",
         limits: SystemdTcbLimits | None = None,
@@ -529,7 +529,7 @@ class SystemdTcbController:
     def tcb_authority_present(self) -> bool:
         if os.getuid() != self.tcb_uid or os.getgid() != self.tcb_gid:
             return False
-        delegated_parent = getattr(self, "delegated_parent", "/system.slice/frontier-runtime.slice")
+        delegated_parent = getattr(self, "delegated_parent", "/system.slice/system-frontierruntime.slice")
         if (
             self._self_cgroup_path == delegated_parent
             or self._self_cgroup_path.startswith(delegated_parent.rstrip("/") + "/")
@@ -558,11 +558,9 @@ class SystemdTcbController:
                 "Type": "exec",
                 "Restart": "no",
                 "User": "frontier-backend",
-                "Slice": (
-                    "system.slice"
-                    if getattr(self, "delegated_parent", "/system.slice/frontier-runtime.slice") == "/system.slice"
-                    else "system-" + PurePosixPath(getattr(self, "delegated_parent", "/system.slice/frontier-runtime.slice")).name
-                ),
+                "Slice": PurePosixPath(
+                    getattr(self, "delegated_parent", "/system.slice/system-frontierruntime.slice")
+                ).name,
                 "Group": "frontier-backend",
                 "Delegate": "yes",
                 "DelegateSubgroup": "init",

@@ -5,7 +5,7 @@ Documentation=man:systemd.service(5)
 
 [Service]
 Type=exec
-Slice=system-frontier-runtime.slice
+Slice=system-frontierruntime.slice
 User=frontier-backend
 Group=frontier-backend
 # ExecStart is a cgroup-owning placeholder, not the enrolled worker.

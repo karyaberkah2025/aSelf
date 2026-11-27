@@ -1157,8 +1157,8 @@ def main():
     ids = allocate_ids()
     service = f"frontier-tcb-runtime-{token}.service"
     anchor_service = f"frontier-wal-anchor-runtime-{token}.service"
-    delegated_slice = f"system-frontier-runtime-{token}.slice"
-    delegated_parent = f"/system.slice/frontier-runtime-{token}.slice"
+    delegated_slice = f"system-frontier{token}.slice"
+    delegated_parent = f"/system.slice/{delegated_slice}"
     delegated_parent_path = Path("/sys/fs/cgroup") / delegated_parent.lstrip("/")
     backend_unit = f"frontier-backend-runtime-{token}.service"
     outside_unit = f"frontier-deny-{token}.service"
@@ -1414,7 +1414,7 @@ def main():
         _register_owned_path(service_path, owned_paths)
         template_source = (REPO / "systemd/frontier-run@.service").read_text(encoding="utf-8")
         template_source = template_source.replace(
-            "Slice=system-frontier-runtime.slice", f"Slice={delegated_slice}"
+            "Slice=system-frontierruntime.slice", f"Slice={delegated_slice}"
         )
         if f"Slice={delegated_slice}" not in template_source:
             raise RuntimeError("run-unit template did not bind the isolated delegated slice")

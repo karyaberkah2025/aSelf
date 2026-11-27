@@ -205,8 +205,8 @@ def test_run_unit_name_is_strictly_scoped():
 
 def test_delegated_parent_must_be_a_dedicated_direct_child_slice():
     assert SystemdTcbController._validate_delegated_parent(
-        "/system.slice/frontier-runtime.slice"
-    ) == "/system.slice/frontier-runtime.slice"
+        "/system.slice/system-frontiertest.slice"
+    ) == "/system.slice/system-frontiertest.slice"
     with pytest.raises(ValueError, match="dedicated direct child slice"):
         SystemdTcbController._validate_delegated_parent("/system.slice")
     with pytest.raises(ValueError, match="dedicated direct child slice"):
@@ -224,12 +224,12 @@ def test_process_cgroup_path_reads_exact_unified_membership(monkeypatch):
 
     def fake_read_text(path, *args, **kwargs):
         if path == Path("/proc/4242/cgroup"):
-            return "0::/system.slice/frontier-runtime.slice/backend.service\n"
+            return "0::/system.slice/system-frontiertest.slice/backend.service\n"
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", fake_read_text)
     assert SystemdTcbController._read_process_cgroup_path(4242).as_posix() == (
-        "/system.slice/frontier-runtime.slice/backend.service"
+        "/system.slice/system-frontiertest.slice/backend.service"
     )
 
 
@@ -323,7 +323,7 @@ def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
     assert first != second
     assert policy["Type"] == "exec"
     assert policy["Restart"] == "no"
-    assert policy["Slice"] == "system-frontier-runtime-test.slice"
+    assert policy["Slice"] == "system-frontiertest.slice"
     assert policy["Delegate"] == "yes"
     assert policy["DelegateSubgroup"] == "init"
     assert policy["KillMode"] == "control-group"
@@ -454,7 +454,7 @@ def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
         "Type": "exec",
         "Restart": "no",
         "User": "frontier-backend",
-        "Slice": "system-frontier-runtime-test.slice",
+        "Slice": "system-frontiertest.slice",
         "Group": "frontier-backend",
         "Delegate": "yes",
         "DelegateSubgroup": "init",
@@ -522,7 +522,7 @@ def test_tcb_rejects_unit_root_limits_more_permissive_than_manifest(tmp_path):
     handle.identity.unit_name = "frontier-run@unit.service"
     handle.unit_policy = {
         "User": "frontier-backend",
-        "Slice": "system-frontier-runtime-test.slice",
+        "Slice": "system-frontiertest.slice",
         "Group": "frontier-backend",
         "Delegate": "yes",
         "DelegateSubgroup": "init",
