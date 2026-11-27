@@ -1316,15 +1316,16 @@ class SystemdTcbController:
                 state = "populated"
             else:
                 state = "unknown"
+            pre_stop_kill = getattr(handle, "pre_stop_cgroup_kill_diagnostic", {})
+            if not isinstance(pre_stop_kill, Mapping):
+                pre_stop_kill = {}
             return {
                 "state": state, "populated": populated, "procs_empty": procs_empty,
                 "pids_current": pids_current, "oom_kill_count": oom_kill_count,
                 "root_dev": root_st.st_dev, "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
                 "parent_ino": parent_st.st_ino,
                 "leaf_diagnostic": leaf_diagnostic,
-                "pre_stop_cgroup_kill_control": dict(
-                    handle.pre_stop_cgroup_kill_diagnostic
-                ),
+                "pre_stop_cgroup_kill_control": dict(pre_stop_kill),
             }
         except OSError as exc:
             # EBADF is a local descriptor-lifetime error, not kernel proof
