@@ -647,7 +647,7 @@ from sandbox.systemd_tcb_client import TcbClientError
 class _ProbeArtifactStore:
     def __init__(self, source):
         self.source = source
-        self.input_bytes = b"{}"
+        self.input_bytes = b"{{}}"
         self.objects = {{}}
 
     def get(self, kind, _artifact_id):
