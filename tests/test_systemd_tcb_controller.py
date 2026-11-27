@@ -44,6 +44,39 @@ def test_acquire_unit_pin_replaces_closed_handle_and_removes_stale_pending_alias
     assert created == [(f"frontier-run@{run_id}.service", 3.0)]
 
 
+def test_acquire_unit_pin_retries_gc_unproven_close_before_replacing_owner():
+    run_id = "run-" + "d" * 24
+    attempts = []
+
+    class UncertainPin:
+        _closed = False
+        _close_state = "GC_UNPROVEN"
+
+        def close(self):
+            attempts.append("close")
+            self._closed = True
+            self._close_state = "RELEASED"
+
+    old_pin = UncertainPin()
+    new_pin = SimpleNamespace(_closed=False)
+    handle = SimpleNamespace(systemd_pin=old_pin)
+    pending = {run_id: old_pin}
+
+    result = _acquire_unit_pin(
+        handle,
+        pending,
+        run_id,
+        f"frontier-run@{run_id}.service",
+        2.0,
+        lambda *_args, **_kwargs: new_pin,
+    )
+
+    assert attempts == ["close"]
+    assert result is new_pin
+    assert handle.systemd_pin is new_pin
+    assert run_id not in pending
+
+
 def test_acquire_unit_pin_transfers_same_live_pin_out_of_pending_map():
     run_id = "run-" + "b" * 24
     pin = SimpleNamespace(_closed=False)
