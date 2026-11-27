@@ -1,92 +1,138 @@
 # TRUE LINE — FRONTIER canonical engineering record
 
 **Repository:** `karyaberkah2025/aSelf`  
-**Official working line:** `integration/v27-run173-round14-identity-fixes-2026-11-26`  
-**Policy:** this Git ref is the permanent TRUE LINE. Do not create replacement work branches or switch the canonical line. Advance this ref only through reviewed, tested commits. Keep `main` untouched.
+**Canonical branch alias:** `TRUE LINE`  
+**Permanent Git ref:** `integration/v27-run173-round14-identity-fixes-2026-11-26`  
+**Current recorded HEAD before this documentation commit:** `d9a2e45cbfcdb5be36b1ec339874a7e02c58a523`  
+**Policy:** TRUE LINE is the sole canonical engineering line. Do not create replacement work branches or switch the canonical line. Advance this exact ref only through reviewed, tested commits. Keep `main` untouched.
 
-## Identity and continuity
+## 1. Identity and continuity
 
 - The first observed cleanup-regression workflow run is run #1 at commit `64c7ffab585f9686c70d2653c6acbdfc5f90cda1`, on `integration/actions-cleanup-regression-2026-11-25`.
 - Run #209 is commit `d9357d2d101a48ff623e491b9ae8b775a2a38722`, on the current TRUE LINE ref.
-- GitHub commit comparison confirms run #1's commit is an ancestor of #209 (227 commits ahead, 0 behind).
-- The current pre-fix TRUE LINE HEAD was `814619ed08e54cabc78cc33d8c72cd286d7689b1`, exactly 10 commits after #209 (0 behind). Thus the current line is a direct continuation of the #209 baseline, not a diverged project line.
-- Run #219 tested that HEAD and failed in the delegated systemd cgroup-v2 lifecycle stage.
+- GitHub commit comparison confirmed run #1's commit is an ancestor of #209 (227 commits ahead, 0 behind).
+- Current TRUE LINE HEAD `d9a2e45cbfcdb5be36b1ec339874a7e02c58a523` is 26 commits ahead of #209 and 0 behind. This confirms the current line is a direct continuation of the #209 baseline, not a diverged project line.
+- Do not confuse the substring `run173` in the Git ref with GitHub Actions run #173. Actions run #173 was a separate failed run on the V26 receipt branch.
 
-## Actions history snapshot
+## 2. Actions evidence and exact interpretation
 
-Queried all available pages of repository workflow runs through run #219 (snapshot: 2026-11-27).
+### Run #209 — last full green baseline
 
-There are two separate workflow names; their run numbers overlap:
-- `FRONTIER cleanup regression (isolated CI)`: 219 runs total — 27 success, 146 failure, 46 cancelled.
-- `FRONTIER Linux lifecycle policy preflight`: 10 runs total — 10 success.
-
-Cleanup-regression branch distribution:
-| Branch | Runs | Success | Failure | Cancelled |
-|---|---:|---:|---:|---:|
-| `integration/actions-cleanup-regression-2026-11-25` | 79 | 21 | 58 | 0 |
-| `integration/v26-receipt-model-fault-injection-2026-11-26` | 106 | 5 | 63 | 38 |
-| `integration/v26-adversarial-hardening-2026-11-26` | 15 | 0 | 7 | 8 |
-| `integration/v27-run173-round14-identity-fixes-2026-11-26` | 18 | 1 | 17 | 0 |
-| `integration/worker-pidfd-identity-2026-11-25` | 1 | 0 | 1 | 0 |
-
-The preflight workflow ran 9 times on `integration/actions-cleanup-regression-2026-11-25` and once on `integration/worker-pidfd-identity-2026-11-25`; all 10 passed.
-
-## Baseline #209 — precise interpretation
-
-Actions #209 (commit `d9357d2...`) completed successfully:
-- 824 passed, 1 deselected in the full pytest suite.
+Actions #209 completed successfully at commit `d9357d2...`:
+- Full pytest: **824 passed, 1 deselected**.
 - Bubblewrap/AppArmor provisioning, native clone3 launcher verification, syscall inventory, worker PID namespace/PIDFD identity, delegated systemd cgroup-v2 lifecycle, TCB restart/capability-recovery probes, and static security gates reported success.
-- Runtime deployment evidence included resource ceilings and negative authorization probes.
+- The runtime report explicitly recorded `worker_execution: NOT_EXERCISED` in the restart/adoption probe and a null final attestation bundle.
 
-This is a **CI/lifecycle PASS for the tested commit and declared probes**. It is not blanket production security acceptance and does not prove resistance to every internal/external cyber or agentic-AI attack. In particular, the runtime report recorded `worker_execution: NOT_EXERCISED` in the restart/adoption probe and a null final attestation bundle. Never label #209 as global `PRODUCTION PASS`.
+**Verdict:** `CI_LIFECYCLE_PASS_FOR_DECLARED_PROBES`. It is not global `PRODUCTION PASS`, not proof that the production worker-launch path completed, and not blanket security acceptance against every internal/external or agentic-AI attack.
 
-## Run #219 defect and correction
+### Run #219 — latent constructor defect
 
-Run #219 (commit `814619e...`) reported 851 passed, 1 failed, 1 deselected before the full-suite stage was skipped. Failure:
+Run #219 at commit `814619ed08e54cabc78cc33d8c72cd286d7689b1` reported 851 passed, 1 failed, 1 deselected before the full-suite stage was skipped.
+
+Failure:
 `TypeError: StopRecoveryResult.__init__() missing 1 required positional argument: 'unit_pin'`.
 
-Root cause was present in the same `sandbox/tcb_stop_recovery.py` blob at #209 and #219:
+The defect was already present in the same `sandbox/tcb_stop_recovery.py` blob at #209 and #219:
 - `StopRecoveryResult` has eight fields.
 - The `VERIFIED_GC` return supplied seven positional values.
-- The GC path intentionally has no pre-stop restart count and no live UnitPin after verified release.
+- The GC path has no pre-stop restart count and no live UnitPin after verified release.
 
-Fix contract:
-- `pre_stop_n_restarts` is `int | None`.
-- `VERIFIED_GC` returns both `pre_stop_n_restarts=None` and `unit_pin=None`.
-- The focused regression test asserts both values.
+The intended correction is `pre_stop_n_restarts=None` and `unit_pin=None`, with a regression test asserting both. This was a latent defect not exercised by #209's test set.
 
-This was a latent defect in the #209 baseline that its test coverage did not exercise; it was not introduced by run #219.
+### Runs #221–#231 — production worker path now exercised, cleanup still failing
 
-## Qwen / Claude R17 review adjudication
+All eleven cleanup-regression runs #221 through #231 on TRUE LINE completed with conclusion `failure`. Do not report this sequence as green.
 
-Target donor checkpoint: `b919b84cb413d66c9db76def1bf4ae2974fa4bfb` (12 commits ahead of TRUE LINE HEAD at the time of review). It is not canonical and must not be fast-forwarded wholesale.
+Latest run:
+- Actions run: [#231](https://github.com/karyaberkah2025/aSelf/actions/runs/45974364214)
+- Commit: `d9a2e45cbfcdb5be36b1ec339874a7e02c58a523`
+- Static security gates: **PASS**.
+- Runtime lifecycle / TCB restart and capability-recovery probe: **FAIL**.
+
+Important evidence from #231:
+- The new dedicated delegated-cgroup parent was provisioned and validated.
+- The backend was observed under `/system.slice/system-frontier7a81d05aad.slice/frontier-backend-runtime-7a81d05aad.service`.
+- The run unit was observed in the same slice.
+- The worker path progressed far enough to produce a real `SandboxRunResult`; therefore this is materially beyond #209's `worker_execution: NOT_EXERCISED`.
+- Finalization then failed closed: `JournalIntegrityError: STOP_INTENT does not bind the canonical enrolled identity and start intent`.
+- The run was quarantined; abort retry was denied with `TCB_OPERATION_CAPABILITY_DENIED`.
+- Evidence reported `execution_status=CONTAINMENT_FAILED`, `termination_verified=false`, `cgroup_removed=false`, and an orphan cgroup path under the run unit's `init` subtree. The log explicitly reported that the actual worker pidfd remained live or unreadable after run-envelope finalization.
+
+**Verdict:** the cgroup placement/delegation correction has runtime evidence in #231, but end-to-end worker cleanup and TCB recovery are **FAIL / NOT ACCEPTED**. The WAL identity-binding/finalization failure is the immediate blocker. A live or unreadable worker pidfd and an unremoved cgroup are a serious containment failure; do not downplay them as a harmless test failure.
+
+## 3. Canonical cgroup topology — observed and intended
+
+The cgroup-v2 common-ancestor permission issue was real: a non-root writer needs permission to migrate a process through the relevant source/destination cgroup hierarchy. #221–#231 work moved the backend and run units under a dedicated systemd slice and delegated only the slice-root `cgroup.procs` write needed by the trusted backend.
+
+Observed #231 runtime path:
+- delegated parent: `/sys/fs/cgroup/system.slice/system-frontier7a81d05aad.slice`
+- backend unit: `system-frontier7a81d05aad.slice/frontier-backend-runtime-7a81d05aad.service`
+- run unit: `frontier-run@run-21ee4ba0b15749a0ae535c28.service`
+- the worker/TCB negative DAC probes denied access to delegated parent and run leaf control files for the worker identity.
+
+Source naming requires careful review before calling the topology final:
+- `ci/tcb_runtime_deployment_probe.py` constructs a dynamic slice name using `system-frontier{token}.slice`.
+- `systemd/frontier-run@.service` and controller defaults use the static fallback name `system-frontierruntime.slice`.
+- The runtime probe replaces that static template value with its dynamic per-run value and passes the matching dynamic delegated-parent path.
+- Do not silently normalize or rename these values in documentation or source. Reconcile the static fallback, daemon config, template, recovery identity, and deployment evidence in one reviewed change.
+
+The runtime evidence proves that the tested backend and run unit were placed in the same delegated slice for #231. It does **not** prove successful cleanup or complete lifecycle security.
+
+## 4. Qwen / Claude R17 review adjudication
+
+Donor checkpoint: `b919b84cb413d66c9db76def1bf4ae2974fa4bfb`. It was 12 commits ahead of the earlier TRUE LINE HEAD at review time. It is not canonical and must not be fast-forwarded wholesale.
 
 Confirmed / accepted:
-- The daemon's pending-reap attempt maps are initialized empty on each process start. The retry bound is per process, not durable across restarts. This is a liveness/resource-exhaustion concern, not evidence of a trust bypass. Durable retry accounting remains open.
-- `_wait_for_unit_gc` in the donor uses a boolean loaded/unloaded result. A same-name replacement invocation can be confused with the original Unit; a tri-state or richer identity observation is required before claiming exact GC.
-- `loaded is False` is a strict fail-closed guard; only exact NoSuchUnit evidence may establish absence.
-- The injected clock defaults to `time.monotonic`; tests and callers must not replace it with wall-clock time.
-- One transient observation exception currently blocks recovery. Any retry tolerance must remain bounded and must never turn a generic D-Bus error into GC evidence.
+- Pending-reap attempt maps are initialized empty on daemon restart. The retry bound is per process, not durable across restarts. This is a liveness/resource-exhaustion concern, not evidence of a trust bypass. Durable retry accounting remains open.
+- The donor's `_wait_for_unit_gc` uses a boolean loaded/unloaded result. A same-name replacement invocation can be confused with the original Unit; a richer observation is required before claiming exact GC.
+- `loaded is False` is a strict fail-closed guard; only exact `NoSuchUnit` evidence may establish absence.
+- The injected clock defaults to `time.monotonic`; callers/tests must not replace it with wall-clock time.
+- One transient observation exception currently blocks recovery. Any tolerance must remain bounded and must never turn a generic D-Bus error into GC evidence.
 
 Not yet validated:
-- Re-closing a D-Bus connection after an ambiguous close exception may be unsafe if the underlying library has partially closed/released the FD. Do not retry blindly until Jeepney 0.9.0 close semantics and FD ownership are verified.
+- Re-closing a D-Bus connection after an ambiguous close exception may be unsafe if the library partially closed/released the FD. Do not retry blindly until Jeepney 0.9.0 close semantics and FD ownership are verified.
 - Full UnitPin acquisition/ownership and fallback/admission behavior require source-level and runtime review on one identical SHA.
 - WAL crash windows, concurrent recovery serialization, and durable retry budget require dedicated tests.
 
-## Branch policy and cleanup
+## 5. Current blockers and review handoff
 
-- TRUE LINE is the only canonical engineering line.
+The next engineering checkpoint must address the **#231 observed failure first**, not reopen unrelated branches or repeat already-settled baseline discussion.
+
+Priority order:
+1. Reproduce and fix the canonical `STOP_INTENT` identity-binding mismatch. Trace the enrolled identity, durable start intent, WAL serialization, and stop-intent construction from the same run ID; preserve fail-closed behavior.
+2. Prove failure cleanup cannot leave a live/unreadable worker pidfd or populated orphan cgroup. Add an explicit recovery test for the exact #231 failure path.
+3. Reconcile static slice fallback naming with dynamic slice naming across controller defaults, daemon config, run template, deployment probe, and recovery identity.
+4. Resolve UnitPin close/ownership semantics against the actual Jeepney 0.9.0 implementation; do not blindly retry ambiguous close.
+5. Replace per-process-only reaper retry accounting with a durable, crash-safe bounded policy, or explicitly document and threat-model the residual liveness risk.
+6. Add tests for replacement InvocationID, transient D-Bus errors, WAL crash windows, and concurrent recovery serialization.
+
+### Required Qwen / Claude review packet
+
+Review the **same exact candidate SHA** after the source fix. Do not review a donor branch or a stale checkpoint.
+
+Provide reviewers:
+- canonical branch and exact candidate SHA;
+- complete diff from the previous canonical SHA;
+- full source spans for WAL start/stop intent creation and validation, UnitPin close/acquisition, reaper/admission, and cgroup slice configuration;
+- Actions run URL, job logs, JUnit, runtime evidence JSON, and cleanup artifacts;
+- explicit status for each claim: `PASS`, `FAIL`, `BLOCKED`, `NOT RUN`, or `NOT VALIDATED`.
+
+No claim of integration, security acceptance, or successful cleanup is permitted without evidence at that SHA.
+
+## 6. Branch policy and cleanup
+
+- TRUE LINE is the only canonical engineering line: `integration/v27-run173-round14-identity-fixes-2026-11-26`.
 - `main` is protected by project policy and must remain untouched.
-- The R17 review branch is a donor only; cherry-pick/reconcile selected fixes, never merge blindly.
+- The R17 review branch is a donor only; reconcile selected fixes, never merge blindly.
 - Branches previously compared as ancestors with zero unique commits against TRUE LINE and therefore safe deletion candidates:
   - `integration/actions-cleanup-regression-2026-11-25`
   - `integration/source-reconciliation-2026-11-23`
   - `integration/v26-adversarial-hardening-2026-11-26`
   - `integration/worker-credential-boundary-2026-11-25`
-- Deletion is pending because the available GitHub connector exposes no branch-delete operation. Do not claim deletion until verified.
+- These branches have **not** been deleted. The available GitHub connector does not expose a branch-delete operation. Do not claim deletion until independently verified.
 - Retain branches with unique history until their changes are reconciled. No new branch may be created without explicit owner direction.
 
-## Acceptance labels
+## 7. Acceptance vocabulary
 
 Use only:
 - `PASS`: exact test/probe completed successfully at the stated SHA.
@@ -95,21 +141,4 @@ Use only:
 - `NOT RUN`: no execution evidence.
 - `NOT VALIDATED`: insufficient evidence for the claim.
 
-Never infer production security acceptance from a green CI workflow. Require threat-model coverage, adversarial tests, independent review, and runtime evidence for each security boundary.
-
-## Runtime cgroup placement — correction after run #220
-
-Run #209 did **not** exercise the production worker launch (`worker_execution: NOT_EXERCISED`). Run #220 added that missing execution path and exposed a real cgroup-v2 containment rule, not a TCB capability-token defect.
-
-Linux cgroup-v2 requires a non-root writer to have write access to both the destination `cgroup.procs` and the `cgroup.procs` of the nearest common ancestor of source and destination. The #220 backend ran in `hosted-compute-agent.service`, while the worker target was under `/system.slice/frontier-run@…service/init`; the common ancestor was `/sys/fs/cgroup/system.slice`, whose `cgroup.procs` was not writable by the backend. The kernel correctly returned `clone3(CLONE_INTO_CGROUP) = EACCES`.
-
-The corrected topology uses one dedicated slice, e.g. `frontier-runtime.slice`:
-- The backend service and every `frontier-run@…service` are sibling units inside that slice.
-- The TCB verifies the authenticated backend PID is already below the configured delegated parent before enrollment and again immediately before prelaunch.
-- The slice directory remains root-owned and not writable by backend/worker. Only the slice root's `cgroup.procs` is delegated to the trusted backend UID/GID (owner-write only); this is the exact common-ancestor permission required by cgroup-v2.
-- The per-run unit's `init/cgroup.procs` remains backend-owned; worker UID remains unable to write any cgroup directory or `cgroup.procs`.
-- TCB and WAL-anchor services remain outside the delegated runtime slice.
-
-The TCB daemon configuration must contain an explicit dedicated cgroup path such as `/system.slice/system-frontierruntime.slice`. Its corresponding systemd slice unit name is `system-frontierruntime.slice`. Do not use `/system.slice` as the production delegated parent. The backend hosting service must also be placed in a child unit of the same slice. A deployment upgrade must drain/reconcile existing runs before moving the delegated parent; legacy run records outside the configured slice are not silently adopted.
-
-This topology is a proposed source-level correction until the real Linux lifecycle workflow passes. Do not call it runtime-validated before a new Actions run demonstrates successful clone3 worker execution and verified cleanup.
+A green CI workflow is not blanket production security acceptance. Require threat-model coverage, adversarial tests, independent review, and runtime evidence for each security boundary.
