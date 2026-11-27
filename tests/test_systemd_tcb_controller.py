@@ -10,10 +10,78 @@ from sandbox.systemd_tcb_controller import (
     SystemdTcbController,
     SystemdTcbLimits,
     TcbBlocked,
+    _acquire_unit_pin,
     _normalize_invocation_id,
 )
 from sandbox.execution_backend import SandboxLimits
 
+
+def test_acquire_unit_pin_replaces_closed_handle_and_removes_stale_pending_alias():
+    controller = object.__new__(SystemdTcbController)
+    run_id = "run-" + "a" * 24
+    closed_pin = SimpleNamespace(_closed=True)
+    new_pin = SimpleNamespace(_closed=False)
+    handle = SimpleNamespace(systemd_pin=closed_pin)
+    controller._pending_unit_pins = {run_id: closed_pin}
+    created = []
+
+    def factory(unit_name, *, timeout):
+        created.append((unit_name, timeout))
+        return new_pin
+
+    result = _acquire_unit_pin(
+        handle,
+        controller._pending_unit_pins,
+        run_id,
+        f"frontier-run@{run_id}.service",
+        3.0,
+        factory,
+    )
+
+    assert result is new_pin
+    assert handle.systemd_pin is new_pin
+    assert run_id not in controller._pending_unit_pins
+    assert created == [(f"frontier-run@{run_id}.service", 3.0)]
+
+
+def test_acquire_unit_pin_transfers_same_live_pin_out_of_pending_map():
+    run_id = "run-" + "b" * 24
+    pin = SimpleNamespace(_closed=False)
+    handle = SimpleNamespace(systemd_pin=pin)
+    pending = {run_id: pin}
+
+    def must_not_create(*_args, **_kwargs):
+        raise AssertionError("an already-live exact UnitPin must be reused")
+
+    result = _acquire_unit_pin(
+        handle, pending, run_id, f"frontier-run@{run_id}.service", 2.0,
+        must_not_create,
+    )
+
+    assert result is pin
+    assert handle.systemd_pin is pin
+    assert run_id not in pending
+
+
+def test_acquire_unit_pin_rejects_two_distinct_live_owners():
+    run_id = "run-" + "c" * 24
+    active = SimpleNamespace(_closed=False)
+    pending_pin = SimpleNamespace(_closed=False)
+    handle = SimpleNamespace(systemd_pin=active)
+    pending = {run_id: pending_pin}
+
+    with pytest.raises(TcbBlocked, match="two distinct live UnitPin owners"):
+        _acquire_unit_pin(
+            handle,
+            pending,
+            run_id,
+            f"frontier-run@{run_id}.service",
+            2.0,
+            lambda *_args, **_kwargs: pytest.fail("factory must not run"),
+        )
+
+    assert handle.systemd_pin is active
+    assert pending[run_id] is pending_pin
 
 
 @pytest.mark.parametrize(
