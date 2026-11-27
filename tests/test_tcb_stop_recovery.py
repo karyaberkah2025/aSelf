@@ -298,6 +298,44 @@ def test_non_done_systemd_result_never_creates_cleanup(tmp_path):
     assert "CLEANUP_VERIFIED" not in events
 
 
+def test_saved_stop_refuses_same_name_replacement_invocation(tmp_path):
+    _identity, journal, _pin, coordinator = setup(tmp_path)
+    coordinator.execute()
+    replacement = FakeUnitPin()
+    replacement.before["InvocationID"] = "c" * 32
+    replacement.before["ControlGroup"] = "/system.slice/frontier-run@replacement.service"
+    _identity, _journal, _pin, retry = setup_existing(tmp_path, journal, replacement)
+    before_head = journal.verify()[0]
+
+    with pytest.raises(
+        StopRecoveryBlocked,
+        match="recovered pinned InvocationID/ControlGroup mismatch",
+    ) as blocked:
+        retry.execute()
+
+    assert blocked.value.unit_pin is replacement
+    assert replacement.last_job_path is None
+    assert replacement.closed is False
+    assert journal.verify()[0] == before_head
+    replacement.close()
+
+
+def test_saved_stop_blocks_unknown_unit_load_observation(tmp_path):
+    _identity, journal, _pin, coordinator = setup(tmp_path)
+    coordinator.execute()
+    retry_pin = FakeUnitPin()
+    _identity, _journal, _pin, retry = setup_existing(
+        tmp_path, journal, retry_pin, loaded=None
+    )
+
+    with pytest.raises(StopRecoveryBlocked, match="non-boolean result"):
+        retry.execute()
+
+    assert retry_pin.last_job_path is None
+    assert retry_pin.closed is False
+    retry_pin.close()
+
+
 def test_timeout_can_be_retried_without_losing_prior_wal(tmp_path):
     pin = FakeUnitPin(error=TimeoutError("reply lost"))
     _identity, journal, _pin, coordinator = setup(tmp_path, pin=pin)
@@ -318,7 +356,7 @@ def test_timeout_can_be_retried_without_losing_prior_wal(tmp_path):
     assert result.mode == "DIRECT"
 
 
-def setup_existing(tmp_path, journal, pin):
+def setup_existing(tmp_path, journal, pin, *, loaded=True):
     identity = make_identity()
     start_body = dict(journal.run_start_intent().body)
     snapshot = {
@@ -338,7 +376,7 @@ def setup_existing(tmp_path, journal, pin):
         unit_pin_factory=lambda *_args, **_kwargs: pin,
         cgroup_reader=lambda: snapshot,
         path_reader=lambda: "same",
-        unit_is_loaded=lambda _unit: True,
+        unit_is_loaded=lambda _unit: loaded,
         pre_stop_provenance={
             "run_start_intent": start_body,
             "start_intent_sha256": "f" * 64,

@@ -475,10 +475,13 @@ class StopRecoveryCoordinator:
             ):
                 raise StopRecoveryBlocked("pre-stop pinned InvocationID/ControlGroup mismatch")
             if has_done and (
-                before.get("InvocationID") not in (self.identity.invocation_id, "")
-                or before.get("ControlGroup") not in (self.identity.control_group, "")
+                before.get("InvocationID") != self.identity.invocation_id
+                or before.get("ControlGroup") != self.identity.control_group
             ):
-                raise StopRecoveryBlocked("recovered pinned InvocationID/ControlGroup mismatch")
+                raise StopRecoveryBlocked(
+                    "recovered pinned InvocationID/ControlGroup mismatch",
+                    unit_pin=pin,
+                )
 
             head, entries = self.journal.verify()
             had_prior_stop_wal = any(
@@ -670,7 +673,8 @@ class StopRecoveryCoordinator:
             # the same systemd object cannot be collected/replaced while the
             # run is quarantined. The controller owns final close semantics.
             raise StopRecoveryBlocked(
-                "WAL verification/anchor failed; run is quarantined",
+                "WAL verification/anchor failed "
+                f"({type(exc).__name__}: {str(exc)[:256]}); run is quarantined",
                 unit_pin=pin,
             ) from exc
         except Exception as exc:
