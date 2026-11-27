@@ -1658,18 +1658,24 @@ def main():
                 + identity_probe.stderr[-2000:]
             )
         identity_result = json.loads(identity_probe.stdout)
+        evidence["backend_setpriv_preflight"] = identity_result
+        print(
+            "FRONTIER_SETPRIV_PREFLIGHT="
+            + json.dumps(identity_result, sort_keys=True),
+            flush=True,
+        )
         if (
             identity_result.get("uid") != [backend.pw_uid] * 3
             or identity_result.get("gid") != [backend.pw_gid] * 3
             or identity_result.get("groups") != []
-            or identity_result.get("status") != {{
+            or identity_result.get("status") != {
                 "CapEff": "0000000000000000",
                 "CapPrm": "0000000000000000",
                 "CapInh": "0000000000000000",
                 "CapBnd": "0000000000000000",
                 "CapAmb": "0000000000000000",
                 "NoNewPrivs": "1",
-            }}
+            }
         ):
             raise RuntimeError(
                 "setpriv backend identity probe did not satisfy launcher invariants: "
