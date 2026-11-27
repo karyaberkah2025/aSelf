@@ -345,7 +345,6 @@ def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
     assert policy["Delegate"] is True
     assert policy["DelegateSubgroup"] == "init"
     assert policy["KillMode"] == "control-group"
-    assert policy["Delegate"] is True
     assert policy["KillSignal"] == 15
     assert policy["FinalKillSignal"] == 9
     assert policy["SendSIGKILL"] is True
@@ -381,6 +380,8 @@ def test_pinned_dbus_policy_rejects_dropins_and_daemon_reload_drift():
         "Type": "exec",
         "ExitType": "cgroup",
         "Delegate": True,
+        "DelegateSubgroup": "init",
+        "Slice": "system-frontiertest.slice",
         "SendSIGKILL": True,
         "KillSignal": 15,
         "FinalKillSignal": 9,
@@ -608,7 +609,6 @@ def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
         "DropInPaths": [],
         "NeedDaemonReload": False,
     }
-    _attach_fake_systemd_pin(handle)
     _attach_fake_systemd_pin(handle)
     controller._show = lambda unit, name, check=False: handle.unit_policy[name]
     try:

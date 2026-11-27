@@ -305,3 +305,11 @@ Expected next validation: workflow run #238 on the exact implementation commit; 
 - Added strict negative tests for incorrect D-Bus wire types and assertions for the Unit/Service interface split. The test assertion now expects boolean `Delegate=True`.
 - The runtime backend transient unit now explicitly sets `TimeoutStopSec=5s` in addition to SIGTERM, SIGKILL, SendSIGKILL, and TimeoutStopFailureMode.
 - These are source/test corrections only; #238 remains FAIL and provides no runtime cleanup/recovery verdict. The next workflow number expected is #239.
+
+
+## Pre-run test fixture correction — explicit Service Slice property
+
+- While Actions #239 was executing on commit `9430c4dfaf56c5bc9aea6b3a9ff7d2a44e2214cd`, source review found the new D-Bus interface assertion expected a `Slice` read but its fake property fixture omitted `Slice`. This would cause a test-fixture KeyError, not a runtime systemd defect.
+- The fixture now includes `Slice=system-frontiertest.slice`, so the assertion actually verifies it is read from `org.freedesktop.systemd1.Service`.
+- Removed duplicate test assertion and duplicate fake UnitPin attachment. No production security predicate was relaxed.
+- This correction is isolated to test/docs. Actions #239 remains tied to its original commit and must be recorded separately from the next run.
