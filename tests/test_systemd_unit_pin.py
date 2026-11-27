@@ -155,6 +155,37 @@ def test_unit_ref_is_held_until_explicit_close(monkeypatch):
     pin.close()
     assert connection.calls[-1][1] == "Unref"
     assert connection.closed
+    assert pin._closed is True
+    assert pin._close_state == "RELEASED"
+
+
+def test_unit_pin_close_failure_remains_gc_unproven_and_can_be_retried(monkeypatch):
+    connection = install_fakes(monkeypatch)
+    pin = pinmod.SystemdUnitPin(UNIT)
+    original_close = connection.close
+    attempts = []
+
+    def fail_once():
+        attempts.append("close")
+        if len(attempts) == 1:
+            raise OSError("transient local D-Bus close failure")
+        original_close()
+
+    connection.close = fail_once
+
+    with pytest.raises(OSError, match="close failure"):
+        pin.close()
+
+    assert pin._closed is False
+    assert pin._close_state == "GC_UNPROVEN"
+    assert pin._referenced is False
+
+    pin.close()
+
+    assert pin._closed is True
+    assert pin._close_state == "RELEASED"
+    assert connection.closed is True
+    assert attempts == ["close", "close"]
 
 
 def test_stop_waits_for_sender_pinned_matching_job_removed_done(monkeypatch):
