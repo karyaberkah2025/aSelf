@@ -1624,6 +1624,7 @@ class SystemdTcbController:
             raise TcbBlocked("configured delegated parent cgroup is unavailable") from exc
         if not stat.S_ISDIR(parent_st.st_mode) or stat.S_ISLNK(parent_st.st_mode):
             raise TcbBlocked("configured delegated parent cgroup is not a real directory")
+        self._verify_delegated_parent_contract()
 
         recovered: list[dict[str, str]] = []
         systemd_roots: dict[str, Path] = {}
