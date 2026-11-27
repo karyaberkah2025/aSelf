@@ -41,6 +41,14 @@ EVIDENCE = Path(os.environ.get(
     "FRONTIER_TCB_RUNTIME_EVIDENCE",
     "evidence/github_actions_tcb_runtime_deployment.json",
 ))
+_RUN_ID_DIAGNOSTIC_RE = re.compile(r"run-[0-9a-f]{24}", re.ASCII)
+
+
+def _diagnostic_unit_name(run_id: object) -> str | None:
+    """Map only a canonical backend-issued run ID to its exact systemd unit."""
+    if type(run_id) is not str or _RUN_ID_DIAGNOSTIC_RE.fullmatch(run_id) is None:
+        return None
+    return f"frontier-run@{run_id}.service"
 
 
 def run(argv, *, check=True, timeout=30, env=None):
@@ -483,7 +491,7 @@ def wait_socket(socket_path: Path, service: str, timeout=30):
 
 def backend_probe_source(
     repo_path: Path, runtime: Path, ready: Path, go: Path,
-    final_path: Path, run_id: str, socket_path: Path
+    final_path: Path, failure_path: Path, run_id: str, socket_path: Path
 ) -> str:
     worker_probe_source = r'''
 import ctypes, json, os, struct
@@ -851,6 +859,29 @@ try:
         }}, sort_keys=True).encode("utf-8")
         worker_result = backend.execute_artifacts(
             "worker-source-probe", "worker-input-probe"
+        )
+        worker_run_id = getattr(worker_result, "run_id", None)
+        worker_failure = {
+            "schema": "frontier-worker-failure-diagnostic-v1",
+            "run_id": worker_run_id,
+            "unit_name": (
+                f"frontier-run@{worker_run_id}.service"
+                if type(worker_run_id) is str else None
+            ),
+            "execution_status": getattr(worker_result, "execution_status", None),
+            "exit_code": getattr(worker_result, "exit_code", None),
+            "timed_out": getattr(worker_result, "timed_out", None),
+            "output_limit_exceeded": getattr(worker_result, "output_limit_exceeded", None),
+            "isolation_status": getattr(worker_result, "isolation_status", None),
+            "termination_verified": getattr(worker_result, "termination_verified", None),
+            "cgroup_removed": getattr(worker_result, "cgroup_removed", None),
+            "cleanup_error": getattr(worker_result, "cleanup_error", None),
+            "orphan_cgroup_path": getattr(worker_result, "orphan_cgroup_path", None),
+            "report_artifact_id": getattr(worker_result, "report_artifact_id", None),
+            "verification_artifact_id": getattr(worker_result, "verification_artifact_id", None),
+        }
+        Path({str(failure_path)!r}).write_text(
+            json.dumps(worker_failure, sort_keys=True), encoding="utf-8"
         )
         if (
             worker_result.execution_status != "EXITED"
@@ -1656,10 +1687,14 @@ def main():
         ready = runtime / "ready.json"
         go = runtime / "go"
         final_path = runtime / "final.json"
+        worker_failure_path = runtime / "worker-failure.json"
         backend_script = runtime / "backend_probe.py"
         write(
             backend_script,
-            backend_probe_source(repo_path, runtime, ready, go, final_path, evidence["run_id"], socket_path).encode(),
+            backend_probe_source(
+                repo_path, runtime, ready, go, final_path, worker_failure_path,
+                evidence["run_id"], socket_path,
+            ).encode(),
             0o644, 0, 0,
         )
         attack_script = runtime / "worker_attack.py"
@@ -1965,11 +2000,24 @@ def main():
             # Preserve the pre-escalation systemd evidence before the probe's
             # outer finally block stops/cleans any remaining test units. This is
             # deliberately root-only diagnostics, not TCB cleanup evidence.
-            unit_name = report.get("unit_name")
+            worker_failure: dict[str, object] = {}
+            try:
+                parsed_failure = json.loads(worker_failure_path.read_text(encoding="utf-8"))
+                if isinstance(parsed_failure, dict):
+                    worker_failure = parsed_failure
+            except Exception as exc:
+                worker_failure = {
+                    "diagnostic_error": f"{type(exc).__name__}: {str(exc)[:240]}"
+                }
+            worker_run_id = worker_failure.get("run_id")
+            unit_name = _diagnostic_unit_name(worker_run_id)
             escalation: dict[str, object] = {
                 "authority": "CI_ROOT_ONLY_DIAGNOSTIC_NOT_TCB_RECOVERY",
                 "not_tcb_cleanup_evidence": True,
                 "unit_name": unit_name,
+                "source_run_id": worker_run_id,
+                "worker_failure": worker_failure,
+                "initial_enrollment_unit_name": report.get("unit_name"),
             }
             if (
                 type(unit_name) is str
@@ -2036,6 +2084,21 @@ def main():
                     except Exception as exc:
                         sample["path_error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
                         return sample
+                    try:
+                        kill_st = (path / "cgroup.kill").lstat()
+                        sample["cgroup_kill_control"] = {
+                            "present": stat.S_ISREG(kill_st.st_mode),
+                            "uid": kill_st.st_uid,
+                            "gid": kill_st.st_gid,
+                            "mode": oct(stat.S_IMODE(kill_st.st_mode)),
+                            "authority": "ROOT_DIAGNOSTIC_METADATA_ONLY_NO_WRITE",
+                        }
+                    except Exception as exc:
+                        sample["cgroup_kill_control"] = {
+                            "present": False,
+                            "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+                            "authority": "ROOT_DIAGNOSTIC_METADATA_ONLY_NO_WRITE",
+                        }
                     for filename in ("cgroup.events", "cgroup.procs", "pids.current"):
                         try:
                             raw = (path / filename).read_text(encoding="ascii").strip()
@@ -2109,7 +2172,10 @@ def main():
                         "status": "NOT_RUN_CONTROLGROUP_IDENTITY_MISMATCH"
                     }
             else:
-                escalation["status"] = "NOT_RUN_INVALID_UNIT_NAME"
+                escalation["status"] = (
+                    "NOT_RUN_MISSING_OR_INVALID_WORKER_RUN_ID"
+                    if unit_name is None else "NOT_RUN_INVALID_UNIT_NAME"
+                )
 
             evidence["post_stop_systemd_escalation_diagnostic"] = escalation
             raise RuntimeError(
@@ -2349,6 +2415,7 @@ def main():
             for filename, owner_uid, owner_gid in (
                 ("ready.json", backend.pw_uid, backend.pw_gid),
                 ("final.json", backend.pw_uid, backend.pw_gid),
+                ("worker-failure.json", backend.pw_uid, backend.pw_gid),
                 ("go", 0, 0),
             ):
                 candidate = runtime / filename

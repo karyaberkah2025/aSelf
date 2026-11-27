@@ -3,7 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from ci.tcb_runtime_deployment_probe import _register_owned_path, _remove_owned_path, _termination_mode_is_closed
+from ci.tcb_runtime_deployment_probe import (
+    _diagnostic_unit_name,
+    _register_owned_path,
+    _remove_owned_path,
+    _termination_mode_is_closed,
+)
 
 
 def test_cleanup_never_removes_a_path_not_created_by_the_probe(tmp_path: Path):
@@ -339,3 +344,13 @@ def test_cleanup_refuses_parent_owner_change_when_root_can_chown(tmp_path: Path)
             entry = registry.pop(owned, None)
             if entry is not None:
                 entry.close()
+
+
+
+def test_diagnostic_unit_name_uses_only_canonical_run_ids():
+    run_id = "run-" + "a" * 24
+    assert _diagnostic_unit_name(run_id) == f"frontier-run@{run_id}.service"
+    assert _diagnostic_unit_name("run-" + "a" * 23) is None
+    assert _diagnostic_unit_name("run-" + "g" * 24) is None
+    assert _diagnostic_unit_name("../run-" + "a" * 24) is None
+    assert _diagnostic_unit_name(None) is None
