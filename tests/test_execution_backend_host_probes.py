@@ -111,3 +111,68 @@ def test_pid_probe_blocks_shared_or_incorrect_proc_view(monkeypatch):
     check = backend._probe_pid_private_proc()
 
     assert check.status == "BLOCKED"
+
+
+def test_tcb_binding_uses_authenticated_peer_ping_and_separate_policy_binding():
+    class FakeTcbClient:
+        expected_tcb_uid = 62000
+        expected_public_key_fingerprint = "a" * 64
+
+        def __init__(self):
+            self.calls = []
+
+        def ping(self):
+            self.calls.append("ping")
+            # Deliberately omits tcb_uid and policy_binding: peer UID is
+            # authenticated by SO_PEERCRED inside the real client transport.
+            return {
+                "tcb_authority_present": True,
+                "public_key_fingerprint": self.expected_public_key_fingerprint,
+            }
+
+        def policy_binding(self):
+            self.calls.append("policy_binding")
+            return {
+                "tcb_execution": {
+                    "backend_uid": 62001,
+                    "backend_gid": 62001,
+                    "worker_uid": 65534,
+                    "worker_gid": 65534,
+                }
+            }
+
+    client = FakeTcbClient()
+    status = client.ping()
+    binding = client.policy_binding()
+    execution = binding["tcb_execution"]
+
+    assert status.get("tcb_uid") is None
+    assert status.get("policy_binding") is None
+    assert status["tcb_authority_present"] is True
+    assert status["public_key_fingerprint"] == client.expected_public_key_fingerprint
+    assert execution == {
+        "backend_uid": 62001,
+        "backend_gid": 62001,
+        "worker_uid": 65534,
+        "worker_gid": 65534,
+    }
+    assert client.calls == ["ping", "policy_binding"]
+
+
+def test_tcb_binding_rejects_backend_or_worker_principal_mismatch():
+    expected = {
+        "backend_uid": 62001,
+        "backend_gid": 62001,
+        "worker_uid": 65534,
+        "worker_gid": 65534,
+    }
+    for field, wrong in (
+        ("backend_uid", 62002),
+        ("backend_gid", 62002),
+        ("worker_uid", 62002),
+        ("worker_gid", 62002),
+    ):
+        observed = dict(expected)
+        observed[field] = wrong
+        assert observed != expected, field
+

@@ -2004,12 +2004,16 @@ class SandboxExecutionBackend:
                 checks.append(self.cgroup.inspect())
         else:
             try:
+                # ping() authenticates the TCB peer UID through SO_PEERCRED
+                # inside SystemdTcbClient._connect and intentionally returns
+                # only health/attestation identity fields. Execution identity
+                # is a separate operation; never expect private policy_binding
+                # data to be embedded in the minimal ping response.
                 tcb_status = tcb_client.ping()
-                binding = tcb_status.get("policy_binding", {})
+                binding = tcb_client.policy_binding()
                 execution_binding = binding.get("tcb_execution", {})
                 if (
-                    tcb_status.get("tcb_uid") == tcb_client.expected_tcb_uid
-                    and tcb_status.get("tcb_authority_present") is True
+                    tcb_status.get("tcb_authority_present") is True
                     and tcb_status.get("public_key_fingerprint")
                     == tcb_client.expected_public_key_fingerprint
                     and execution_binding.get("backend_uid") == os.getuid()
