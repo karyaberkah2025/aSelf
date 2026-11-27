@@ -159,6 +159,7 @@ class TcbRunHandle:
     post_control_group: str = ""
     initial_systemd_unit_policy_observed: Mapping[str, object] = field(default_factory=dict)
     initial_systemd_unit_policy_error: str | None = None
+    pre_stop_cgroup_kill_diagnostic: Mapping[str, object] = field(default_factory=dict)
 
 
 class SystemdTcbController:
@@ -1088,6 +1089,56 @@ class SystemdTcbController:
             result["snapshot_error"] = f"{type(exc).__name__}: {str(exc)[:240]}"
             return result
 
+        kill_probe: dict[str, object] = {
+            "authority": "TCB_PROCESS_OPEN_TEST_ONLY_NO_WRITE",
+            "write_performed": False,
+            "present": False,
+            "write_open": "NOT_ATTEMPTED",
+        }
+        kill_fd = -1
+        try:
+            kill_st = os.stat(
+                "cgroup.kill", dir_fd=handle.leaf_fd, follow_symlinks=False
+            )
+            kill_probe.update({
+                "present": True,
+                "uid": kill_st.st_uid,
+                "gid": kill_st.st_gid,
+                "mode": oct(stat.S_IMODE(kill_st.st_mode)),
+                "dev": kill_st.st_dev,
+                "ino": kill_st.st_ino,
+                "regular": stat.S_ISREG(kill_st.st_mode),
+            })
+            if not stat.S_ISREG(kill_st.st_mode):
+                kill_probe["write_open"] = "DENIED_NOT_REGULAR"
+            else:
+                kill_fd = os.open(
+                    "cgroup.kill",
+                    os.O_WRONLY
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=handle.leaf_fd,
+                )
+                opened_st = os.fstat(kill_fd)
+                kill_probe["write_open"] = (
+                    "ALLOWED_NO_WRITE"
+                    if (opened_st.st_dev, opened_st.st_ino)
+                    == (kill_st.st_dev, kill_st.st_ino)
+                    and stat.S_ISREG(opened_st.st_mode)
+                    else "DENIED_IDENTITY_MISMATCH"
+                )
+        except OSError as exc:
+            kill_probe["write_open"] = "DENIED"
+            kill_probe["errno"] = exc.errno
+            kill_probe["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        finally:
+            if kill_fd >= 0:
+                try:
+                    os.close(kill_fd)
+                except OSError as exc:
+                    kill_probe["close_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+        result["cgroup_kill_control"] = kill_probe
+
         reads: dict[str, bytes] = {}
         file_errors: dict[str, str] = {}
         for name in ("cgroup.events", "cgroup.procs", "pids.current"):
@@ -1271,6 +1322,9 @@ class SystemdTcbController:
                 "root_dev": root_st.st_dev, "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
                 "parent_ino": parent_st.st_ino,
                 "leaf_diagnostic": leaf_diagnostic,
+                "pre_stop_cgroup_kill_control": dict(
+                    handle.pre_stop_cgroup_kill_diagnostic
+                ),
             }
         except OSError as exc:
             # EBADF is a local descriptor-lifetime error, not kernel proof
@@ -2626,6 +2680,10 @@ class SystemdTcbController:
             )
             handle.systemd_pin = pin
             return pin
+
+        handle.pre_stop_cgroup_kill_diagnostic = dict(
+            self._read_leaf_cgroup_diagnostic(handle).get("cgroup_kill_control", {})
+        )
 
         coordinator = StopRecoveryCoordinator(
             identity=identity,

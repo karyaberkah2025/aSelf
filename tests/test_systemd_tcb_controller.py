@@ -1338,3 +1338,59 @@ def test_controller_close_attempts_all_fds_and_retains_uncertain_pending_pin(mon
                 real_close(fd)
             except OSError:
                 pass
+
+
+
+def test_delegated_leaf_snapshot_probes_cgroup_kill_open_without_writing(tmp_path):
+    leaf = tmp_path / "init"
+    leaf.mkdir()
+    (leaf / "cgroup.kill").write_text("sentinel", encoding="ascii")
+    (leaf / "cgroup.events").write_text("populated 0\n", encoding="ascii")
+    (leaf / "cgroup.procs").write_text("", encoding="ascii")
+    (leaf / "pids.current").write_text("0\n", encoding="ascii")
+    leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        snapshot = SystemdTcbController._read_leaf_cgroup_diagnostic(
+            SimpleNamespace(leaf_fd=leaf_fd), proc_root=tmp_path / "proc"
+        )
+        probe = snapshot["cgroup_kill_control"]
+        assert probe["present"] is True
+        assert probe["regular"] is True
+        assert probe["write_open"] == "ALLOWED_NO_WRITE"
+        assert probe["write_performed"] is False
+        assert (leaf / "cgroup.kill").read_text(encoding="ascii") == "sentinel"
+    finally:
+        os.close(leaf_fd)
+
+
+def test_delegated_leaf_snapshot_records_cgroup_kill_open_denial_without_writing(tmp_path, monkeypatch):
+    import errno
+
+    leaf = tmp_path / "init"
+    leaf.mkdir()
+    kill_file = leaf / "cgroup.kill"
+    kill_file.write_text("sentinel", encoding="ascii")
+    (leaf / "cgroup.events").write_text("populated 0\n", encoding="ascii")
+    (leaf / "cgroup.procs").write_text("", encoding="ascii")
+    (leaf / "pids.current").write_text("0\n", encoding="ascii")
+    leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    real_open = os.open
+
+    def deny_kill_open(path, flags, *args, **kwargs):
+        if path == "cgroup.kill" and kwargs.get("dir_fd") == leaf_fd and flags & os.O_WRONLY:
+            raise PermissionError(errno.EACCES, "synthetic DAC denial", str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_kill_open)
+    try:
+        snapshot = SystemdTcbController._read_leaf_cgroup_diagnostic(
+            SimpleNamespace(leaf_fd=leaf_fd), proc_root=tmp_path / "proc"
+        )
+        probe = snapshot["cgroup_kill_control"]
+        assert probe["present"] is True
+        assert probe["write_open"] == "DENIED"
+        assert probe["errno"] == errno.EACCES
+        assert probe["write_performed"] is False
+        assert kill_file.read_text(encoding="ascii") == "sentinel"
+    finally:
+        os.close(leaf_fd)
