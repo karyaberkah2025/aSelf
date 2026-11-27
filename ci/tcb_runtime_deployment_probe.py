@@ -1750,7 +1750,7 @@ def main():
             f"--unit={backend_unit}", f"--slice={delegated_slice}",
             "--property=Type=exec",
             f"--property=User={backend.pw_name}",
-            f"--property=Group={backend.gr_name}",
+            f"--property=Group={backend.pw_gid}",
             "--property=SupplementaryGroups=",
             "--property=NoNewPrivileges=yes",
             "--property=CapabilityBoundingSet=",
