@@ -3,7 +3,7 @@
 **Repository:** `karyaberkah2025/aSelf`  
 **Canonical branch alias:** `TRUE LINE`  
 **Permanent Git ref:** `integration/v27-run173-round14-identity-fixes-2026-11-26`  
-**Current recorded HEAD before this documentation commit:** `d9a2e45cbfcdb5be36b1ec339874a7e02c58a523`  
+**TRUE LINE HEAD entering this correction:** `e0b76a43fee67ec6daca96fc8fdd16d544875a94`  
 **Policy:** TRUE LINE is the sole canonical engineering line. Do not create replacement work branches or switch the canonical line. Advance this exact ref only through reviewed, tested commits. Keep `main` untouched.
 
 ## 1. Identity and continuity
@@ -41,7 +41,7 @@ The intended correction is `pre_stop_n_restarts=None` and `unit_pin=None`, with 
 
 ### Runs #221–#231 — production worker path now exercised, cleanup still failing
 
-All eleven cleanup-regression runs #221 through #231 on TRUE LINE completed with conclusion `failure`. Do not report this sequence as green.
+All twelve cleanup-regression runs #221 through #232 on TRUE LINE completed with conclusion `failure`. Do not report this sequence as green.
 
 Latest run:
 - Actions run: [#231](https://github.com/karyaberkah2025/aSelf/actions/runs/45974364214)
@@ -59,6 +59,36 @@ Important evidence from #231:
 - Evidence reported `execution_status=CONTAINMENT_FAILED`, `termination_verified=false`, `cgroup_removed=false`, and an orphan cgroup path under the run unit's `init` subtree. The log explicitly reported that the actual worker pidfd remained live or unreadable after run-envelope finalization.
 
 **Verdict:** the cgroup placement/delegation correction has runtime evidence in #231, but end-to-end worker cleanup and TCB recovery are **FAIL / NOT ACCEPTED**. The WAL identity-binding/finalization failure is the immediate blocker. A live or unreadable worker pidfd and an unremoved cgroup are a serious containment failure; do not downplay them as a harmless test failure.
+
+### Run #232 — documentation-only commit repeated the #231 runtime failure
+
+- Actions run: [#232](https://github.com/karyaberkah2025/aSelf/actions/runs/45974780659)
+- Commit: `e0b76a43fee67ec6daca96fc8fdd16d544875a94`
+- This commit changed `docs/TRUE_LINE.md` only; the runtime source remained the same as #231.
+- Static security gates: **PASS**.
+- TCB restart/capability-recovery probe: **FAIL**, with the same `STOP_INTENT does not bind the canonical enrolled identity and start intent` message.
+- Evidence artifact: [frontier-cleanup-regression-evidence](https://github.com/karyaberkah2025/aSelf/actions/runs/45974780659/artifacts/15186951362), SHA-256 `b3263aad97c7fd5980bf40695b6baec765edb269135729e2dd4da7aec2932dda`.
+
+### #231 root-cause adjudication — stale WAL cgroup-path predicate
+
+The mismatch is source-confirmed:
+
+- `StopRecoveryCoordinator._identity_body()` copies `identity.delegated_parent` into `STOP_INTENT.parent_path` and `identity.control_group` into `STOP_INTENT.control_group`.
+- `SystemdTcbController._validate_delegated_parent()` requires a dedicated `system-<name>.slice` that is a direct child of `/system.slice`.
+- Runtime evidence from #231 observed `/system.slice/system-frontier7a81d05aad.slice` as the delegated parent, with the run unit below that slice.
+- However, `StopRecoveryJournal._validate_event_body(STOP_INTENT)` still required `parent_path == "/system.slice"` and `control_group == "/system.slice/{unit_name}"`.
+
+Therefore the WAL rejected the actual TCB-enrolled topology using an obsolete pre-delegation path assumption. The error message mentions the combined identity/start-intent binding, but this specific failing predicate is the hard-coded cgroup path check. This is not evidence that the enrolled InvocationID, policy digest, payload digest, or start intent was forged.
+
+### Correction recorded in this source update
+
+- Validate the delegated parent as a canonical dedicated `system-<name>.slice` directly below `/system.slice`, matching the TCB controller's configured contract.
+- Validate the run `ControlGroup` as the exact direct child `{delegated_parent}/{unit_name}`.
+- Reject legacy `/system.slice` as the delegated parent, paths outside `/system.slice`, dot/dot-dot traversal, and nested/wrong run-unit paths.
+- Move WAL and StopRecoveryCoordinator test fixtures to the dedicated delegated-slice topology.
+- Add positive and negative regressions for the dynamic delegated parent and malformed path bindings.
+
+The source correction and regression tests are committed on TRUE LINE together with this record. The next cleanup-regression workflow is expected to be **#233**; its result remains **NOT RUN / NOT VALIDATED** until GitHub records the run and its logs are inspected.
 
 ## 3. Canonical cgroup topology — observed and intended
 

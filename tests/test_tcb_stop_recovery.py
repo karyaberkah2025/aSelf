@@ -36,7 +36,7 @@ class FakeUnitPin:
         self.closed = False
         self.before = {
             "InvocationID": "b" * 32,
-            "ControlGroup": "/system.slice/frontier-run@run-" + "a" * 24 + ".service",
+            "ControlGroup": "/system.slice/system-frontiertest.slice/frontier-run@run-" + "a" * 24 + ".service",
             "ActiveState": "active",
             "SubState": "running",
             "Restart": "no",
@@ -83,10 +83,10 @@ def make_identity():
         run_id="run-" + "a" * 24,
         unit_name="frontier-run@run-" + "a" * 24 + ".service",
         invocation_id="b" * 32,
-        control_group="/system.slice/frontier-run@run-" + "a" * 24 + ".service",
+        control_group="/system.slice/system-frontiertest.slice/frontier-run@run-" + "a" * 24 + ".service",
         cgroup_dev=11,
         cgroup_ino=22,
-        delegated_parent="/system.slice",
+        delegated_parent="/system.slice/system-frontiertest.slice",
         parent_dev=33,
         parent_ino=44,
         policy_digest="c" * 64,

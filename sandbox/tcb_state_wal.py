@@ -17,6 +17,7 @@ import os
 import re
 import stat
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any, Mapping, Protocol
 
 _RUN_ID_RE = re.compile(r"run-[0-9a-f]{24}\Z", re.ASCII)
@@ -110,6 +111,42 @@ class StopRecoveryJournal:
     @staticmethod
     def _nonnegative_int(value: object) -> bool:
         return type(value) is int and value >= 0
+
+    @staticmethod
+    def _valid_run_cgroup_binding(
+        parent_path: object,
+        control_group: object,
+        unit_name: str,
+    ) -> bool:
+        """Require a run unit directly below the TCB's dedicated system slice.
+
+        SystemdTcbController._validate_delegated_parent() accepts only a
+        dedicated system-<name>.slice directly below /system.slice. The
+        enrolled run's ControlGroup must in turn be the exact direct child
+        named by run_id. Keep this check structural and fail closed: do not
+        accept the old /system.slice parent, arbitrary absolute paths, or
+        dot/dot-dot traversal components.
+        """
+        if type(parent_path) is not str or type(control_group) is not str:
+            return False
+        if chr(0) in parent_path or chr(0) in control_group:
+            return False
+        parent = PurePosixPath(parent_path)
+        control = PurePosixPath(control_group)
+        return (
+            parent.is_absolute()
+            and control.is_absolute()
+            and parent.as_posix() == parent_path
+            and control.as_posix() == control_group
+            and not any(part in {".", ".."} for part in parent.parts + control.parts)
+            and parent.parent == PurePosixPath("/system.slice")
+            and parent.name.startswith("system-")
+            and parent.name.count("-") == 1
+            and parent.name.endswith(".slice")
+            and bool(parent.name[len("system-"):-len(".slice")])
+            and control.parent == parent
+            and control.name == unit_name
+        )
 
     @staticmethod
     def _job_path(value: object) -> bool:
@@ -216,8 +253,9 @@ class StopRecoveryJournal:
                 or type(body.get("invocation_id")) is not str
                 or re.fullmatch(r"[0-9a-f]{32}", body["invocation_id"]) is None
                 or body["invocation_id"] == "0" * 32
-                or body.get("control_group") != f"/system.slice/{unit_name}"
-                or body.get("parent_path") != "/system.slice"
+                or not cls._valid_run_cgroup_binding(
+                    body.get("parent_path"), body.get("control_group"), unit_name
+                )
                 or not cls._nonnegative_int(body.get("cgroup_dev"))
                 or not cls._nonnegative_int(body.get("cgroup_ino"))
                 or not cls._nonnegative_int(body.get("parent_dev"))
