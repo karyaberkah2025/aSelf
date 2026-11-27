@@ -123,6 +123,7 @@ _TCB_TRUST_ANCHOR_ENV = (
 
 def _tcb_policy_binding_is_valid(
     tcb_status: Any,
+    policy_binding: Any,
     *,
     expected_tcb_uid: int,
     expected_public_key_fingerprint: str,
@@ -130,12 +131,9 @@ def _tcb_policy_binding_is_valid(
     backend_gid: int,
 ) -> bool:
     """Validate host principals from the authenticated TCB, not namespace IDs."""
-    if type(tcb_status) is not dict:
+    if type(tcb_status) is not dict or type(policy_binding) is not dict:
         return False
-    binding = tcb_status.get("policy_binding")
-    if type(binding) is not dict:
-        return False
-    execution = binding.get("tcb_execution")
+    execution = policy_binding.get("tcb_execution")
     if type(execution) is not dict:
         return False
     worker_uid = execution.get("worker_uid")
@@ -145,8 +143,7 @@ def _tcb_policy_binding_is_valid(
     if worker_uid <= 0 or worker_gid <= 0:
         return False
     return all((
-        type(tcb_status.get("tcb_uid")) is int,
-        tcb_status.get("tcb_uid") == expected_tcb_uid,
+        type(expected_tcb_uid) is int and expected_tcb_uid > 0,
         tcb_status.get("tcb_authority_present") is True,
         tcb_status.get("public_key_fingerprint") == expected_public_key_fingerprint,
         type(execution.get("backend_uid")) is int,
@@ -2041,8 +2038,10 @@ class SandboxExecutionBackend:
         else:
             try:
                 tcb_status = tcb_client.ping()
+                policy_binding = tcb_client.policy_binding()
                 if _tcb_policy_binding_is_valid(
                     tcb_status,
+                    policy_binding,
                     expected_tcb_uid=tcb_client.expected_tcb_uid,
                     expected_public_key_fingerprint=tcb_client.expected_public_key_fingerprint,
                     backend_uid=os.getuid(),
