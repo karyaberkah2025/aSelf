@@ -32,6 +32,16 @@ _CLONE3_SYSCALL = 435
 class Clone3Unavailable(RuntimeError):
     """Atomic cgroup/pidfd enrollment is unavailable; execution must not fall back."""
 
+def _native_launcher_failure_stage(returncode: int | None) -> str:
+    """Decode the native launcher's documented fail-closed exit stages."""
+    return {
+        64: "fd_or_argument_contract",
+        65: "runtime_identity_or_capability_gate",
+        70: "clone3_syscall",
+        71: "pidfd_contract_after_clone3",
+        74: "native_error_channel_failure",
+    }.get(returncode, "unknown_or_signal_termination")
+
 
 class _CloneArgs(ctypes.Structure):
     _fields_ = [
@@ -426,10 +436,13 @@ def launch_with_native_clone3(
                 or len(received_fds) != 1
             ):
                 process.wait()
+                launcher_returncode = process.returncode
                 error_bytes = os.read(error_r, 4)
                 error_number = struct.unpack("i", error_bytes)[0] if len(error_bytes) == 4 else None
+                failure_stage = _native_launcher_failure_stage(launcher_returncode)
                 raise Clone3Unavailable(
-                    f"native clone3 launcher failed before enrollment; errno={error_number}"
+                    "native clone3 launcher failed before enrollment; "
+                    f"stage={failure_stage} returncode={launcher_returncode} errno={error_number}"
                 )
             pid, _status = struct.unpack("ii", payload)
             if pid <= 0:
