@@ -25,6 +25,9 @@ def _controller(tmp_path: Path, *, invocation: str, control_group: str):
 
     controller = object.__new__(SystemdTcbController)
     controller.cgroup_root = tmp_path
+    controller.delegated_parent = "/system.slice"
+    controller.delegated_parent_path = system_slice
+    controller._verify_delegated_parent_contract = lambda: None
     controller.state_dir = state
     controller.tcb_uid = os.getuid()
     controller.systemctl = "/bin/systemctl"
@@ -453,6 +456,9 @@ def _un_enrolled_recovery_controller(tmp_path):
     state.mkdir(mode=0o700)
     controller = object.__new__(SystemdTcbController)
     controller.cgroup_root = tmp_path
+    controller.delegated_parent = "/system.slice"
+    controller.delegated_parent_path = system_slice
+    controller._verify_delegated_parent_contract = lambda: None
     controller.state_dir = state
     controller.tcb_uid = os.getuid()
     controller.tcb_gid = os.getgid()
@@ -533,6 +539,9 @@ def test_startup_retry_quarantines_unverified_handle_without_stopping_or_closing
     handle = SimpleNamespace(identity=identity, systemd_pin=pin)
     controller = object.__new__(SystemdTcbController)
     controller.cgroup_root = tmp_path
+    controller.delegated_parent = "/system.slice"
+    controller.delegated_parent_path = system_slice
+    controller._verify_delegated_parent_contract = lambda: None
     controller.state_dir = state
     controller.tcb_uid = os.getuid()
     controller.tcb_gid = os.getgid()

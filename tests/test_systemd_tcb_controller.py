@@ -224,7 +224,7 @@ def test_process_cgroup_path_reads_exact_unified_membership(monkeypatch):
 
     def fake_read_text(path, *args, **kwargs):
         if path == Path("/proc/4242/cgroup"):
-            return "0::/system.slice/frontier-runtime.slice/backend.service\\n"
+            return "0::/system.slice/frontier-runtime.slice/backend.service\n"
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", fake_read_text)
@@ -428,7 +428,7 @@ def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
     leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     pin = SimpleNamespace(fd=root_fd, matches_current_path=lambda: True)
     handle = SimpleNamespace(
-        identity=SimpleNamespace(run_id=run_id),
+        identity=SimpleNamespace(run_id=run_id, backend_pid=4242),
         root_pin=pin,
         leaf_fd=leaf_fd,
         leaf_path=leaf,
@@ -454,7 +454,7 @@ def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
         "Type": "exec",
         "Restart": "no",
         "User": "frontier-backend",
-        "Slice": "system.slice",
+        "Slice": "system-frontier-runtime-test.slice",
         "Group": "frontier-backend",
         "Delegate": "yes",
         "DelegateSubgroup": "init",
@@ -501,7 +501,7 @@ def test_tcb_rejects_unit_root_limits_more_permissive_than_manifest(tmp_path):
     leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     pin = SimpleNamespace(fd=root_fd, matches_current_path=lambda: True)
     handle = SimpleNamespace(
-        identity=SimpleNamespace(run_id=run_id),
+        identity=SimpleNamespace(run_id=run_id, backend_pid=4242),
         root_pin=pin,
         leaf_fd=leaf_fd,
         leaf_path=leaf,
@@ -522,7 +522,7 @@ def test_tcb_rejects_unit_root_limits_more_permissive_than_manifest(tmp_path):
     handle.identity.unit_name = "frontier-run@unit.service"
     handle.unit_policy = {
         "User": "frontier-backend",
-        "Slice": "system.slice",
+        "Slice": "system-frontier-runtime-test.slice",
         "Group": "frontier-backend",
         "Delegate": "yes",
         "DelegateSubgroup": "init",
@@ -569,7 +569,7 @@ def test_tcb_rejects_systemd_unit_policy_drift_even_when_cgroup_files_match(tmp_
     pin = SimpleNamespace(fd=root_fd, matches_current_path=lambda: True)
     handle = SimpleNamespace(
         identity=SimpleNamespace(
-            run_id=run_id, unit_name="frontier-run@unit.service"
+            run_id=run_id, unit_name="frontier-run@unit.service", backend_pid=4242
         ),
         root_pin=pin,
         leaf_fd=leaf_fd,
@@ -790,7 +790,7 @@ def test_close_run_attempts_parent_and_unitpin_after_root_pin_close_error(tmp_pa
     read_fd, write_fd = os.pipe()
     unit_pin = UnitPin()
     handle = SimpleNamespace(
-        identity=SimpleNamespace(run_id=run_id),
+        identity=SimpleNamespace(run_id=run_id, backend_pid=4242),
         cgroup_proof_fds={},
         leaf_fd=read_fd,
         root_pin=FaultingPin("root", raises=True),
@@ -833,7 +833,7 @@ def test_close_run_retains_unitpin_when_connection_close_is_uncertain():
 
     unit_pin = ClosedStateUncertainUnitPin()
     handle = SimpleNamespace(
-        identity=SimpleNamespace(run_id=run_id),
+        identity=SimpleNamespace(run_id=run_id, backend_pid=4242),
         cgroup_proof_fds={},
         leaf_fd=-1,
         root_pin=SimpleNamespace(close=lambda: None),

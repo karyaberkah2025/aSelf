@@ -309,7 +309,7 @@ class SystemdTcbController:
         launcher_path: str | Path,
         launcher_sha256: str,
         cgroup_root: str | Path = "/sys/fs/cgroup",
-        delegated_parent: str = "/system.slice",
+        delegated_parent: str = "/system.slice/frontier-runtime.slice",
         systemd_run: str = "/usr/bin/systemd-run",
         systemctl: str = "/usr/bin/systemctl",
         limits: SystemdTcbLimits | None = None,
@@ -451,13 +451,13 @@ class SystemdTcbController:
         path = PurePosixPath(value)
         if path.as_posix() != value:
             raise ValueError("delegated_parent must be canonical")
-        if value != "/system.slice" and (
+        if (
             path.parent != PurePosixPath("/system.slice")
             or not path.name.endswith(".slice")
             or path.name == "system.slice"
         ):
             raise ValueError(
-                "delegated_parent must be /system.slice or a dedicated direct child slice"
+                "delegated_parent must be a dedicated direct child slice below /system.slice"
             )
         return value
 
@@ -529,7 +529,7 @@ class SystemdTcbController:
     def tcb_authority_present(self) -> bool:
         if os.getuid() != self.tcb_uid or os.getgid() != self.tcb_gid:
             return False
-        delegated_parent = getattr(self, "delegated_parent", "/system.slice")
+        delegated_parent = getattr(self, "delegated_parent", "/system.slice/frontier-runtime.slice")
         if (
             self._self_cgroup_path == delegated_parent
             or self._self_cgroup_path.startswith(delegated_parent.rstrip("/") + "/")
@@ -560,8 +560,8 @@ class SystemdTcbController:
                 "User": "frontier-backend",
                 "Slice": (
                     "system.slice"
-                    if getattr(self, "delegated_parent", "/system.slice") == "/system.slice"
-                    else "system-" + PurePosixPath(self.delegated_parent).name
+                    if getattr(self, "delegated_parent", "/system.slice/frontier-runtime.slice") == "/system.slice"
+                    else "system-" + PurePosixPath(getattr(self, "delegated_parent", "/system.slice/frontier-runtime.slice")).name
                 ),
                 "Group": "frontier-backend",
                 "Delegate": "yes",
