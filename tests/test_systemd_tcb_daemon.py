@@ -587,11 +587,12 @@ def test_pending_rebind_is_autonomously_reaped_by_tcb_without_backend_capability
     }]
     daemon._operation_capabilities = {}
     daemon._pending_reap_retry_at = {}
+    daemon._pending_reap_attempts = {}
     monkeypatch.setattr(
         systemd_tcb_daemon,
         "evaluate_run_envelope",
         lambda *_args, **_kwargs: SimpleNamespace(
-            verified=False, status="QUARANTINED",
+            is_trusted=lambda: False, status="QUARANTINED",
             code="ERR_OOM_EVIDENCE_UNKNOWN",
         ),
     )
@@ -626,6 +627,7 @@ def test_pending_rebind_reaper_retries_without_restoring_peer_capability():
         "status": "CAPABILITY_REBIND_PENDING",
     }]
     daemon._pending_reap_retry_at = {}
+    daemon._pending_reap_attempts = {}
     daemon._reap_pending_recoveries()
 
     assert daemon.startup_recovery[0]["status"] == "CAPABILITY_REBIND_PENDING"
@@ -830,7 +832,7 @@ def test_tcb_handler_denies_same_uid_run_operation_without_capability(monkeypatc
     daemon.allowed_client_uids = {os.getuid()}
     daemon.controller = Controller()
     daemon._operation_capabilities = {}
-    daemon.startup_recovery = ()
+    daemon.startup_recovery = []
     peer = (os.getpid(), os.getuid(), os.getgid())
     pidfd = os.pidfd_open(peer[0], 0)
     daemon._register_operation_capabilities(
@@ -919,7 +921,9 @@ def _start_selector_daemon(tmp_path: Path, *, max_connections=8, timeout=1.0):
     daemon.max_request_bytes = 4096
     daemon._operation_capabilities = {}
     daemon.controller = _PingController()
-    daemon.startup_recovery = ()
+    daemon.startup_recovery = []
+    daemon._pending_reap_retry_at = {}
+    daemon._pending_reap_attempts = {}
 
     stop_event = threading.Event()
     thread = threading.Thread(
@@ -1189,3 +1193,121 @@ def test_tcb_config_bounds_active_connections_and_request_size(monkeypatch):
     for value in (0, -1, 64 * 1024 + 1, True, "1024"):
         with pytest.raises(ValueError, match="max_request_bytes"):
             systemd_tcb_daemon.SystemdTcbDaemon(_config(max_request_bytes=value))
+
+
+def test_reaper_fails_loudly_when_constructor_state_is_missing():
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    with pytest.raises(AttributeError):
+        daemon._reap_pending_recoveries()
+
+
+def test_reaper_processes_at_most_one_pending_run_per_selector_turn(monkeypatch):
+    from types import SimpleNamespace
+
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    run_ids = ["run-" + "1" * 24, "run-" + "2" * 24]
+    handles = {
+        run_id: SimpleNamespace(identity=SimpleNamespace(run_id=run_id))
+        for run_id in run_ids
+    }
+    stopped = []
+
+    class Controller:
+        _runs = handles
+        expected_public_key_fingerprint = "a" * 64
+
+        def stop_exact_invocation(self, identity, _timeout):
+            stopped.append(identity.run_id)
+
+        def observe_after_stop(self, _identity):
+            return object()
+
+        def attest_after_stop(self, _identity, _observation):
+            return SimpleNamespace(
+                enrollment_signature=object(), observation_signature=object(),
+                public_key=b"public", key_id="test-key",
+            )
+
+        def close_run(self, handle):
+            self._runs.pop(handle.identity.run_id)
+
+        def configure_startup_admission(self, _recovery):
+            pass
+
+    daemon.controller = Controller()
+    daemon.startup_recovery = [
+        {"run_id": run_id, "status": "CAPABILITY_REBIND_PENDING"}
+        for run_id in run_ids
+    ]
+    daemon._operation_capabilities = {}
+    daemon._pending_reap_retry_at = {}
+    daemon._pending_reap_attempts = {}
+    monkeypatch.setattr(
+        systemd_tcb_daemon,
+        "evaluate_run_envelope",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            is_trusted=lambda: False, status="QUARANTINED",
+            code="ERR_OOM_EVIDENCE_UNKNOWN",
+        ),
+    )
+
+    daemon._reap_pending_recoveries()
+    assert stopped == [run_ids[0]]
+    assert daemon.startup_recovery[0]["status"] == "TERMINATED_ORPHAN_INCOMPLETE"
+    assert daemon.startup_recovery[1]["status"] == "CAPABILITY_REBIND_PENDING"
+
+
+def test_retry_selector_timeout_uses_earliest_absolute_deadline():
+    run_a = "run-" + "a" * 24
+    run_b = "run-" + "b" * 24
+    assert systemd_tcb_daemon.SystemdTcbDaemon._pending_reap_select_timeout(
+        {run_a: 125.0, run_b: 140.0}, 100.0
+    ) == 25.0
+    assert systemd_tcb_daemon.SystemdTcbDaemon._pending_reap_select_timeout(
+        {run_a: 99.0}, 100.0
+    ) == 0.0
+    assert systemd_tcb_daemon.SystemdTcbDaemon._pending_reap_select_timeout(
+        {run_a: 125.0}, 100.0, [run_a, run_b]
+    ) == 0.0
+
+
+def test_reaper_exhausted_retry_budget_blocks_and_alerts(caplog):
+    from types import SimpleNamespace
+
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    run_id = "run-" + "f" * 24
+    handle = SimpleNamespace(identity=SimpleNamespace(run_id=run_id))
+    configured = []
+
+    class Controller:
+        _runs = {run_id: handle}
+
+        def stop_exact_invocation(self, *_args):
+            raise RuntimeError("permanent systemd failure")
+
+        def configure_startup_admission(self, recovery):
+            configured.append(recovery[0]["status"])
+
+    daemon.controller = Controller()
+    daemon.startup_recovery = [{
+        "run_id": run_id,
+        "status": "CAPABILITY_REBIND_PENDING",
+    }]
+    daemon._pending_reap_retry_at = {}
+    daemon._pending_reap_attempts = {}
+    daemon._pending_reap_attempts = {run_id: 4}
+    with caplog.at_level("CRITICAL"):
+        daemon._reap_pending_recoveries()
+
+    assert daemon.startup_recovery[0]["status"] == "CAPABILITY_REBIND_BLOCKED"
+    assert run_id not in daemon._pending_reap_retry_at
+    assert run_id not in daemon._pending_reap_attempts
+    assert configured == ["CAPABILITY_REBIND_BLOCKED"]
+    assert "TCB_PENDING_REAP_EXHAUSTED" in caplog.text
+

@@ -36,6 +36,8 @@ def _daemon(recovery):
 
 
 QUARANTINED = [
+    "CAPABILITY_REBIND_PENDING",
+    "CAPABILITY_REBIND_BLOCKED",
     "QUARANTINED",
     "QUARANTINED_NO_ENROLLMENT",
     "QUARANTINED_START_JOB_NO_ENROLLMENT",
@@ -94,7 +96,7 @@ def test_missing_malformed_or_unknown_reconciliation_globally_blocks(recovery):
 
 def test_dispatch_blocks_same_quarantined_run_without_exposing_reason():
     run_id = "run-" + "a" * 24
-    daemon = _daemon([{"run_id": run_id, "status": "QUARANTINED_START_INTENT_NO_ENROLLMENT"}])
+    daemon = _daemon([{"run_id": run_id, "status": "CAPABILITY_REBIND_PENDING"}])
     conn = _ReplySocket()
 
     daemon._handle_packet(

@@ -12,6 +12,7 @@ import os
 import re
 import stat
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
@@ -321,15 +322,35 @@ def classify_envelope_termination(
     return envelope_empty and launcher_pidfd_readable is True
 
 
+class RunEnvelopeStatus(str, Enum):
+    VERIFIED = "VERIFIED"
+    UNTRUSTED = "UNTRUSTED"
+    QUARANTINED = "QUARANTINED"
+    INCOMPLETE = "INCOMPLETE"
+    PROTOTYPE_ONLY = "PROTOTYPE_ONLY"
+
+    def __str__(self) -> str:
+        return self.value
+
+
 @dataclass(frozen=True)
 class RunEnvelopeVerdict:
-    status: str
+    status: RunEnvelopeStatus
     code: str
     reasons: tuple[str, ...]
 
-    @property
-    def verified(self) -> bool:
-        return self.status == "VERIFIED" and self.code == "RUN_ENVELOPE_CLOSED"
+    def __post_init__(self) -> None:
+        if type(self.status) is str:
+            object.__setattr__(self, "status", RunEnvelopeStatus(self.status))
+        elif not isinstance(self.status, RunEnvelopeStatus):
+            raise TypeError("run-envelope status must be a registered RunEnvelopeStatus")
+
+    def is_trusted(self) -> bool:
+        """The single authoritative trust decision for run-envelope verdicts."""
+        return (
+            self.status is RunEnvelopeStatus.VERIFIED
+            and self.code == "RUN_ENVELOPE_CLOSED"
+        )
 
 
 class RunEnvelopeController(Protocol):
@@ -484,21 +505,32 @@ def evaluate_run_envelope(
     }
     failed = tuple(name for name, passed in checks.items() if passed is not True)
     if failed:
+        failed_set = set(failed)
         if (
-            failed == ("oom_kill_zero",)
+            failed_set == {"oom_kill_zero"}
             and verified_gc
             and observation.oom_kill_count is None
         ):
             return RunEnvelopeVerdict(
-                "QUARANTINED",
+                RunEnvelopeStatus.QUARANTINED,
                 "ERR_OOM_EVIDENCE_UNKNOWN",
                 (
                     "cleanup is proven, but Unit-GC removed the final OOM evidence; "
                     "artifact must not be admitted as trusted",
                 ),
             )
+        if (
+            failed_set == {"oom_kill_zero"}
+            and type(observation.oom_kill_count) is int
+            and observation.oom_kill_count > 0
+        ):
+            return RunEnvelopeVerdict(
+                RunEnvelopeStatus.UNTRUSTED,
+                "ERR_OOM_OBSERVED",
+                ("one or more OOM kills were observed; artifact is not trusted",),
+            )
         return RunEnvelopeVerdict(
-            "INCOMPLETE",
+            RunEnvelopeStatus.INCOMPLETE,
             "ERR_RUN_ENVELOPE_NOT_CLOSED",
             failed,
         )
@@ -555,7 +587,7 @@ def evaluate_run_envelope(
                 "ERR_TCB_ATTESTATION_INVALID",
                 ("Ed25519 enrollment or stop-observation signature verification failed",),
             )
-        return RunEnvelopeVerdict("VERIFIED", "RUN_ENVELOPE_CLOSED", ())
+        return RunEnvelopeVerdict(RunEnvelopeStatus.VERIFIED, "RUN_ENVELOPE_CLOSED", ())
 
     # Backward-compatible HMAC verification is retained for the disposable
     # CI prototype only. It is symmetric and cannot be verified offline without

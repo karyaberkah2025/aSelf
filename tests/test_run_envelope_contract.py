@@ -8,6 +8,8 @@ import pytest
 from sandbox.run_envelope import (
     CgroupDirectoryPin,
     RunEnvelopeIdentity,
+    RunEnvelopeStatus,
+    RunEnvelopeVerdict,
     RunEnvelopeObservation,
     build_enrollment_record_digest,
     evaluate_run_envelope,
@@ -106,7 +108,7 @@ def test_unit_gc_without_final_oom_evidence_is_quarantined():
     verdict = evaluate_run_envelope(item, seen)
     assert verdict.status == "QUARANTINED"
     assert verdict.code == "ERR_OOM_EVIDENCE_UNKNOWN"
-    assert not verdict.verified
+    assert not verdict.is_trusted()
 
 
 def test_run_envelope_requires_full_identity_and_independent_closure():
@@ -118,7 +120,7 @@ def test_run_envelope_requires_full_identity_and_independent_closure():
     assert verdict.reasons == (
         "authenticated external TCB enrollment/observation MAC is absent",
     )
-    assert not verdict.verified
+    assert not verdict.is_trusted()
 
 
 @pytest.mark.parametrize(
@@ -163,7 +165,7 @@ def test_any_identity_or_evidence_gap_is_incomplete(field, value):
     seen = replace(observation(item), **{field: value})
     verdict = evaluate_run_envelope(item, seen)
     assert verdict.status == "INCOMPLETE"
-    assert not verdict.verified
+    assert not verdict.is_trusted()
 
 
 def test_identity_rejects_non_child_cgroup_and_wrong_unit():
@@ -292,7 +294,7 @@ def test_boolean_tcb_claims_and_plain_record_digest_cannot_issue_verified():
     verdict = evaluate_run_envelope(item, seen)
     assert verdict.status == "INCOMPLETE"
     assert verdict.code == "ERR_TCB_ATTESTOR_NOT_INTEGRATED"
-    assert not verdict.verified
+    assert not verdict.is_trusted()
 
 
 def test_finalizer_fails_closed_on_controller_stop_failure():
@@ -323,7 +325,7 @@ def test_blank_invocation_id_requires_complete_anchored_stop_proof():
     unanchored = replace(baseline, stop_wal_verified=False)
     verdict = evaluate_run_envelope(item, unanchored)
     assert verdict.status == "INCOMPLETE"
-    assert not verdict.verified
+    assert not verdict.is_trusted()
     assert "stop_wal_verified" in verdict.reasons
 
 
@@ -376,3 +378,51 @@ def test_cgroup_directory_pin_close_error_cannot_double_close_reused_fd(
         os.fstat(replacement_fd)
     finally:
         real_close(replacement_fd)
+
+
+@pytest.mark.parametrize("status", list(RunEnvelopeStatus))
+def test_only_verified_closed_status_is_trusted(status):
+    verdict = RunEnvelopeVerdict(status, "RUN_ENVELOPE_CLOSED", ())
+    assert verdict.is_trusted() is (status is RunEnvelopeStatus.VERIFIED)
+    if status is RunEnvelopeStatus.VERIFIED:
+        assert not RunEnvelopeVerdict(status, "OTHER_CODE", ()).is_trusted()
+
+
+def test_unit_gc_unknown_oom_with_another_failed_gate_is_incomplete():
+    item = identity()
+    seen = replace(
+        observation(item),
+        termination_mode="VERIFIED_GC",
+        unit_gc_verified=True,
+        populated=None,
+        oom_kill_count=None,
+        resource_policy_verified=False,
+    )
+    verdict = evaluate_run_envelope(item, seen)
+    assert verdict.status is RunEnvelopeStatus.INCOMPLETE
+    assert verdict.code == "ERR_RUN_ENVELOPE_NOT_CLOSED"
+    assert "oom_kill_zero" in verdict.reasons
+    assert "resource_policy_verified" in verdict.reasons
+    assert not verdict.is_trusted()
+
+
+def test_positive_oom_evidence_has_explicit_untrusted_verdict():
+    item = identity()
+    seen = replace(observation(item), oom_kill_count=1)
+    verdict = evaluate_run_envelope(item, seen)
+    assert verdict.status is RunEnvelopeStatus.UNTRUSTED
+    assert verdict.code == "ERR_OOM_OBSERVED"
+    assert not verdict.is_trusted()
+
+
+def test_verdict_consumers_use_only_the_central_trust_decision():
+    from pathlib import Path
+    import re
+
+    root = Path(__file__).resolve().parents[1]
+    for relative in (
+        "sandbox/systemd_tcb_daemon.py",
+        "sandbox/systemd_tcb_controller.py",
+    ):
+        source = (root / relative).read_text(encoding="utf-8")
+        assert re.search(r"\bverdict\.verified\b", source) is None, relative

@@ -6,6 +6,7 @@ import errno
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import secrets
@@ -22,6 +23,9 @@ from sandbox.run_envelope import evaluate_run_envelope
 from sandbox.systemd_tcb_controller import SystemdTcbController
 from sandbox.tcb_anchor_client import SocketMonotonicAnchor
 from sandbox.fd_hygiene import close_fds, cmsg_cloexec_flag, extract_scm_rights_fds
+
+_LOGGER = logging.getLogger(__name__)
+_MAX_PENDING_REAP_ATTEMPTS = 5
 
 
 _UCRED = struct.Struct("3i")
@@ -241,9 +245,10 @@ class SystemdTcbDaemon:
             wal_anchor=self.wal_anchor,
         )
         self.startup_recovery = self.controller.recover_startup_orphans()
+        self._pending_reap_retry_at: dict[str, float] = {}
+        self._pending_reap_attempts: dict[str, int] = {}
         self.controller.configure_startup_admission(self.startup_recovery)
         self._restore_recovered_operation_capabilities()
-        self._pending_reap_retry_at: dict[str, float] = {}
         self._reap_pending_recoveries()
         self.controller.configure_startup_admission(self.startup_recovery)
 
@@ -457,20 +462,42 @@ class SystemdTcbDaemon:
             )
 
     def _reap_pending_recoveries(self) -> None:
-        """Autonomously terminate recovered runs whose bearer capabilities cannot be rebound.
+        """Terminate at most one due recovered run per selector turn.
 
-        A daemon restart invalidates the old process-local pidfd and all bearer
-        tokens. Until a durable reconnect/epoch protocol exists, only the TCB
-        may perform cleanup; the backend is not asked to authorize its own abort.
-        This is deliberately destructive to in-flight work but preserves the
-        security invariant that no unproven peer regains run authority.
+        Daemon restart invalidates process-local pidfds and bearer tokens.
+        Until a durable reconnect/epoch protocol exists, the TCB alone performs
+        identity-bound cleanup. This intentionally trades in-flight availability
+        for fail-closed revocation.
         """
-        now = time.monotonic()
-        retry_schedule = getattr(self, "_pending_reap_retry_at", None)
+        # These fields are constructor invariants. Missing state is a production
+        # defect and must fail loudly instead of silently skipping cleanup.
+        retry_schedule = self._pending_reap_retry_at
+        retry_attempts = self._pending_reap_attempts
+        recovery_items = self.startup_recovery
         if type(retry_schedule) is not dict:
-            retry_schedule = {}
-            self._pending_reap_retry_at = retry_schedule
-        recovery_items = getattr(self, "startup_recovery", ())
+            raise RuntimeError("reaper retry state invariant is violated")
+        if type(retry_attempts) is not dict:
+            raise RuntimeError("reaper attempt state invariant is violated")
+        if type(recovery_items) is not list:
+            raise RuntimeError("reaper startup recovery state invariant is violated")
+
+        now = time.monotonic()
+        pending_run_ids = {
+            item.get("run_id")
+            for item in recovery_items
+            if type(item) is dict
+            and item.get("status") == "CAPABILITY_REBIND_PENDING"
+            and type(item.get("run_id")) is str
+        }
+        # Remove deadlines for terminal or disappeared runs.
+        for run_id in tuple(retry_schedule):
+            if run_id not in pending_run_ids:
+                retry_schedule.pop(run_id, None)
+        for run_id in tuple(retry_attempts):
+            if run_id not in pending_run_ids:
+                retry_attempts.pop(run_id, None)
+
+        selected = None
         for item in recovery_items:
             if type(item) is not dict or item.get("status") != "CAPABILITY_REBIND_PENDING":
                 continue
@@ -478,53 +505,104 @@ class SystemdTcbDaemon:
             if type(run_id) is not str:
                 item["status"] = "CAPABILITY_REBIND_BLOCKED"
                 item["reason"] = "pending recovery omitted a canonical run ID"
+                self.controller.configure_startup_admission(recovery_items)
                 continue
             retry_at = retry_schedule.get(run_id, 0.0)
+            if type(retry_at) not in (int, float) or not math.isfinite(retry_at):
+                raise RuntimeError("reaper retry deadline is malformed")
             if now < retry_at:
                 continue
-            handle = self.controller._runs.get(run_id)
-            if handle is None:
+            selected = (item, run_id)
+            break
+
+        if selected is None:
+            return
+
+        item, run_id = selected
+        handle = self.controller._runs.get(run_id)
+        if handle is None:
+            item["status"] = "CAPABILITY_REBIND_BLOCKED"
+            item["reason"] = "pending recovery has no identity-bearing TCB handle"
+            retry_schedule.pop(run_id, None)
+            retry_attempts.pop(run_id, None)
+            self.controller.configure_startup_admission(recovery_items)
+            return
+
+        try:
+            self.controller.stop_exact_invocation(handle.identity, 8.0)
+            observation = self.controller.observe_after_stop(handle.identity)
+            bundle = self.controller.attest_after_stop(handle.identity, observation)
+            verdict = evaluate_run_envelope(
+                handle.identity,
+                observation,
+                enrollment_signature=bundle.enrollment_signature,
+                observation_signature=bundle.observation_signature,
+                attestation_public_key=bundle.public_key,
+                expected_key_id=bundle.key_id,
+                expected_public_key_fingerprint=(
+                    self.controller.expected_public_key_fingerprint
+                ),
+            )
+            self.controller.close_run(handle)
+            self._revoke_operation_capabilities(run_id)
+            item["status"] = (
+                "TERMINATED_ORPHAN_VERIFIED"
+                if verdict.is_trusted()
+                else "TERMINATED_ORPHAN_INCOMPLETE"
+            )
+            item["reason"] = (
+                "TCB autonomously stopped the recovered run after daemon restart; "
+                f"trust_verdict={verdict.status}:{verdict.code}"
+            )
+            retry_schedule.pop(run_id, None)
+            retry_attempts.pop(run_id, None)
+            self.controller.configure_startup_admission(recovery_items)
+        except Exception as exc:
+            # Keep the identity-bearing handle and UnitPin. Retry is performed
+            # on a later selector turn; no bearer token is restored.
+            attempts = retry_attempts.get(run_id, 0) + 1
+            retry_attempts[run_id] = attempts
+            if attempts >= _MAX_PENDING_REAP_ATTEMPTS:
                 item["status"] = "CAPABILITY_REBIND_BLOCKED"
-                item["reason"] = "pending recovery has no identity-bearing TCB handle"
-                retry_schedule.pop(run_id, None)
-                continue
-            try:
-                self.controller.stop_exact_invocation(handle.identity, 8.0)
-                observation = self.controller.observe_after_stop(handle.identity)
-                bundle = self.controller.attest_after_stop(handle.identity, observation)
-                verdict = evaluate_run_envelope(
-                    handle.identity,
-                    observation,
-                    enrollment_signature=bundle.enrollment_signature,
-                    observation_signature=bundle.observation_signature,
-                    attestation_public_key=bundle.public_key,
-                    expected_key_id=bundle.key_id,
-                    expected_public_key_fingerprint=(
-                        self.controller.expected_public_key_fingerprint
-                    ),
-                )
-                self.controller.close_run(handle)
-                self._revoke_operation_capabilities(run_id)
-                item["status"] = (
-                    "TERMINATED_ORPHAN_VERIFIED"
-                    if verdict.verified
-                    else "TERMINATED_ORPHAN_INCOMPLETE"
-                )
                 item["reason"] = (
-                    "TCB autonomously stopped the recovered run after daemon restart; "
-                    f"trust_verdict={verdict.status}:{verdict.code}"
+                    "TCB autonomous cleanup exhausted its bounded retry budget; "
+                    "the run remains quarantined and the systemd RuntimeMaxSec "
+                    "dead-man limit remains the independent termination boundary; "
+                    f"last_error={type(exc).__name__}: {str(exc)[:192]}"
                 )
                 retry_schedule.pop(run_id, None)
-                self.controller.configure_startup_admission(self.startup_recovery)
-            except Exception as exc:
-                # Keep the identity-bearing handle and UnitPin. The selector
-                # loop retries this idempotent WAL recovery; no peer token is
-                # restored and the affected run remains admission-blocked.
-                item["reason"] = (
-                    "TCB autonomous cleanup is pending retry: "
-                    f"{type(exc).__name__}: {str(exc)[:256]}"
+                retry_attempts.pop(run_id, None)
+                _LOGGER.critical(
+                    "TCB_PENDING_REAP_EXHAUSTED run_id=%s attempts=%d error=%s",
+                    run_id, attempts, type(exc).__name__,
                 )
-                retry_schedule[run_id] = now + 1.0
+                self.controller.configure_startup_admission(recovery_items)
+            else:
+                item["reason"] = (
+                    "TCB autonomous cleanup is pending bounded retry "
+                    f"{attempts}/{_MAX_PENDING_REAP_ATTEMPTS}: "
+                    f"{type(exc).__name__}: {str(exc)[:192]}"
+                )
+                retry_schedule[run_id] = time.monotonic() + 1.0
+
+    @staticmethod
+    def _pending_reap_select_timeout(
+        retry_schedule: dict[str, float],
+        now: float,
+        pending_run_ids: tuple[str, ...] | list[str] = (),
+    ) -> float | None:
+        deadlines = []
+        for run_id, value in retry_schedule.items():
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise RuntimeError("reaper retry deadline is malformed")
+            deadlines.append(float(value))
+        # A pending item without a retry deadline has never been attempted,
+        # or is the next item after a one-run selector turn. Schedule it now.
+        if any(run_id not in retry_schedule for run_id in pending_run_ids):
+            deadlines.append(now)
+        if not deadlines:
+            return None
+        return max(0.0, min(deadlines) - now)
 
     def _revoke_operation_capabilities(self, run_id: str) -> None:
         record = self._operation_capabilities.pop(run_id, None)
@@ -831,9 +909,20 @@ class SystemdTcbDaemon:
                         close_client(conn)
 
                 deadlines = [deadline for _peer, deadline, _reserved in clients.values()]
-                timeout = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
-                if getattr(self, "_pending_reap_retry_at", None):
-                    timeout = 1.0 if timeout is None else min(timeout, 1.0)
+                now = time.monotonic()
+                timeout = max(0.0, min(deadlines) - now) if deadlines else None
+                pending_reap_ids = tuple(
+                    item.get("run_id")
+                    for item in self.startup_recovery
+                    if type(item) is dict
+                    and item.get("status") == "CAPABILITY_REBIND_PENDING"
+                    and type(item.get("run_id")) is str
+                )
+                retry_timeout = self._pending_reap_select_timeout(
+                    self._pending_reap_retry_at, now, pending_reap_ids
+                )
+                if retry_timeout is not None:
+                    timeout = retry_timeout if timeout is None else min(timeout, retry_timeout)
                 if stop_event is not None:
                     timeout = 0.05 if timeout is None else min(timeout, 0.05)
                 events = selector.select(timeout)

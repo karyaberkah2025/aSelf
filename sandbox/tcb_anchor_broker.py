@@ -478,19 +478,6 @@ class AnchorBroker:
         peer_pid, peer_uid, peer_gid = struct.unpack("3i", raw)
         pidfd = -1
         try:
-            try:
-                pidfd = self._pin_peer_pidfd(conn, peer_pid)
-            except AnchorBrokerError as exc:
-                response = {"ok": False, "error": str(exc)}
-                conn.send(_canonical(response))
-                return
-            authorized, start_time = self._peer_is_authorized(
-                peer_pid, peer_uid, peer_gid
-            )
-            if not authorized or start_time is None or not self._pidfd_alive(pidfd):
-                conn.send(_canonical({"ok": False, "error": "UNAUTHORIZED_PEER"}))
-                return
-
             if not hasattr(socket, "SO_PASSCRED") or not hasattr(socket, "SCM_CREDENTIALS"):
                 conn.send(_canonical({"ok": False, "error": "PER_MESSAGE_CREDENTIALS_UNAVAILABLE"}))
                 return
@@ -500,18 +487,17 @@ class AnchorBroker:
                 socket.CMSG_SPACE(struct.calcsize("3i"))
                 + socket.CMSG_SPACE(4 * struct.calcsize("i"))
             )
-            # The broker closes every received descriptor below. CLOEXEC
-            # additionally prevents a concurrent exec path from inheriting a
-            # descriptor during the short interval between recvmsg and close.
             if not hasattr(socket, "MSG_CMSG_CLOEXEC"):
                 raise AnchorBrokerError(
                     "MSG_CMSG_CLOEXEC is required to receive ancillary FDs safely"
                 )
-            recv_flags = socket.MSG_CMSG_CLOEXEC
+            # Always drain ancillary data before SO_PEERPIDFD. On kernels where
+            # SO_PEERPIDFD is unsupported, asking for it first leaves queued
+            # SCM_RIGHTS references attached to the accepted socket.
             packet, ancillary, flags, _address = conn.recvmsg(
                 _MAX_PACKET + 1,
                 ancillary_space,
-                recv_flags,
+                socket.MSG_CMSG_CLOEXEC,
             )
             rights_received = self._close_received_rights(ancillary)
             message_credentials = self._message_credentials(ancillary)
@@ -528,28 +514,41 @@ class AnchorBroker:
                 response = {"ok": False, "error": "INVALID_PACKET_SIZE"}
             else:
                 try:
-                    request = json.loads(packet.decode("utf-8", "strict"))
-                    response = self._dispatch(request)
-                except Exception as exc:
-                    response = {
-                        "ok": False,
-                        "error": "ANCHOR_REQUEST_REJECTED",
-                        "detail": type(exc).__name__,
-                    }
+                    pidfd = self._pin_peer_pidfd(conn, peer_pid)
+                except AnchorBrokerError as exc:
+                    response = {"ok": False, "error": str(exc)}
+                else:
+                    authorized, start_time = self._peer_is_authorized(
+                        peer_pid, peer_uid, peer_gid
+                    )
+                    if (
+                        not authorized
+                        or start_time is None
+                        or not self._pidfd_alive(pidfd)
+                    ):
+                        response = {"ok": False, "error": "UNAUTHORIZED_PEER"}
+                    else:
+                        try:
+                            request = json.loads(packet.decode("utf-8", "strict"))
+                            response = self._dispatch(request)
+                        except Exception as exc:
+                            response = {
+                                "ok": False,
+                                "error": "ANCHOR_REQUEST_REJECTED",
+                                "detail": type(exc).__name__,
+                            }
 
-            # Revalidate the same connected process after request receipt.
-            # pidfd prevents PID reuse; starttime + cgroup + credentials
-            # prevent another process sharing the UID from using this service.
-            authorized_after, start_after = self._peer_is_authorized(
-                peer_pid, peer_uid, peer_gid
-            )
-            if (
-                not authorized_after
-                or start_after != start_time
-                or not self._pidfd_alive(pidfd)
-                or self._pidfd_target_pid(pidfd) != str(peer_pid)
-            ):
-                response = {"ok": False, "error": "PEER_IDENTITY_CHANGED"}
+            if pidfd >= 0:
+                authorized_after, start_after = self._peer_is_authorized(
+                    peer_pid, peer_uid, peer_gid
+                )
+                if (
+                    not authorized_after
+                    or start_after != start_time
+                    or not self._pidfd_alive(pidfd)
+                    or self._pidfd_target_pid(pidfd) != str(peer_pid)
+                ):
+                    response = {"ok": False, "error": "PEER_IDENTITY_CHANGED"}
             reply = _canonical(response)
             if conn.send(reply) != len(reply):
                 raise AnchorBrokerError("anchor response packet was not sent atomically")

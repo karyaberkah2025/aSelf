@@ -1674,7 +1674,7 @@ class SystemdTcbController:
                         "unit_name": unit_name,
                         "status": (
                             "TERMINATED_ORPHAN_VERIFIED"
-                            if verdict.verified else "TERMINATED_ORPHAN_INCOMPLETE"
+                            if verdict.is_trusted() else "TERMINATED_ORPHAN_INCOMPLETE"
                         ),
                     })
                 except Exception as exc:
@@ -1971,7 +1971,7 @@ class SystemdTcbController:
                     "unit_name": unit_name,
                     "status": (
                         "TERMINATED_ORPHAN_VERIFIED"
-                        if verdict.verified else "TERMINATED_ORPHAN_INCOMPLETE"
+                        if verdict.is_trusted() else "TERMINATED_ORPHAN_INCOMPLETE"
                     ),
                 })
             except Exception as exc:

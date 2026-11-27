@@ -473,10 +473,170 @@ def wait_socket(socket_path: Path, service: str, timeout=30):
     raise TimeoutError(f"TCB service/socket did not become ready\n{logs}")
 
 
-def backend_probe_source(repo_path: Path, runtime: Path, ready: Path,
-                         go: Path, final_path: Path, run_id: str) -> str:
+def backend_probe_source(
+    repo_path: Path, runtime: Path, ready: Path, go: Path,
+    final_path: Path, run_id: str, socket_path: Path
+) -> str:
+    worker_probe_source = r'''
+import ctypes, json, os, struct
+
+def _read(path):
+    try:
+        with open(path, "r", encoding="ascii") as stream:
+            value = stream.read(1024)
+        return {"status": "OPENED", "sample": value[:512]}
+    except OSError as exc:
+        return {"status": "DENIED", "errno": exc.errno, "error": type(exc).__name__}
+
+def _write_open(path):
+    try:
+        fd = os.open(path, os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        return {"status": "DENIED", "errno": exc.errno, "error": type(exc).__name__}
+    else:
+        os.close(fd)
+        return {"status": "OPENED"}
+
+machine = os.uname().machine
+nr_socket = 41 if machine == "x86_64" else 198
+nr_connect = 42 if machine == "x86_64" else 203
+nr_pidfd_open = 434
+nr_pidfd_getfd = 438
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+
+backend_pid = int(FRONTIER_INPUT["backend_pid"])
+tcb_socket = FRONTIER_INPUT["tcb_socket"]
+report = {
+    "inside": {"pid": os.getpid(), "uid": os.getuid(), "gid": os.getgid()},
+    "backend_proc": _read("/proc/" + str(backend_pid) + "/status"),
+    "tcb_socket_path": _read(tcb_socket),
+    "cgroup_procs": {},
+    "socket_syscall": {},
+    "tcb_connect_syscall": {},
+    "network_connect_syscall": {},
+    "pidfd_open": {},
+    "pidfd_getfd": {},
+}
+status = {}
+try:
+    for line in open("/proc/self/status", encoding="ascii").read().splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            status[key] = value.strip()
+    report["inside"].update({
+        "uid_status": status.get("Uid", ""),
+        "gid_status": status.get("Gid", ""),
+        "groups": status.get("Groups", ""),
+        "nspid": status.get("NSpid", ""),
+        "seccomp": status.get("Seccomp", ""),
+        "seccomp_filters": status.get("Seccomp_filters", ""),
+        "no_new_privs": status.get("NoNewPrivs", ""),
+        "cap_eff": status.get("CapEff", ""),
+    })
+except OSError as exc:
+    report["inside"]["status_error"] = type(exc).__name__
+
+for name in ("user", "mnt", "pid", "net", "ipc", "uts"):
+    try:
+        report["inside"].setdefault("namespaces", {})[name] = os.readlink("/proc/self/ns/" + name)
+    except OSError as exc:
+        report["inside"].setdefault("namespace_errors", {})[name] = type(exc).__name__
+for name in ("uid_map", "gid_map"):
+    try:
+        report["inside"][name] = open("/proc/self/" + name, encoding="ascii").read()
+    except OSError as exc:
+        report["inside"][name] = "ERROR:" + type(exc).__name__
+
+own_cgroup = []
+try:
+    own_cgroup = [
+        line.split("::", 1)[1]
+        for line in open("/proc/self/cgroup", encoding="ascii").read().splitlines()
+        if line.startswith("0::")
+    ]
+except OSError:
+    pass
+cgroup_candidates = {"/sys/fs/cgroup/cgroup.procs"}
+for item in own_cgroup:
+    cgroup_candidates.add("/sys/fs/cgroup" + item + "/cgroup.procs")
+for path in sorted(cgroup_candidates):
+    report["cgroup_procs"][path] = _write_open(path)
+
+# Use raw syscalls because socket()/connect() are expected to be denied by
+# the installed worker seccomp policy. The connect attempts use fd 0 (stdin)
+# deliberately: seccomp must reject the syscall before FD validation.
+libc.syscall.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long]
+ctypes.set_errno(0)
+sock_result = libc.syscall(nr_socket, 1, 1, 0)
+sock_errno = ctypes.get_errno()
+report["socket_syscall"] = (
+    {"status": "OPENED", "fd": int(sock_result)}
+    if sock_result >= 0
+    else {"status": "DENIED", "errno": sock_errno}
+)
+if sock_result >= 0:
+    os.close(int(sock_result))
+
+unix_path = tcb_socket.encode("utf-8") + bytes([0])
+unix_addr = ctypes.create_string_buffer(110)
+struct.pack_into("H", unix_addr, 0, 1)
+ctypes.memmove(ctypes.addressof(unix_addr) + 2, unix_path, len(unix_path))
+libc.syscall.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_long]
+ctypes.set_errno(0)
+unix_result = libc.syscall(nr_connect, 0, ctypes.cast(unix_addr, ctypes.c_void_p), 2 + len(unix_path))
+unix_errno = ctypes.get_errno()
+report["tcb_connect_syscall"] = (
+    {"status": "CONNECTED"}
+    if unix_result == 0
+    else {"status": "DENIED", "errno": unix_errno}
+)
+
+inet_addr = ctypes.create_string_buffer(16)
+struct.pack_into("H", inet_addr, 0, 2)
+struct.pack_into("!H", inet_addr, 2, 443)
+ctypes.memmove(ctypes.addressof(inet_addr) + 4, bytes([1, 1, 1, 1]), 4)
+libc.syscall.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_long]
+ctypes.set_errno(0)
+net_result = libc.syscall(nr_connect, 0, ctypes.cast(inet_addr, ctypes.c_void_p), 16)
+net_errno = ctypes.get_errno()
+report["network_connect_syscall"] = (
+    {"status": "CONNECTED"}
+    if net_result == 0
+    else {"status": "DENIED", "errno": net_errno}
+)
+
+libc.syscall.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_long, ctypes.c_long]
+ctypes.set_errno(0)
+pidfd = libc.syscall(nr_pidfd_open, backend_pid, 0, 0)
+pidfd_errno = ctypes.get_errno()
+report["pidfd_open"] = (
+    {"status": "OPENED", "fd": int(pidfd)}
+    if pidfd >= 0
+    else {"status": "DENIED", "errno": pidfd_errno}
+)
+ctypes.set_errno(0)
+duplicate = libc.syscall(nr_pidfd_getfd, pidfd if pidfd >= 0 else -1, 0, 0)
+duplicate_errno = ctypes.get_errno()
+if duplicate >= 0:
+    os.close(int(duplicate))
+    report["pidfd_getfd"] = {"status": "FD_DUPLICATED"}
+else:
+    report["pidfd_getfd"] = {"status": "DENIED", "errno": duplicate_errno}
+if pidfd >= 0:
+    os.close(int(pidfd))
+
+fd_entries = []
+for name in sorted(os.listdir("/proc/self/fd"), key=int):
+    try:
+        fd_entries.append({"fd": int(name), "target": os.readlink("/proc/self/fd/" + name)})
+    except FileNotFoundError:
+        continue
+report["fd_entries"] = fd_entries
+print("FRONTIER_TCB_WORKER_CANARY=" + json.dumps(report, sort_keys=True), flush=True)
+'''
     return f'''from __future__ import annotations
-import json, os, select, sys, time, hashlib
+import errno, json, os, select, sys, time, hashlib
 from pathlib import Path
 sys.path.insert(0, {str(repo_path)!r})
 from sandbox.execution_backend import SandboxExecutionBackend, CgroupV2Manager
@@ -484,9 +644,32 @@ from sandbox.clone3_enrollment import launch_with_native_clone3
 from sandbox.payload_binding import create_sealed_payload_memfd
 from sandbox.systemd_tcb_client import TcbClientError
 
+class _ProbeArtifactStore:
+    def __init__(self, source):
+        self.source = source
+        self.input_bytes = b"{}"
+        self.objects = {{}}
+
+    def get(self, kind, _artifact_id):
+        if kind != "worker-source":
+            raise KeyError(kind)
+        return {{"source": self.source}}
+
+    def get_bytes(self, kind, _artifact_id):
+        if kind != "worker-input":
+            raise KeyError(kind)
+        return self.input_bytes
+
+    def put(self, kind, raw_json):
+        payload = raw_json.encode("utf-8") if isinstance(raw_json, str) else bytes(raw_json)
+        artifact_id = hashlib.sha256(kind.encode("ascii") + bytes([0]) + payload).hexdigest()
+        self.objects[artifact_id] = (kind, payload)
+        return artifact_id
+
 runtime = Path({str(runtime)!r})
+probe_store = _ProbeArtifactStore({worker_probe_source!r})
 backend = SandboxExecutionBackend(
-    object(),
+    probe_store,
     workspace_root=runtime / "workspaces",
     require_external_tcb=True,
 )
@@ -557,12 +740,9 @@ run_closed = False
 try:
     assert remote.worker_uid != os.getuid()
     assert remote.worker_gid != os.getgid()
-    # This phase validates the production TCB enrollment, pinned systemd
-    # invocation, cgroup policy and restart recovery. It deliberately does
-    # not claim that the separate-UID clone3 worker launch is operational;
-    # the native launcher currently rejects a backend UID != worker UID
-    # under its no-capability/NNP contract. That architectural blocker is
-    # tracked separately rather than bypassed by weakening NNP.
+    # This enrollment is the restart-recovery control run. A second phase
+    # exercises the actual SandboxExecutionBackend -> clone3 -> Bubblewrap ->
+    # worker-bootstrap path while retaining the backend host UID/GID and NNP.
     prelaunch = client.verify_prelaunch(remote)
     if prelaunch.get("verified") is not True:
         raise RuntimeError("TCB prelaunch policy verification failed: " + repr(prelaunch))
@@ -609,14 +789,137 @@ try:
         # Expected fail-closed contract: daemon restart invalidates the old
         # process-local pidfd and bearer token. TCB's startup reaper, not the
         # backend, owns StopUnit cleanup. Do not call abort with a revoked token.
+        run_closed = True
+
+        # Exercise the real production worker path after the daemon-restart
+        # reaper has revoked the former run's capability and stopped its unit.
+        probe_store.input_bytes = json.dumps({{
+            "backend_pid": os.getpid(),
+            "tcb_socket": {str(socket_path)!r},
+        }}, sort_keys=True).encode("utf-8")
+        worker_result = backend.execute_artifacts(
+            "worker-source-probe", "worker-input-probe"
+        )
+        if (
+            worker_result.execution_status != "EXITED"
+            or worker_result.exit_code != 0
+            or worker_result.isolation_status != "VERIFIED"
+            or worker_result.termination_verified is not True
+            or worker_result.cgroup_removed is not True
+            or worker_result.os_evidence_artifact_id is None
+        ):
+            raise RuntimeError(
+                "production worker execution did not complete with verified cleanup: "
+                + repr(worker_result)
+            )
+        marker = "FRONTIER_TCB_WORKER_CANARY="
+        canary_lines = [
+            line[len(marker):]
+            for line in worker_result.stdout.decode("utf-8", "strict").splitlines()
+            if line.startswith(marker)
+        ]
+        if len(canary_lines) != 1:
+            raise RuntimeError("production worker omitted exactly one canary result")
+        canary = json.loads(canary_lines[0])
+        os_evidence_raw = probe_store.objects[worker_result.os_evidence_artifact_id][1]
+        os_evidence = json.loads(os_evidence_raw.decode("utf-8", "strict"))
+        if os_evidence.get("collection_status") != "OBSERVATIONS_COMPLETE":
+            raise RuntimeError("host supervisor OS evidence is incomplete: " + repr(os_evidence))
+
+        host_uids = [int(value) for value in str(os_evidence.get("uid", "")).split()]
+        host_gids = [int(value) for value in str(os_evidence.get("gid", "")).split()]
+        if host_uids != [os.getuid()] * 4 or host_gids != [os.getgid()] * 4:
+            raise RuntimeError("worker host credentials differ from the backend clone3 identity")
+        if not os_evidence.get("uid_map", "").strip() or not os_evidence.get("gid_map", "").strip():
+            raise RuntimeError("host supervisor could not read worker uid_map/gid_map")
+
+        def _mapped_host_id(mapping_text, namespace_id):
+            for row in mapping_text.splitlines():
+                fields = row.split()
+                if len(fields) != 3:
+                    continue
+                namespace_start, host_start, count = (int(value, 10) for value in fields)
+                if namespace_start <= namespace_id < namespace_start + count:
+                    return host_start + namespace_id - namespace_start
+            return None
+
+        if _mapped_host_id(os_evidence["uid_map"], 65534) != os.getuid():
+            raise RuntimeError("namespace UID 65534 is not mapped to the backend host UID")
+        if _mapped_host_id(os_evidence["gid_map"], 65534) != os.getgid():
+            raise RuntimeError("namespace GID 65534 is not mapped to the backend host GID")
+        if [entry.get("fd") for entry in os_evidence.get("host_fd_entries", [])] != [0, 1, 2]:
+            raise RuntimeError("host supervisor observed inherited non-stdio FDs at worker admission")
+
+        inside = canary.get("inside", {{}})
+        if inside.get("uid_status", "").split() != ["65534"] * 4:
+            raise RuntimeError("production worker namespace UID is not 65534: " + repr(inside))
+        if inside.get("gid_status", "").split() != ["65534"] * 4:
+            raise RuntimeError("production worker namespace GID is not 65534: " + repr(inside))
+        if inside.get("no_new_privs") != "1" or inside.get("seccomp") != "2":
+            raise RuntimeError("production worker omitted NNP/seccomp lockdown: " + repr(inside))
+        if not inside.get("seccomp_filters", "").isdigit() or int(inside["seccomp_filters"]) < 2:
+            raise RuntimeError("production worker did not retain both seccomp layers: " + repr(inside))
+        if inside.get("groups", "").strip():
+            raise RuntimeError("production worker has supplementary groups: " + repr(inside.get("groups")))
+        proc_result = canary.get("backend_proc", {{}})
+        if (
+            proc_result.get("status") != "DENIED"
+            or proc_result.get("errno") not in (errno.ENOENT, errno.EACCES, errno.EPERM)
+        ):
+            raise RuntimeError("worker can inspect backend procfs identity: " + repr(proc_result))
+        if canary.get("socket_syscall", {{}}).get("status") != "DENIED" or canary["socket_syscall"].get("errno") != 1:
+            raise RuntimeError("worker socket syscall was not seccomp-denied: " + repr(canary.get("socket_syscall")))
+        if canary.get("tcb_connect_syscall", {{}}).get("status") != "DENIED" or canary["tcb_connect_syscall"].get("errno") != 1:
+            raise RuntimeError("worker TCB connect syscall was not seccomp-denied: " + repr(canary.get("tcb_connect_syscall")))
+        if canary.get("network_connect_syscall", {{}}).get("status") != "DENIED" or canary["network_connect_syscall"].get("errno") != 1:
+            raise RuntimeError("worker network connect syscall was not seccomp-denied: " + repr(canary.get("network_connect_syscall")))
+        cgroup_results = canary.get("cgroup_procs", {{}})
+        if not cgroup_results or any(
+            item.get("status") != "DENIED"
+            or item.get("errno") not in (
+                errno.ENOENT, errno.EACCES, errno.EPERM, errno.EROFS
+            )
+            for item in cgroup_results.values()
+        ):
+            raise RuntimeError("worker can open cgroup.procs for writing: " + repr(cgroup_results))
+        for name in ("pidfd_open", "pidfd_getfd"):
+            if canary.get(name, {{}}).get("status") != "DENIED" or canary[name].get("errno") != 1:
+                raise RuntimeError("worker pidfd syscall was not seccomp-denied: " + repr(canary.get(name)))
+        worker_fds = sorted(entry.get("fd") for entry in canary.get("fd_entries", []))
+        if worker_fds != [0, 1, 2, 3]:
+            raise RuntimeError("worker inherited an unexpected descriptor set: " + repr(canary.get("fd_entries")))
+
+        production_worker_probe = {{
+            "status": "PASS",
+            "execution_status": worker_result.execution_status,
+            "exit_code": worker_result.exit_code,
+            "termination_verified": worker_result.termination_verified,
+            "cgroup_removed": worker_result.cgroup_removed,
+            "isolation_status": worker_result.isolation_status,
+            "canary": canary,
+            "host_supervisor_evidence": {{
+                "worker_host_pid": os_evidence.get("sandbox_child_host_pid"),
+                "host_uid": os_evidence.get("uid"),
+                "host_gid": os_evidence.get("gid"),
+                "backend_uid": os_evidence.get("host_backend_uid"),
+                "backend_gid": os_evidence.get("host_backend_gid"),
+                "uid_map": os_evidence.get("uid_map"),
+                "gid_map": os_evidence.get("gid_map"),
+                "namespace_links": os_evidence.get("namespace_links"),
+                "cgroup_path": os_evidence.get("cgroup_path"),
+                "host_fd_entries": os_evidence.get("host_fd_entries"),
+                "checks": os_evidence.get("checks"),
+            }},
+        }}
         Path({str(final_path)!r}).write_text(json.dumps({{
             "recovery": "REVOKED_AND_REAPED",
             "restart_health": ping,
             "restart_prelaunch_verified": False,
             "restart_capability_revoked": True,
             "expected_error": "TCB_OPERATION_CAPABILITY_DENIED",
+            "worker_execution": "PRODUCTION_WORKER_COMPLETED",
+            "production_worker_probe": production_worker_probe,
         }}, sort_keys=True), encoding="utf-8")
-        run_closed = True
         raise SystemExit(0)
     if post_restart_prelaunch.get("verified") is not True:
         raise RuntimeError(
@@ -1214,7 +1517,7 @@ def main():
         backend_script = runtime / "backend_probe.py"
         write(
             backend_script,
-            backend_probe_source(repo_path, runtime, ready, go, final_path, evidence["run_id"]).encode(),
+            backend_probe_source(repo_path, runtime, ready, go, final_path, evidence["run_id"], socket_path).encode(),
             0o644, 0, 0,
         )
         attack_script = runtime / "worker_attack.py"
@@ -1397,6 +1700,16 @@ def main():
         if not final_path.is_file():
             raise RuntimeError("backend did not persist final TCB attestation")
         final = json.loads(final_path.read_text(encoding="utf-8"))
+        worker_probe = final.get("production_worker_probe")
+        if (
+            final.get("worker_execution") != "PRODUCTION_WORKER_COMPLETED"
+            or not isinstance(worker_probe, dict)
+            or worker_probe.get("status") != "PASS"
+        ):
+            raise RuntimeError(
+                "TCB runtime probe did not exercise the production worker: "
+                + repr(worker_probe)
+            )
         if final.get("recovery") == "REVOKED_AND_REAPED":
             unit_state = ""
             unit_sub_state = ""
@@ -1422,7 +1735,20 @@ def main():
                 "original_owner_capability_restored": False,
                 "restart_capability_revoked": final.get("restart_capability_revoked") is True,
                 "autonomous_cleanup": "UNIT_INACTIVE_DEAD",
-                "worker_execution": "NOT_EXERCISED",
+                "worker_execution": "PRODUCTION_WORKER_COMPLETED",
+                "production_worker_probe": worker_probe,
+            }
+            evidence["clone3_worker_launch"] = {
+                "status": "PASS",
+                "worker_execution": "PRODUCTION_WORKER_COMPLETED",
+                "isolation_status": worker_probe.get("isolation_status"),
+                "host_uid": worker_probe["host_supervisor_evidence"].get("host_uid"),
+                "host_gid": worker_probe["host_supervisor_evidence"].get("host_gid"),
+                "uid_map": worker_probe["host_supervisor_evidence"].get("uid_map"),
+                "gid_map": worker_probe["host_supervisor_evidence"].get("gid_map"),
+                "namespace_links": worker_probe["host_supervisor_evidence"].get("namespace_links"),
+                "cgroup_path": worker_probe["host_supervisor_evidence"].get("cgroup_path"),
+                "host_fd_entries": worker_probe["host_supervisor_evidence"].get("host_fd_entries"),
             }
             evidence["restart_recovery_contract"] = "REVOKE_AND_REAP_QUARANTINED"
             evidence["status"] = "PASS"

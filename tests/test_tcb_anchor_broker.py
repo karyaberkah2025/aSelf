@@ -448,3 +448,101 @@ def test_anchor_broker_closes_peer_pidfd_when_kernel_identity_mismatches():
         except OSError:
             pass
 
+
+
+def test_anchor_drains_scm_rights_before_peer_pidfd_lookup():
+    broker = object.__new__(AnchorBroker)
+    broker.tcb_uid = os.getuid()
+    broker.tcb_gid = os.getgid()
+    broker.tcb_cgroup = "/system.slice/frontier-tcb.service"
+    broker.timeout_seconds = 1.0
+
+    pid, uid, gid = os.getpid(), os.getuid(), os.getgid()
+    read_fd, write_fd = os.pipe()
+    packet = json.dumps({"op": "read", "run_id": "run-" + "c" * 24}).encode()
+    credential = (
+        socket.SOL_SOCKET, socket.SCM_CREDENTIALS, struct.pack("3i", pid, uid, gid)
+    )
+    rights = (socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", read_fd))
+    calls = []
+
+    class UnsupportedPidfdSocket:
+        def getsockopt(self, _level, option, *_args):
+            calls.append(("getsockopt", option))
+            if option == socket.SO_PEERCRED:
+                return struct.pack("3i", pid, uid, gid)
+            if option == _SO_PEERPIDFD:
+                raise OSError(errno.ENOPROTOOPT, "SO_PEERPIDFD unavailable")
+            raise AssertionError(f"unexpected getsockopt option: {option}")
+
+        def setsockopt(self, *_args):
+            return None
+
+        def settimeout(self, *_args):
+            return None
+
+        def recvmsg(self, *_args):
+            calls.append(("recvmsg", None))
+            return packet, [credential, rights], 0, None
+
+        def send(self, payload):
+            self.response = json.loads(payload.decode("utf-8"))
+            return len(payload)
+
+    conn = UnsupportedPidfdSocket()
+    try:
+        broker._handle(conn)
+        assert calls[-1] == ("recvmsg", None)
+        assert ("getsockopt", _SO_PEERPIDFD) not in calls
+        assert conn.response == {"ok": False, "error": "UNEXPECTED_SCM_RIGHTS"}
+        with pytest.raises(OSError):
+            os.fstat(read_fd)
+    finally:
+        for fd in (read_fd, write_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def test_anchor_checks_unsupported_peer_pidfd_only_after_recvmsg():
+    broker = object.__new__(AnchorBroker)
+    broker.tcb_uid = os.getuid()
+    broker.tcb_gid = os.getgid()
+    broker.tcb_cgroup = "/system.slice/frontier-tcb.service"
+    broker.timeout_seconds = 1.0
+
+    pid, uid, gid = os.getpid(), os.getuid(), os.getgid()
+    packet = json.dumps({"op": "read", "run_id": "run-" + "d" * 24}).encode()
+    credential = (
+        socket.SOL_SOCKET, socket.SCM_CREDENTIALS, struct.pack("3i", pid, uid, gid)
+    )
+    calls = []
+
+    class UnsupportedPidfdSocket:
+        def getsockopt(self, _level, option, *_args):
+            calls.append(("getsockopt", option))
+            if option == socket.SO_PEERCRED:
+                return struct.pack("3i", pid, uid, gid)
+            if option == _SO_PEERPIDFD:
+                raise OSError(errno.ENOPROTOOPT, "SO_PEERPIDFD unavailable")
+            raise AssertionError(f"unexpected getsockopt option: {option}")
+
+        def setsockopt(self, *_args):
+            return None
+
+        def settimeout(self, *_args):
+            return None
+
+        def recvmsg(self, *_args):
+            calls.append(("recvmsg", None))
+            return packet, [credential], 0, None
+
+        def send(self, payload):
+            self.response = json.loads(payload.decode("utf-8"))
+            return len(payload)
+
+    conn = UnsupportedPidfdSocket()
+    broker._handle(conn)
+    assert calls.index(("recvmsg", None)) < calls.index(("getsockopt", _SO_PEERPIDFD))
+    assert conn.response == {"ok": False, "error": "SO_PEERPIDFD_UNSUPPORTED"}

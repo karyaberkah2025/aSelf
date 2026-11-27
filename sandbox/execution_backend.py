@@ -775,6 +775,24 @@ class LinuxOSEvidenceCollector:
             for name in self.NAMESPACE_NAMES
         }
 
+        uid_map = Path(f"/proc/{pid}/uid_map").read_text(
+            encoding="ascii", errors="strict"
+        )
+        gid_map = Path(f"/proc/{pid}/gid_map").read_text(
+            encoding="ascii", errors="strict"
+        )
+        fd_root = Path(f"/proc/{pid}/fd")
+        fd_entries = []
+        for name in sorted(
+            os.listdir(fd_root),
+            key=lambda value: int(value) if value.isascii() and value.isdecimal() else -1,
+        ):
+            if not name.isascii() or not name.isdecimal():
+                raise RuntimeError("worker FD inventory contains a non-numeric entry")
+            fd_entries.append({
+                "fd": int(name, 10),
+                "target": os.readlink(fd_root / name),
+            })
         cgroup_text = Path(f"/proc/{pid}/cgroup").read_text(
             encoding="ascii", errors="replace"
         )
@@ -828,6 +846,8 @@ class LinuxOSEvidenceCollector:
             ),
             "apparmor_profile_enforced": apparmor_profile == _EXPECTED_WORKER_APPARMOR_LABEL,
             "payload_gate_waiting": payload_gate_waiting,
+            "only_standard_fds_open": [item["fd"] for item in fd_entries] == [0, 1, 2],
+            "uid_gid_maps_readable": bool(uid_map.strip()) and bool(gid_map.strip()),
             "no_supplementary_groups": credential_boundary["no_supplementary_groups"],
             "all_capabilities_dropped": credential_boundary["all_capabilities_dropped"],
             "workspace_mount_readonly": mount_ro,
@@ -848,6 +868,11 @@ class LinuxOSEvidenceCollector:
             "sandbox_child_host_pid": pid,
             "uid": status.get("Uid"),
             "gid": status.get("Gid"),
+            "uid_map": uid_map,
+            "gid_map": gid_map,
+            "host_backend_uid": os.getuid(),
+            "host_backend_gid": os.getgid(),
+            "host_fd_entries": fd_entries,
             "no_new_privs": status.get("NoNewPrivs"),
             "seccomp_mode": status.get("Seccomp"),
             "seccomp_filters": status.get("Seccomp_filters"),
@@ -887,6 +912,8 @@ _WORKER_EVIDENCE_CHECKS = frozenset({
     "seccomp_filter_active",
     "apparmor_profile_enforced",
     "payload_gate_waiting",
+    "only_standard_fds_open",
+    "uid_gid_maps_readable",
     "seccomp_filter_layers_at_least_two",
     "no_supplementary_groups",
     "all_capabilities_dropped",
