@@ -678,6 +678,7 @@ if (
     or len(set(backend_launcher_identity["rgid_egid_sgid"])) != 1
     or backend_launcher_identity["ruid_euid_suid"][0] == 0
     or backend_launcher_identity["rgid_egid_sgid"][0] == 0
+    or backend_launcher_identity["supplementary_groups"] != []
     or backend_launcher_identity["additional_supplementary_groups"] != []
     or any(
         backend_launcher_identity.get(name) != "0000000000000000"
@@ -1750,13 +1751,15 @@ def main():
             "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
             f"--unit={backend_unit}", f"--slice={delegated_slice}",
             "--property=Type=exec",
-            f"--property=User={backend.pw_name}",
-            f"--property=Group={backend.pw_gid}",
+            # setpriv must clear the primary GID from getgroups() and drop
+            # its temporary SETUID/SETGID/SETPCAP authority before Python runs.
+            "--property=User=root",
+            "--property=Group=root",
             "--property=SupplementaryGroups=",
-            "--property=NoNewPrivileges=yes",
-            "--property=CapabilityBoundingSet=",
+            "--property=NoNewPrivileges=no",
+            "--property=CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP",
             "--property=AmbientCapabilities=",
-            "--property=RestrictSUIDSGID=yes",
+            "--property=RestrictSUIDSGID=no",
             "--property=KillMode=control-group",
             "--property=Restart=no",
             "--property=RuntimeMaxSec=180s",
@@ -1765,6 +1768,7 @@ def main():
             "--setenv=LANG=C.UTF-8",
             "--setenv=LC_ALL=C",
             *[f"--setenv={name}={backend_env[name]}" for name in bwrap_pin_names],
+            *backend_privilege_prefix,
             str(python), str(backend_script),
         ]
         backend_proc = subprocess.Popen(
