@@ -3,7 +3,7 @@
 **Repository:** `karyaberkah2025/aSelf`  
 **Canonical branch alias:** `TRUE LINE`  
 **Permanent Git ref:** `integration/v27-run173-round14-identity-fixes-2026-11-26`  
-**TRUE LINE HEAD entering this correction:** `846c777efe7fefb374dddfe5d0c5edce6df5b150`  
+**TRUE LINE HEAD entering this correction:** `c7891b3dd7714a3bdd690f35a4bc2d60a98978a4`  
 **Policy:** TRUE LINE is the sole canonical engineering line. Do not create replacement work branches or switch the canonical line. Advance this exact ref only through reviewed, tested commits. Keep `main` untouched.
 
 ## 1. Identity and continuity
@@ -41,7 +41,7 @@ The intended correction is `pre_stop_n_restarts=None` and `unit_pin=None`, with 
 
 ### Runs #221–#231 — production worker path now exercised, cleanup still failing
 
-All thirteen cleanup-regression runs #221 through #233 on TRUE LINE completed with conclusion `failure`. Do not report this sequence as green.
+All fourteen cleanup-regression runs #221 through #234 on TRUE LINE completed with conclusion `failure`. Do not report this sequence as green.
 
 Latest run:
 - Actions run: [#231](https://github.com/karyaberkah2025/aSelf/actions/runs/45974364214)
@@ -88,7 +88,7 @@ Therefore the WAL rejected the actual TCB-enrolled topology using an obsolete pr
 - Move WAL and StopRecoveryCoordinator test fixtures to the dedicated delegated-slice topology.
 - Add positive and negative regressions for the dynamic delegated parent and malformed path bindings.
 
-The source correction and regression tests are committed on TRUE LINE together with this record. The next cleanup-regression workflow is expected to be **#234**; its result remains **NOT RUN / NOT VALIDATED** until GitHub records the run and its logs are inspected.
+The source correction and regression tests are committed on TRUE LINE together with this record. The next cleanup-regression workflow is expected to be **#235**; its result remains **NOT RUN / NOT VALIDATED** until GitHub records the run and its logs are inspected.
 
 ### Run #233 — STOP_INTENT passed its former blocker; post-stop WAL validation failed
 
@@ -119,7 +119,23 @@ The actual runtime unit lives below the dedicated delegated parent `/system.slic
 - Add positive regression for the enrolled dynamic ControlGroup and negative regression for a different delegated slice.
 - Do not infer termination or cgroup removal from WAL validation alone. Runtime must still prove pidfd termination, cgroup emptiness/GC, and scratch cleanup.
 
-The source correction and tests are committed on TRUE LINE together with this record. The next cleanup-regression workflow is expected to be **#234**; its result remains **NOT RUN / NOT VALIDATED** until GitHub records the run and its logs are inspected.
+The source correction and tests are committed on TRUE LINE together with this record. The next cleanup-regression workflow is expected to be **#235**; its result remains **NOT RUN / NOT VALIDATED** until GitHub records the run and its logs are inspected.
+
+### Run #234 — lifecycle passed; pytest collection blocked before TCB runtime probe
+
+- Actions run: [#234](https://github.com/karyaberkah2025/aSelf/actions/runs/45977323570)
+- Commit: `c7891b3dd7714a3bdd690f35a4bc2d60a98978a4`
+- Static security gates: **PASS**.
+- Strict delegated systemd/Bubblewrap lifecycle: **PASS**, 11/11 tests.
+- Full pytest gate: **FAIL during test collection**, not an assertion failure. Exact error: `test_wal_post_stop_properties_accepts_enrolled_dynamic_control_group: function uses no argument 'invalid_parent_path'`.
+- Evidence artifact: [frontier-cleanup-regression-evidence](https://github.com/karyaberkah2025/aSelf/actions/runs/45977323570/artifacts/15187258140), ZIP SHA-256 `9cf40e193aa01fdbc165f38b49f0b1da4d48ee15a8e490722044912c51f5d689`.
+- `FULL_PYTEST_STATUS=FAIL`; JUnit records one collection error and no collected tests for that step.
+- The TCB runtime deployment/restart probe was **NOT RUN** on this commit because test collection stopped the job earlier. Therefore #234 provides no runtime verdict on the post-stop ControlGroup source correction.
+- Root cause was a misplaced `pytest.mark.parametrize("invalid_parent_path", ...)` decorator attached to the new test that accepts only `tmp_path`. This was a test-edit error in the patch, not evidence of a runtime sandbox failure.
+
+### #234 corrective action
+
+The parametrization is moved back onto `test_wal_rejects_non_delegated_or_noncanonical_stop_parent(tmp_path, invalid_parent_path)`; the dynamic post-stop acceptance test is left with only its `tmp_path` fixture. The next run must collect the tests, execute the targeted WAL tests, and reach the TCB runtime deployment/recovery probe before any security acceptance claim is made.
 
 ## 3. Canonical cgroup topology — observed and intended
 

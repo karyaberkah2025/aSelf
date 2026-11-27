@@ -287,14 +287,6 @@ def test_wal_accepts_run_under_dedicated_delegated_slice(tmp_path):
     )
 
 
-@pytest.mark.parametrize(
-    "invalid_parent_path",
-    [
-        "/system.slice",
-        "/tmp/system-frontiertest.slice",
-        "/system.slice/system-frontiertest.slice/../escape.slice",
-    ],
-)
 def test_wal_post_stop_properties_accepts_enrolled_dynamic_control_group(tmp_path):
     j = journal(tmp_path)
     append_stop_prefix(j)
@@ -328,6 +320,14 @@ def test_wal_post_stop_properties_must_match_exact_stop_intent_control_group(tmp
         j.append("POST_STOP_PROPERTIES", properties)
 
 
+@pytest.mark.parametrize(
+    "invalid_parent_path",
+    [
+        "/system.slice",
+        "/tmp/system-frontiertest.slice",
+        "/system.slice/system-frontiertest.slice/../escape.slice",
+    ],
+)
 def test_wal_rejects_non_delegated_or_noncanonical_stop_parent(
     tmp_path, invalid_parent_path
 ):
