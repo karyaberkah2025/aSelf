@@ -1749,13 +1749,16 @@ def main():
             "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
             f"--unit={backend_unit}", f"--slice={delegated_slice}",
             "--property=Type=exec",
-            f"--property=User={backend.pw_name}",
-            f"--property=Group={backend.pw_gid}",
+            # systemd's User=/Group= setup retains the primary GID in getgroups().
+            # Start with only SETUID/SETGID, then setpriv clears all groups and
+            # drops every capability before the Python backend is executed.
+            "--property=User=root",
+            "--property=Group=root",
             "--property=SupplementaryGroups=",
-            "--property=NoNewPrivileges=yes",
-            "--property=CapabilityBoundingSet=",
+            "--property=NoNewPrivileges=no",
+            "--property=CapabilityBoundingSet=CAP_SETUID CAP_SETGID",
             "--property=AmbientCapabilities=",
-            "--property=RestrictSUIDSGID=yes",
+            "--property=RestrictSUIDSGID=no",
             "--property=KillMode=control-group",
             "--property=Restart=no",
             "--property=RuntimeMaxSec=180s",
@@ -1764,6 +1767,7 @@ def main():
             "--setenv=LANG=C.UTF-8",
             "--setenv=LC_ALL=C",
             *[f"--setenv={name}={backend_env[name]}" for name in bwrap_pin_names],
+            *backend_privilege_prefix,
             str(python), str(backend_script),
         ]
         backend_proc = subprocess.Popen(
