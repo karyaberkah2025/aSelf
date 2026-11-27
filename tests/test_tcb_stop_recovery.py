@@ -53,6 +53,7 @@ class FakeUnitPin:
             "Result": "signal",
         }
         self.read_count = 0
+        self.close_calls = 0
         self.interfaces_seen = []
 
     def read_properties(self, _names, interfaces=None):
@@ -73,6 +74,7 @@ class FakeUnitPin:
         return self.stop_result
 
     def close(self):
+        self.close_calls += 1
         self.closed = True
 
 
@@ -472,3 +474,60 @@ def test_blocked_stop_returns_the_live_unit_pin_to_its_controller(tmp_path):
     assert captured.value.unit_pin is pin
     assert pin.closed is False
     pin.close()
+
+
+
+def _dead_gc_snapshot():
+    return {
+        "state": "dead",
+        "populated": None,
+        "procs_empty": None,
+        "pids_current": None,
+        "oom_kill_count": 0,
+        "root_dev": 11,
+        "root_ino": 22,
+        "parent_dev": 33,
+        "parent_ino": 44,
+    }
+
+
+def test_live_unit_pin_is_closed_once_before_confirmed_unit_gc(tmp_path):
+    pin = FakeUnitPin()
+    _identity, journal, _pin, coordinator = setup(
+        tmp_path,
+        pin=pin,
+        cgroup=_dead_gc_snapshot(),
+        path_state="absent",
+        loaded=True,
+    )
+
+    result = coordinator.execute()
+
+    assert result.mode == "VERIFIED_GC"
+    assert result.unit_pin is None
+    assert result.cgroup_snapshot["oom_kill_count"] is None
+    assert pin.closed is True
+    assert pin.close_calls == 1
+    events = [entry.event for entry in journal.verify()[1]]
+    assert events[-2:] == ["CLEANUP_VERIFIED", "UNIT_GC_VERIFIED"]
+
+
+def test_live_unit_pin_is_closed_once_when_fresh_unit_gc_check_is_negative(tmp_path):
+    pin = FakeUnitPin()
+    _identity, journal, _pin, coordinator = setup(
+        tmp_path,
+        pin=pin,
+        cgroup=_dead_gc_snapshot(),
+        path_state="absent",
+        loaded=False,
+    )
+
+    with pytest.raises(StopRecoveryBlocked, match="Unit was not proven garbage-collected"):
+        coordinator.execute()
+
+    assert pin.closed is True
+    assert pin.close_calls == 1
+    events = [entry.event for entry in journal.verify()[1]]
+    assert events[-1] == "POST_STOP_PROPERTIES"
+    assert "CLEANUP_VERIFIED" not in events
+    assert "UNIT_GC_VERIFIED" not in events
