@@ -34,6 +34,7 @@ RUNUSER = shutil.which("runuser") or next(
     None,
 )
 SETPRIV = shutil.which("setpriv")
+SYSTEMD_RUN = shutil.which("systemd-run")
 EVIDENCE = Path(os.environ.get(
     "FRONTIER_TCB_RUNTIME_EVIDENCE",
     "evidence/github_actions_tcb_runtime_deployment.json",
@@ -754,6 +755,7 @@ cgroup_write_probe = {{
     "source_procs": _cgroup_procs_open_probe(path=source_cgroup_path) if source_cgroup_path is not None else {{"status": "NO_UNIFIED_CGROUP"}},
     "target_path": str(remote.leaf_path),
     "target_procs": _cgroup_procs_open_probe(dir_fd=remote.leaf_fd),
+    "target_path_procs": _cgroup_procs_open_probe(path=remote.leaf_path),
     "target_dir_uid": os.fstat(remote.leaf_fd).st_uid,
     "target_dir_gid": os.fstat(remote.leaf_fd).st_gid,
     "target_procs_stat": {{
@@ -1123,6 +1125,8 @@ def main():
         raise RuntimeError("util-linux runuser is required for distinct-UID runtime probes")
     if SETPRIV is None:
         raise RuntimeError("util-linux setpriv is required to launch the backend with the production no-capability/NNP contract")
+    if SYSTEMD_RUN is None:
+        raise RuntimeError("systemd-run is required to launch the backend inside its delegated cgroup service")
     if not Path("/run/systemd/system").is_dir():
         raise RuntimeError("BLOCKED: systemd is not PID 1 on this runner")
     if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
@@ -1625,20 +1629,31 @@ def main():
             "FRONTIER_BWRAP_ANCHOR_METHOD": bwrap_identity["anchor_method"],
             "FRONTIER_CGROUP_PARENT": cgroup_parent,
         }
+        backend_unit = f"frontier-backend-probe-{nonce}.service"
+        started_units.append(backend_unit)
+        backend_command = [
+            SYSTEMD_RUN,
+            "--quiet", "--wait", "--pipe", "--collect",
+            f"--unit={backend_unit}",
+            "--uid=frontier-backend",
+            "--gid=frontier-backend",
+            "--property=Type=exec",
+            "--property=Delegate=yes",
+            "--property=DelegateSubgroup=init",
+            "--property=ProtectControlGroups=no",
+            "--property=NoNewPrivileges=yes",
+            "--property=CapabilityBoundingSet=",
+            "--property=AmbientCapabilities=",
+            "--property=KillMode=control-group",
+            "--property=RuntimeMaxSec=120s",
+        ]
+        for key, value in backend_env.items():
+            backend_command.append(f"--setenv={key}={value}")
+        backend_command.extend(("--", str(python), str(backend_script)))
         backend_proc = subprocess.Popen(
-            [
-                SETPRIV,
-                "--reuid", str(backend.pw_uid),
-                "--regid", str(backend.pw_gid),
-                "--clear-groups",
-                "--bounding-set=-all",
-                "--inh-caps=-all",
-                "--ambient-caps=-all",
-                "--no-new-privs",
-                str(python), str(backend_script),
-            ],
+            backend_command,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", env=backend_env,
+            text=True, encoding="utf-8", errors="replace",
         )
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline and not ready.is_file():
