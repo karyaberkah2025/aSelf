@@ -1422,12 +1422,12 @@ def main():
         _register_owned_path(run_template_path, owned_paths)
 
         slice_source = (
-            "[Unit]\\n"
-            f"Description=FRONTIER isolated delegated runtime {token}\\n"
-            "[Slice]\\n"
-            "CPUAccounting=yes\\n"
-            "MemoryAccounting=yes\\n"
-            "TasksAccounting=yes\\n"
+            "[Unit]\n"
+            f"Description=FRONTIER isolated delegated runtime {token}\n"
+            "[Slice]\n"
+            "CPUAccounting=yes\n"
+            "MemoryAccounting=yes\n"
+            "TasksAccounting=yes\n"
         ).encode()
         write(delegated_slice_path, slice_source, 0o644, 0, 0)
         _register_owned_path(delegated_slice_path, owned_paths)

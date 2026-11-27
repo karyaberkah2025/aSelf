@@ -203,6 +203,36 @@ def test_run_unit_name_is_strictly_scoped():
     assert controller._unit_name(run_id) == f"frontier-run@{run_id}.service"
 
 
+def test_delegated_parent_must_be_a_dedicated_direct_child_slice():
+    assert SystemdTcbController._validate_delegated_parent(
+        "/system.slice/frontier-runtime.slice"
+    ) == "/system.slice/frontier-runtime.slice"
+    with pytest.raises(ValueError, match="dedicated direct child slice"):
+        SystemdTcbController._validate_delegated_parent("/system.slice")
+    with pytest.raises(ValueError, match="dedicated direct child slice"):
+        SystemdTcbController._validate_delegated_parent(
+            "/system.slice/frontier.slice/nested.slice"
+        )
+    with pytest.raises(ValueError, match="canonical"):
+        SystemdTcbController._validate_delegated_parent(
+            "/system.slice/../frontier-runtime.slice"
+        )
+
+
+def test_process_cgroup_path_reads_exact_unified_membership(monkeypatch):
+    original = Path.read_text
+
+    def fake_read_text(path, *args, **kwargs):
+        if path == Path("/proc/4242/cgroup"):
+            return "0::/system.slice/frontier-runtime.slice/backend.service\\n"
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fake_read_text)
+    assert SystemdTcbController._read_process_cgroup_path(4242).as_posix() == (
+        "/system.slice/frontier-runtime.slice/backend.service"
+    )
+
+
 @pytest.mark.parametrize(
     "run_id",
     [
@@ -417,6 +447,7 @@ def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
         memory_max_bytes=SandboxLimits().memory_max_bytes,
     )
     controller._runs = {run_id: handle}
+    controller._assert_backend_cgroup_placement = lambda _pid: None
     handle.identity.unit_name = "frontier-run@unit.service"
     handle.unit_policy = {
         "Type": "exec",
@@ -486,6 +517,7 @@ def test_tcb_rejects_unit_root_limits_more_permissive_than_manifest(tmp_path):
     controller = object.__new__(SystemdTcbController)
     controller.limits = SystemdTcbLimits()
     controller._runs = {run_id: handle}
+    controller._assert_backend_cgroup_placement = lambda _pid: None
     handle.identity.unit_name = "frontier-run@unit.service"
     handle.unit_policy = {
         "User": "frontier-backend",
@@ -555,6 +587,7 @@ def test_tcb_rejects_systemd_unit_policy_drift_even_when_cgroup_files_match(tmp_
     controller = object.__new__(SystemdTcbController)
     controller.limits = SystemdTcbLimits()
     controller._runs = {run_id: handle}
+    controller._assert_backend_cgroup_placement = lambda _pid: None
     controller._show = lambda unit, name, check=False: (
         "999" if name == "TasksMax" else unit_policy[name]
     )
@@ -765,6 +798,7 @@ def test_close_run_attempts_parent_and_unitpin_after_root_pin_close_error(tmp_pa
     )
     controller = object.__new__(SystemdTcbController)
     controller._runs = {run_id: handle}
+    controller._assert_backend_cgroup_placement = lambda _pid: None
     controller._pending_unit_pins = {}
 
     try:
@@ -807,6 +841,7 @@ def test_close_run_retains_unitpin_when_connection_close_is_uncertain():
     )
     controller = object.__new__(SystemdTcbController)
     controller._runs = {run_id: handle}
+    controller._assert_backend_cgroup_placement = lambda _pid: None
     controller._pending_unit_pins = {}
 
     with pytest.raises(RuntimeError, match="systemd UnitPin"):
