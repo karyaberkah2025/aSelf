@@ -240,12 +240,15 @@ jobs:
           grep -F '"status": "PASS"' evidence/github_actions_tcb_runtime_deployment.json
 
       - name: Compile Python source and embedded test helpers
+        if: always()
         run: python -m compileall -q -f ci sandbox tests
 
       - name: Run V-26 receipt recovery crash and replay model tests
+        if: always()
         run: python -m pytest -q tests/test_tcb_receipt_model.py
 
       - name: Run five focused cleanup regression tests
+        if: always()
         run: |
           set -euo pipefail
           mkdir -p artifacts
@@ -258,6 +261,7 @@ jobs:
             2>&1 | tee artifacts/pytest-cleanup-focused.log
 
       - name: Verify complete repository pytest suite evidence from delegated service
+        if: always()
         run: |
           set -euo pipefail
           test -s artifacts/junit.xml
