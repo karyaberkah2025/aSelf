@@ -344,3 +344,12 @@ Expected next validation: workflow run #238 on the exact implementation commit; 
 - TCB service currently has `ProtectControlGroups=yes`, no capabilities, and `frontier-backend` as supplementary group. Do not add production `cgroup.kill` writes or relax `ProtectControlGroups` until a separately authorized reaper primitive and its ownership boundary are proven.
 - Official systemd delegation documentation says the unit subtree below `Delegate=yes` is managed by the delegated process, while systemd manages the unit cgroup itself; official docs also define KillUnit and KillMode semantics. These references motivate, but do not yet prove, the hypothesis about why the delegated child stayed populated.
 - Next run **#243** validates the diagnostic output only. A separate adversarial runtime probe must establish whether systemd StopUnit/KillMode reaches processes in `DelegateSubgroup=init` before any production kill-path change.
+
+
+## Actions #243 — delegated leaf diagnostic incomplete; cleanup still blocked
+
+- Actions run [#243](https://github.com/karyaberkah2025/aSelf/actions/runs/45990245075), commit `420e548222837be00d6ed5675033bae5fb93279c`: static security gates **PASS**; lifecycle and focused tests completed; TCB runtime deployment/recovery probe **FAIL/BLOCKED**.
+- The production failure persisted: `JobRemoved=done`, unit `ActiveState=failed`, `SubState=failed`, `Result=timeout`, root cgroup `populated=1`, `pids_current=3`, root `cgroup.procs` empty, enrolled path still present. `termination_verified=false`, `cgroup_removed=false`.
+- The delegated leaf diagnostic returned `FileNotFoundError: pids.current` and discarded all leaf observations due to an all-or-nothing read. This is a diagnostic implementation defect: controller files are not guaranteed to be available for every controller at the delegated leaf. It is not evidence the leaf is empty.
+- Corrective change: read `cgroup.events`, `cgroup.procs`, and `pids.current` independently; preserve whichever values are available and record unavailable/malformed files under `file_errors`. Best-effort PID state/starttime remains diagnostic-only. No partial leaf data can satisfy cleanup.
+- Added regression where `pids.current` is absent while `cgroup.procs` and `cgroup.events` remain readable. The next validation run is expected to be **#244**.

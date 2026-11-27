@@ -1062,11 +1062,12 @@ class SystemdTcbController:
         *,
         proc_root: Path = Path("/proc"),
     ) -> dict[str, object]:
-        """Collect diagnostic-only evidence from the pinned delegated init subgroup.
+        """Collect best-effort diagnostic evidence from the pinned delegated leaf.
 
-        The leaf is owned by the delegated manager, so direct leaf membership can
-        differ from unit-root cgroup.procs. This snapshot is never accepted as
-        cleanup proof; root populated=0 and pids.current=0 remain mandatory.
+        Individual cgroup control files are read independently because not every
+        controller file is necessarily exposed in DelegateSubgroup=init. Missing
+        pids.current must not discard an otherwise readable cgroup.procs list.
+        This snapshot is diagnostic only and never participates in cleanup proof.
         """
         result: dict[str, object] = {
             "meaning": "DIAGNOSTIC_ONLY_NOT_CLEANUP_EVIDENCE",
@@ -1074,15 +1075,24 @@ class SystemdTcbController:
             "leaf_ino": None,
             "populated": None,
             "pids_current": None,
-            "direct_pids": [],
+            "direct_pids": None,
+            "direct_pid_count": None,
             "processes": [],
+            "file_errors": {},
         }
         try:
             leaf_st = os.fstat(handle.leaf_fd)
             result["leaf_dev"] = leaf_st.st_dev
             result["leaf_ino"] = leaf_st.st_ino
-            reads: dict[str, bytes] = {}
-            for name in ("cgroup.events", "cgroup.procs", "pids.current"):
+        except Exception as exc:
+            result["snapshot_error"] = f"{type(exc).__name__}: {str(exc)[:240]}"
+            return result
+
+        reads: dict[str, bytes] = {}
+        file_errors: dict[str, str] = {}
+        for name in ("cgroup.events", "cgroup.procs", "pids.current"):
+            fd = -1
+            try:
                 fd = os.open(
                     name,
                     os.O_RDONLY
@@ -1090,56 +1100,96 @@ class SystemdTcbController:
                     | getattr(os, "O_NOFOLLOW", 0),
                     dir_fd=handle.leaf_fd,
                 )
-                try:
-                    st = os.fstat(fd)
-                    if not stat.S_ISREG(st.st_mode):
-                        raise OSError(getattr(os, "EINVAL", 22), f"{name} is not a regular cgroup control file")
-                    chunks: list[bytes] = []
-                    total = 0
-                    while True:
-                        chunk = os.read(fd, 4096)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > 65536:
-                            raise OSError(getattr(os, "EOVERFLOW", 75), f"{name} exceeded diagnostic size bound")
-                        chunks.append(chunk)
-                    reads[name] = b"".join(chunks)
-                finally:
-                    os.close(fd)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(
+                        getattr(os, "EINVAL", 22),
+                        f"{name} is not a regular cgroup control file",
+                    )
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > 65536:
+                        raise OSError(
+                            getattr(os, "EOVERFLOW", 75),
+                            f"{name} exceeded diagnostic size bound",
+                        )
+                    chunks.append(chunk)
+                reads[name] = b"".join(chunks)
+            except Exception as exc:
+                file_errors[name] = f"{type(exc).__name__}: {str(exc)[:160]}"
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError as exc:
+                        file_errors[f"{name}:close"] = f"{type(exc).__name__}: {str(exc)[:120]}"
 
-            events: dict[str, int] = {}
-            for line in reads["cgroup.events"].decode("ascii", "strict").splitlines():
-                fields = line.split()
-                if len(fields) != 2 or not fields[1].isdecimal() or fields[0] in events:
-                    raise ValueError("malformed delegated-leaf cgroup.events")
-                events[fields[0]] = int(fields[1], 10)
-            if "populated" not in events:
-                raise ValueError("delegated-leaf cgroup.events omitted populated")
-            pids_text = reads["pids.current"].decode("ascii", "strict").strip()
-            if not pids_text.isdecimal():
-                raise ValueError("malformed delegated-leaf pids.current")
-            direct_pids: list[int] = []
-            for line in reads["cgroup.procs"].decode("ascii", "strict").splitlines():
-                if not line.isdecimal():
-                    raise ValueError("malformed delegated-leaf cgroup.procs")
-                pid = int(line, 10)
-                if pid <= 0 or pid in direct_pids:
-                    raise ValueError("invalid or duplicate delegated-leaf PID")
-                direct_pids.append(pid)
+        events = reads.get("cgroup.events")
+        if events is not None:
+            try:
+                parsed_events: dict[str, int] = {}
+                for line in events.decode("ascii", "strict").splitlines():
+                    fields = line.split()
+                    if (
+                        len(fields) != 2
+                        or not fields[1].isdecimal()
+                        or fields[0] in parsed_events
+                    ):
+                        raise ValueError("malformed delegated-leaf cgroup.events")
+                    parsed_events[fields[0]] = int(fields[1], 10)
+                if "populated" not in parsed_events:
+                    raise ValueError("delegated-leaf cgroup.events omitted populated")
+                result["populated"] = parsed_events["populated"]
+            except Exception as exc:
+                file_errors["cgroup.events:parse"] = f"{type(exc).__name__}: {str(exc)[:160]}"
 
-            result.update({
-                "populated": events["populated"],
-                "pids_current": int(pids_text, 10),
-                "direct_pids": direct_pids[:32],
-                "direct_pid_count": len(direct_pids),
-                "direct_pid_list_truncated": len(direct_pids) > 32,
-            })
-            processes: list[dict[str, object]] = []
+        pids_current = reads.get("pids.current")
+        if pids_current is not None:
+            try:
+                pids_text = pids_current.decode("ascii", "strict").strip()
+                if not pids_text.isdecimal():
+                    raise ValueError("malformed delegated-leaf pids.current")
+                result["pids_current"] = int(pids_text, 10)
+            except Exception as exc:
+                file_errors["pids.current:parse"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+        procs = reads.get("cgroup.procs")
+        direct_pids: list[int] | None = None
+        if procs is not None:
+            try:
+                parsed_pids: list[int] = []
+                for line in procs.decode("ascii", "strict").splitlines():
+                    if not line.isdecimal():
+                        raise ValueError("malformed delegated-leaf cgroup.procs")
+                    pid = int(line, 10)
+                    if pid <= 0 or pid in parsed_pids:
+                        raise ValueError("invalid or duplicate delegated-leaf PID")
+                    parsed_pids.append(pid)
+                direct_pids = parsed_pids
+                result["direct_pids"] = parsed_pids[:32]
+                result["direct_pid_count"] = len(parsed_pids)
+                result["direct_pid_list_truncated"] = len(parsed_pids) > 32
+            except Exception as exc:
+                file_errors["cgroup.procs:parse"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+        processes: list[dict[str, object]] = []
+        if direct_pids is not None:
             for pid in direct_pids[:32]:
                 item: dict[str, object] = {"pid": pid}
                 try:
-                    raw = (proc_root / str(pid) / "stat").read_text(encoding="ascii")
+                    fd = os.open(
+                        proc_root / str(pid) / "stat",
+                        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+                    )
+                    try:
+                        raw = os.read(fd, 4096).decode("ascii", "strict")
+                    finally:
+                        os.close(fd)
                     close = raw.rfind(")")
                     if close < 0:
                         raise ValueError("malformed proc stat record")
@@ -1154,9 +1204,9 @@ class SystemdTcbController:
                 except Exception as exc:
                     item["proc_stat_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
                 processes.append(item)
-            result["processes"] = processes
-        except Exception as exc:
-            result["snapshot_error"] = f"{type(exc).__name__}: {str(exc)[:240]}"
+        result["processes"] = processes
+        result["file_errors"] = file_errors
+        result["snapshot_complete"] = not file_errors
         return result
 
     def _read_cgroup_proof_snapshot(self, handle: TcbRunHandle) -> dict[str, object]:

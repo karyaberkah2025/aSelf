@@ -156,6 +156,44 @@ def test_delegated_leaf_snapshot_lists_direct_processes_and_marks_diagnostic_onl
         os.close(leaf_fd)
 
 
+
+
+def test_delegated_leaf_snapshot_preserves_cgroup_procs_when_pids_controller_file_is_absent(tmp_path):
+    leaf = tmp_path / "init"
+    leaf.mkdir()
+    (leaf / "cgroup.events").write_text("populated 1\n", encoding="ascii")
+    (leaf / "cgroup.procs").write_text("1201\n1202\n", encoding="ascii")
+    # pids.current may be absent when the pids controller is not enabled below
+    # the delegated unit root. Its absence must not discard readable membership.
+    proc_root = tmp_path / "proc"
+    for pid, state, ppid, start in (
+        (1201, "S", 1, 9876),
+        (1202, "R", 1201, 9877),
+    ):
+        proc = proc_root / str(pid)
+        proc.mkdir(parents=True)
+        fields = [state, str(ppid)] + ["0"] * 17 + [str(start)]
+        (proc / "stat").write_text(
+            f"{pid} (worker {pid}) " + " ".join(fields) + "\n",
+            encoding="ascii",
+        )
+    leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        snapshot = SystemdTcbController._read_leaf_cgroup_diagnostic(
+            SimpleNamespace(leaf_fd=leaf_fd), proc_root=proc_root
+        )
+        assert snapshot["populated"] == 1
+        assert snapshot["pids_current"] is None
+        assert snapshot["direct_pids"] == [1201, 1202]
+        assert [item["state"] for item in snapshot["processes"]] == ["S", "R"]
+        assert "pids.current" in snapshot["file_errors"]
+        assert snapshot["snapshot_complete"] is False
+        assert snapshot["meaning"] == "DIAGNOSTIC_ONLY_NOT_CLEANUP_EVIDENCE"
+    finally:
+        os.close(leaf_fd)
+
+
+
 def test_delegated_leaf_snapshot_fails_closed_as_diagnostic_on_malformed_files(tmp_path):
     leaf = tmp_path / "init"
     leaf.mkdir()
@@ -168,8 +206,10 @@ def test_delegated_leaf_snapshot_fails_closed_as_diagnostic_on_malformed_files(t
             SimpleNamespace(leaf_fd=leaf_fd), proc_root=tmp_path / "proc"
         )
         assert snapshot["meaning"] == "DIAGNOSTIC_ONLY_NOT_CLEANUP_EVIDENCE"
-        assert "snapshot_error" in snapshot
-        assert snapshot.get("populated") is None
+        assert "cgroup.events:parse" in snapshot["file_errors"]
+        assert snapshot["populated"] is None
+        assert snapshot["pids_current"] == 0
+        assert snapshot["direct_pids"] == []
     finally:
         os.close(leaf_fd)
 
