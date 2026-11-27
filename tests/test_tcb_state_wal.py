@@ -309,7 +309,7 @@ def test_wal_post_stop_properties_must_match_exact_stop_intent_control_group(tmp
     j.append("STOP_JOB_DONE", stop_job_body(j))
     properties = post_stop_body(j)
     properties["properties"]["ControlGroup"] = (
-        "/system.slice/system-frontier-other.slice/"
+        "/system.slice/system-other.slice/"
         f"frontier-run@{j.run_id}.service"
     )
 

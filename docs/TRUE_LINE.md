@@ -3,7 +3,7 @@
 **Repository:** `karyaberkah2025/aSelf`  
 **Canonical branch alias:** `TRUE LINE`  
 **Permanent Git ref:** `integration/v27-run173-round14-identity-fixes-2026-11-26`  
-**TRUE LINE HEAD entering this correction:** `c7891b3dd7714a3bdd690f35a4bc2d60a98978a4`  
+**TRUE LINE HEAD entering this correction:** `a8a9a0c78c9243098b22f7bb76108fc0bbb7dbcb`  
 **Policy:** TRUE LINE is the sole canonical engineering line. Do not create replacement work branches or switch the canonical line. Advance this exact ref only through reviewed, tested commits. Keep `main` untouched.
 
 ## 1. Identity and continuity
@@ -41,7 +41,7 @@ The intended correction is `pre_stop_n_restarts=None` and `unit_pin=None`, with 
 
 ### Runs #221–#231 — production worker path now exercised, cleanup still failing
 
-All fourteen cleanup-regression runs #221 through #234 on TRUE LINE completed with conclusion `failure`. Do not report this sequence as green.
+All fifteen cleanup-regression runs #221 through #235 on TRUE LINE completed with conclusion `failure`. Do not report this sequence as green.
 
 Latest run:
 - Actions run: [#231](https://github.com/karyaberkah2025/aSelf/actions/runs/45974364214)
@@ -88,7 +88,7 @@ Therefore the WAL rejected the actual TCB-enrolled topology using an obsolete pr
 - Move WAL and StopRecoveryCoordinator test fixtures to the dedicated delegated-slice topology.
 - Add positive and negative regressions for the dynamic delegated parent and malformed path bindings.
 
-The source correction and regression tests are committed on TRUE LINE together with this record. The next cleanup-regression workflow is expected to be **#235**; its result remains **NOT RUN / NOT VALIDATED** until GitHub records the run and its logs are inspected.
+The source correction and regression tests are committed on TRUE LINE together with this record. The next cleanup-regression workflow is expected to be **#236**; its result remains **NOT RUN / NOT VALIDATED** until GitHub records the run and its logs are inspected.
 
 ### Run #233 — STOP_INTENT passed its former blocker; post-stop WAL validation failed
 
@@ -119,7 +119,7 @@ The actual runtime unit lives below the dedicated delegated parent `/system.slic
 - Add positive regression for the enrolled dynamic ControlGroup and negative regression for a different delegated slice.
 - Do not infer termination or cgroup removal from WAL validation alone. Runtime must still prove pidfd termination, cgroup emptiness/GC, and scratch cleanup.
 
-The source correction and tests are committed on TRUE LINE together with this record. The next cleanup-regression workflow is expected to be **#235**; its result remains **NOT RUN / NOT VALIDATED** until GitHub records the run and its logs are inspected.
+The source correction and tests are committed on TRUE LINE together with this record. The next cleanup-regression workflow is expected to be **#236**; its result remains **NOT RUN / NOT VALIDATED** until GitHub records the run and its logs are inspected.
 
 ### Run #234 — lifecycle passed; pytest collection blocked before TCB runtime probe
 
@@ -136,6 +136,22 @@ The source correction and tests are committed on TRUE LINE together with this re
 ### #234 corrective action
 
 The parametrization is moved back onto `test_wal_rejects_non_delegated_or_noncanonical_stop_parent(tmp_path, invalid_parent_path)`; the dynamic post-stop acceptance test is left with only its `tmp_path` fixture. The next run must collect the tests, execute the targeted WAL tests, and reach the TCB runtime deployment/recovery probe before any security acceptance claim is made.
+
+### Run #235 — lifecycle passed; one negative-test fixture blocked the WAL suite
+
+- Actions run: [#235](https://github.com/karyaberkah2025/aSelf/actions/runs/45977617010)
+- Commit: `a8a9a0c78c9243098b22f7bb76108fc0bbb7dbcb`
+- Static security gates: **PASS**.
+- Strict delegated systemd/Bubblewrap lifecycle: **PASS**, 11/11 tests.
+- Cgroup migration probe: `MIGRATION_ESCAPE_FAIL_CLOSED`; same-UID sibling migration was detected, the process group was terminated best-effort, and workspace/cgroup were preserved as unverified.
+- Targeted/full pytest result: **865 passed, 1 failed, 1 deselected**.
+- Evidence artifact: [frontier-cleanup-regression-evidence](https://github.com/karyaberkah2025/aSelf/actions/runs/45977617010/artifacts/15188151425), ZIP SHA-256 `1ea83d3517bb481c0584fd9fa1066a34f8dc545b397f5b4d4b523b97fbada6ed`.
+- The only failure was `test_wal_post_stop_properties_must_match_exact_stop_intent_control_group`: test expected the cross-event mismatch error, but its alternate parent `system-frontier-other.slice` itself violated the TCB's one-hyphen `system-<name>.slice` grammar and was rejected earlier by structural validation.
+- The real TCB systemd restart/capability-recovery probe was **NOT RUN** because the pytest gate failed first. Therefore #235 gives no runtime verdict on the post-stop ControlGroup fix.
+
+### #235 corrective action
+
+The negative fixture now uses `/system.slice/system-other.slice`, which satisfies the same dedicated-slice syntax as the TCB configuration but is not the slice recorded in `STOP_INTENT`. It therefore tests the intended control: the structural validator permits a well-formed delegated path, while `_verify_event_links()` must reject a different enrolled ControlGroup. This changes only the regression fixture, not runtime source.
 
 ## 3. Canonical cgroup topology — observed and intended
 
