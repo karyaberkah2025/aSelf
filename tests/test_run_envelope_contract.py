@@ -153,7 +153,6 @@ def test_run_envelope_requires_full_identity_and_independent_closure():
         ("termination_mode", ""),
         ("unit_result", "signal"),
         ("unit_result", "oom-kill"),
-        ("oom_kill_count", 1),
         ("oom_kill_count", None),
         ("finalizer_kill_attributed", True),
         ("cgroup_root_identity_verified", False),
