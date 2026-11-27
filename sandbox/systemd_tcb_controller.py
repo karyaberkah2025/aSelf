@@ -558,7 +558,11 @@ class SystemdTcbController:
                 "Type": "exec",
                 "Restart": "no",
                 "User": "frontier-backend",
-                "Slice": PurePosixPath(getattr(self, "delegated_parent", "/system.slice")).name,
+                "Slice": (
+                    "system.slice"
+                    if getattr(self, "delegated_parent", "/system.slice") == "/system.slice"
+                    else "system-" + PurePosixPath(self.delegated_parent).name
+                ),
                 "Group": "frontier-backend",
                 "Delegate": "yes",
                 "DelegateSubgroup": "init",

@@ -260,7 +260,7 @@ def test_systemd_run_template_uses_no_unescaped_instance_specifier():
     lines = template.read_text(encoding="utf-8").splitlines()
     specifier_lines = [line for line in lines if "%i" in line or "%I" in line]
     assert specifier_lines == ["Description=FRONTIER isolated run envelope %i"]
-    assert "Slice=frontier-runtime.slice" in lines
+    assert "Slice=system-frontier-runtime.slice" in lines
 
 
 def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
@@ -323,7 +323,7 @@ def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
     assert first != second
     assert policy["Type"] == "exec"
     assert policy["Restart"] == "no"
-    assert policy["Slice"] == "frontier-runtime-test.slice"
+    assert policy["Slice"] == "system-frontier-runtime-test.slice"
     assert policy["Delegate"] == "yes"
     assert policy["DelegateSubgroup"] == "init"
     assert policy["KillMode"] == "control-group"
