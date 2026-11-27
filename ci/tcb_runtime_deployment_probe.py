@@ -740,6 +740,9 @@ for cgroup_line in Path("/proc/self/cgroup").read_text(encoding="ascii").splitli
     if cgroup_line.startswith("0::"):
         source_cgroup_path = Path("/sys/fs/cgroup") / cgroup_line[3:].lstrip("/")
         break
+common_ancestor_path = None
+if source_cgroup_path is not None:
+    common_ancestor_path = Path(os.path.commonpath((str(source_cgroup_path), str(remote.leaf_path))))
 def _cgroup_procs_open_probe(*, path=None, dir_fd=None):
     try:
         if dir_fd is None:
@@ -756,6 +759,8 @@ cgroup_write_probe = {{
     "target_path": str(remote.leaf_path),
     "target_procs": _cgroup_procs_open_probe(dir_fd=remote.leaf_fd),
     "target_path_procs": _cgroup_procs_open_probe(path=remote.leaf_path),
+    "common_ancestor_path": str(common_ancestor_path) if common_ancestor_path is not None else None,
+    "common_ancestor_procs": _cgroup_procs_open_probe(path=common_ancestor_path) if common_ancestor_path is not None else {{"status": "NO_SOURCE_CGROUP"}},
     "target_dir_uid": os.fstat(remote.leaf_fd).st_uid,
     "target_dir_gid": os.fstat(remote.leaf_fd).st_gid,
     "target_procs_stat": {{
