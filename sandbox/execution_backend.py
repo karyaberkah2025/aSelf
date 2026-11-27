@@ -140,6 +140,10 @@ def _tcb_policy_binding_is_valid(
         return False
     worker_uid = execution.get("worker_uid")
     worker_gid = execution.get("worker_gid")
+    if type(worker_uid) is not int or type(worker_gid) is not int:
+        return False
+    if worker_uid <= 0 or worker_gid <= 0:
+        return False
     return all((
         type(tcb_status.get("tcb_uid")) is int,
         tcb_status.get("tcb_uid") == expected_tcb_uid,
@@ -149,8 +153,6 @@ def _tcb_policy_binding_is_valid(
         execution.get("backend_uid") == backend_uid,
         type(execution.get("backend_gid")) is int,
         execution.get("backend_gid") == backend_gid,
-        type(worker_uid) is int and worker_uid > 0,
-        type(worker_gid) is int and worker_gid > 0,
         worker_uid not in {0, expected_tcb_uid, backend_uid},
         worker_gid not in {0, backend_gid},
     ))
