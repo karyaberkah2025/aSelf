@@ -1,0 +1,7 @@
+[Unit]
+Description=FRONTIER delegated runtime slice
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes

@@ -412,7 +412,11 @@ def _termination_mode_is_closed(observation: dict) -> bool:
         and observation.get("oom_kill_count") >= 0
         and isinstance(observation.get("unit_name"), str)
         and re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\.service", observation.get("unit_name", "")) is not None
-        and observation.get("control_group") == "/system.slice/" + observation.get("unit_name", "")
+        and isinstance(observation.get("delegated_parent"), str)
+        and observation.get("control_group") == (
+            observation.get("delegated_parent", "").rstrip("/")
+            + "/" + observation.get("unit_name", "")
+        )
         and isinstance(observation.get("invocation_id"), str)
         and re.fullmatch(r"[0-9a-f]{32}", observation.get("invocation_id", "")) is not None
         and observation.get("unit_name_single_use") is True
@@ -1153,9 +1157,14 @@ def main():
     ids = allocate_ids()
     service = f"frontier-tcb-runtime-{token}.service"
     anchor_service = f"frontier-wal-anchor-runtime-{token}.service"
+    delegated_slice = f"frontier-runtime-{token}.slice"
+    delegated_parent = f"/system.slice/{delegated_slice}"
+    delegated_parent_path = Path("/sys/fs/cgroup") / delegated_parent.lstrip("/")
+    backend_unit = f"frontier-backend-runtime-{token}.service"
     outside_unit = f"frontier-deny-{token}.service"
     service_path = Path("/etc/systemd/system") / service
     anchor_service_path = Path("/etc/systemd/system") / anchor_service
+    delegated_slice_path = Path("/etc/systemd/system") / delegated_slice
     anchor_config_dir = Path(f"/etc/frontier-wal-anchor-runtime-{token}")
     anchor_state_dir = Path(f"/var/lib/frontier-wal-anchor-runtime-{token}")
     anchor_runtime_parent = Path(f"/run/frontier-wal-anchor-runtime-{token}")
@@ -1198,7 +1207,7 @@ def main():
             config_dir, state_dir, runtime_parent, run_template_path,
             service_path, rule_path, runtime_install_root, repo_path, venv_path, libexec,
             anchor_config_dir, anchor_state_dir, anchor_runtime_parent,
-            anchor_service_path,
+            anchor_service_path, delegated_slice_path,
         )
         collisions = [str(path) for path in reserved_paths if path.exists() or path.is_symlink()]
         if collisions:
@@ -1318,6 +1327,7 @@ def main():
             "launcher_path": str(launcher),
             "launcher_sha256": launcher_hash,
             "cgroup_root": "/sys/fs/cgroup",
+            "delegated_parent": delegated_parent,
             "systemctl": "/usr/bin/systemctl",
         }
         write(
@@ -1402,9 +1412,25 @@ def main():
         )
         write(service_path, service_source.encode(), 0o644, 0, 0)
         _register_owned_path(service_path, owned_paths)
-        template_source = (REPO / "systemd/frontier-run@.service").read_bytes()
-        write(run_template_path, template_source, 0o644, 0, 0)
+        template_source = (REPO / "systemd/frontier-run@.service").read_text(encoding="utf-8")
+        template_source = template_source.replace(
+            "Slice=frontier-runtime.slice", f"Slice={delegated_slice}"
+        )
+        if f"Slice={delegated_slice}" not in template_source:
+            raise RuntimeError("run-unit template did not bind the isolated delegated slice")
+        write(run_template_path, template_source.encode(), 0o644, 0, 0)
         _register_owned_path(run_template_path, owned_paths)
+
+        slice_source = (
+            "[Unit]\\n"
+            f"Description=FRONTIER isolated delegated runtime {token}\\n"
+            "[Slice]\\n"
+            "CPUAccounting=yes\\n"
+            "MemoryAccounting=yes\\n"
+            "TasksAccounting=yes\\n"
+        ).encode()
+        write(delegated_slice_path, slice_source, 0o644, 0, 0)
+        _register_owned_path(delegated_slice_path, owned_paths)
 
         rule_source = (REPO / "polkit/50-frontier-tcb.rules").read_bytes()
         write(rule_path, rule_source, 0o644, 0, 0)
@@ -1413,6 +1439,43 @@ def main():
         run(["systemctl", "start", "dbus.service"], check=False)
         run(["systemctl", "start", "polkit.service"], check=False)
         run(["systemctl", "daemon-reload"])
+        run(["systemctl", "start", delegated_slice])
+        started_units.append(delegated_slice)
+        parent_st = delegated_parent_path.lstat()
+        parent_procs = delegated_parent_path / "cgroup.procs"
+        procs_st = parent_procs.lstat()
+        if (
+            not stat.S_ISDIR(parent_st.st_mode)
+            or stat.S_ISLNK(parent_st.st_mode)
+            or parent_st.st_uid != 0
+            or stat.S_IMODE(parent_st.st_mode) & 0o022
+            or not stat.S_ISREG(procs_st.st_mode)
+            or stat.S_ISLNK(procs_st.st_mode)
+        ):
+            raise RuntimeError("delegated slice cgroup identity is unsafe")
+        # Kernel cgroup-v2 migration requires write access to both the target
+        # cgroup.procs and the common ancestor's cgroup.procs. Delegate only
+        # this control file; keep the slice directory and controller files root-owned.
+        os.chown(parent_procs, backend.pw_uid, backend.pw_gid)
+        os.chmod(parent_procs, 0o644)
+        procs_st = parent_procs.stat()
+        if (
+            procs_st.st_uid != backend.pw_uid
+            or procs_st.st_gid != backend.pw_gid
+            or stat.S_IMODE(procs_st.st_mode) != 0o644
+            or parent_procs.read_text(encoding="ascii").strip()
+        ):
+            raise RuntimeError("delegated slice common-ancestor cgroup.procs delegation failed")
+        evidence["delegated_parent"] = {
+            "path": delegated_parent,
+            "directory_uid": parent_st.st_uid,
+            "directory_mode": oct(stat.S_IMODE(parent_st.st_mode)),
+            "cgroup_procs_uid": procs_st.st_uid,
+            "cgroup_procs_gid": procs_st.st_gid,
+            "cgroup_procs_mode": oct(stat.S_IMODE(procs_st.st_mode)),
+            "direct_processes": [],
+            "status": "PASS",
+        }
         run(["systemctl", "restart", "polkit.service"])
         started_units.append(anchor_service)
         anchor_start = run(
@@ -1681,11 +1744,32 @@ def main():
                 "setpriv backend identity probe did not satisfy launcher invariants: "
                 + repr(identity_result)
             )
+        started_units.append(backend_unit)
+        backend_command = [
+            "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+            f"--unit={backend_unit}", f"--slice={delegated_slice}",
+            "--property=Type=exec",
+            f"--property=User={backend.pw_name}",
+            f"--property=Group={backend.gr_name}",
+            "--property=SupplementaryGroups=",
+            "--property=NoNewPrivileges=yes",
+            "--property=CapabilityBoundingSet=",
+            "--property=AmbientCapabilities=",
+            "--property=RestrictSUIDSGID=yes",
+            "--property=KillMode=control-group",
+            "--property=Restart=no",
+            "--property=RuntimeMaxSec=180s",
+            f"--working-directory={repo_path}",
+            "--setenv=PATH=/usr/bin:/bin",
+            "--setenv=LANG=C.UTF-8",
+            "--setenv=LC_ALL=C",
+            *[f"--setenv={name}={backend_env[name]}" for name in bwrap_pin_names],
+            str(python), str(backend_script),
+        ]
         backend_proc = subprocess.Popen(
-            backend_privilege_prefix
-            + [str(python), str(backend_script)],
+            backend_command,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", env=backend_env,
+            text=True, encoding="utf-8", errors="replace",
         )
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline and not ready.is_file():
@@ -1698,7 +1782,24 @@ def main():
         report = json.loads(ready.read_text(encoding="utf-8"))
         if report.get("unit_name") not in started_units:
             started_units.append(report["unit_name"])
+        backend_cgroup_rows = [
+            line.split(":", 2)[2]
+            for line in Path(f"/proc/{report['backend_pid']}/cgroup")
+            .read_text(encoding="ascii").splitlines()
+            if line.startswith("0::")
+        ]
+        if (
+            len(backend_cgroup_rows) != 1
+            or not backend_cgroup_rows[0].startswith(delegated_parent + "/")
+        ):
+            raise RuntimeError(
+                "backend process is not inside the configured delegated slice: "
+                + repr(backend_cgroup_rows)
+            )
         evidence["backend_enrollment"] = {
+            "backend_cgroup": backend_cgroup_rows[0],
+            "delegated_parent": delegated_parent,
+            "backend_unit": backend_unit,
             "backend_pid": report["backend_pid"],
             "backend_uid": report["backend_uid"],
             "backend_gid": report["backend_gid"],

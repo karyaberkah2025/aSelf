@@ -96,3 +96,20 @@ Use only:
 - `NOT VALIDATED`: insufficient evidence for the claim.
 
 Never infer production security acceptance from a green CI workflow. Require threat-model coverage, adversarial tests, independent review, and runtime evidence for each security boundary.
+
+## Runtime cgroup placement — correction after run #220
+
+Run #209 did **not** exercise the production worker launch (`worker_execution: NOT_EXERCISED`). Run #220 added that missing execution path and exposed a real cgroup-v2 containment rule, not a TCB capability-token defect.
+
+Linux cgroup-v2 requires a non-root writer to have write access to both the destination `cgroup.procs` and the `cgroup.procs` of the nearest common ancestor of source and destination. The #220 backend ran in `hosted-compute-agent.service`, while the worker target was under `/system.slice/frontier-run@…service/init`; the common ancestor was `/sys/fs/cgroup/system.slice`, whose `cgroup.procs` was not writable by the backend. The kernel correctly returned `clone3(CLONE_INTO_CGROUP) = EACCES`.
+
+The corrected topology uses one dedicated slice, e.g. `frontier-runtime.slice`:
+- The backend service and every `frontier-run@…service` are sibling units inside that slice.
+- The TCB verifies the authenticated backend PID is already below the configured delegated parent before enrollment and again immediately before prelaunch.
+- The slice directory remains root-owned and not writable by backend/worker. Only the slice root's `cgroup.procs` is delegated to the trusted backend UID/GID (owner-write only); this is the exact common-ancestor permission required by cgroup-v2.
+- The per-run unit's `init/cgroup.procs` remains backend-owned; worker UID remains unable to write any cgroup directory or `cgroup.procs`.
+- TCB and WAL-anchor services remain outside the delegated runtime slice.
+
+The TCB daemon configuration must contain an explicit dedicated `delegated_parent` such as `/system.slice/frontier-runtime.slice`. Do not use `/system.slice` as the production delegated parent. The backend hosting service must also be placed in a child unit of the same slice. A deployment upgrade must drain/reconcile existing runs before moving the delegated parent; legacy run records outside the configured slice are not silently adopted.
+
+This topology is a proposed source-level correction until the real Linux lifecycle workflow passes. Do not call it runtime-validated before a new Actions run demonstrates successful clone3 worker execution and verified cleanup.
