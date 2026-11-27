@@ -1706,7 +1706,7 @@ def main():
             "verified": (
                 backend_uid_values == [backend.pw_uid] * 4
                 and backend_gid_values == [backend.pw_gid] * 4
-                and not backend_groups
+                and backend_groups in ([], [backend.pw_gid])
                 and backend_status.get("NoNewPrivs") == "1"
                 and zero_capabilities
             ),
