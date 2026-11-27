@@ -312,7 +312,7 @@ class StopRecoveryCoordinator:
                 for name in (
                     "state", "populated", "procs_empty", "pids_current",
                     "root_dev", "root_ino", "parent_dev", "parent_ino",
-                    "oom_kill_count",
+                    "oom_kill_count", "leaf_diagnostic",
                 )
             }
         try:

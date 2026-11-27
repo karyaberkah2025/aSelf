@@ -116,6 +116,64 @@ def test_closed_cgroup_proof_fd_is_unknown_not_dead(tmp_path):
         os.close(parent_fd)
 
 
+
+
+def test_delegated_leaf_snapshot_lists_direct_processes_and_marks_diagnostic_only(tmp_path):
+    leaf = tmp_path / "init"
+    leaf.mkdir()
+    (leaf / "cgroup.events").write_text("populated 1\n", encoding="ascii")
+    (leaf / "cgroup.procs").write_text("1201\n1202\n", encoding="ascii")
+    (leaf / "pids.current").write_text("3\n", encoding="ascii")
+
+    proc_root = tmp_path / "proc"
+    (proc_root / "1201").mkdir(parents=True)
+    (proc_root / "1202").mkdir(parents=True)
+    # /proc/<pid>/stat fields after the closing comm parenthesis:
+    # state, ppid, ... field 22 (starttime).
+    stat_fields = ["S", "1"] + ["0"] * 17 + ["9876"]
+    (proc_root / "1201" / "stat").write_text(
+        "1201 (sleep worker) " + " ".join(stat_fields) + "\n",
+        encoding="ascii",
+    )
+    stat_fields_2 = ["R", "1201"] + ["0"] * 17 + ["9877"]
+    (proc_root / "1202" / "stat").write_text(
+        "1202 (python worker) " + " ".join(stat_fields_2) + "\n",
+        encoding="ascii",
+    )
+
+    leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        handle = SimpleNamespace(leaf_fd=leaf_fd)
+        snapshot = SystemdTcbController._read_leaf_cgroup_diagnostic(
+            handle, proc_root=proc_root
+        )
+        assert snapshot["populated"] == 1
+        assert snapshot["pids_current"] == 3
+        assert snapshot["direct_pids"] == [1201, 1202]
+        assert [p["state"] for p in snapshot["processes"]] == ["S", "R"]
+        assert snapshot["meaning"] == "DIAGNOSTIC_ONLY_NOT_CLEANUP_EVIDENCE"
+    finally:
+        os.close(leaf_fd)
+
+
+def test_delegated_leaf_snapshot_fails_closed_as_diagnostic_on_malformed_files(tmp_path):
+    leaf = tmp_path / "init"
+    leaf.mkdir()
+    (leaf / "cgroup.events").write_text("populated maybe\n", encoding="ascii")
+    (leaf / "cgroup.procs").write_text("", encoding="ascii")
+    (leaf / "pids.current").write_text("0\n", encoding="ascii")
+    leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        snapshot = SystemdTcbController._read_leaf_cgroup_diagnostic(
+            SimpleNamespace(leaf_fd=leaf_fd), proc_root=tmp_path / "proc"
+        )
+        assert snapshot["meaning"] == "DIAGNOSTIC_ONLY_NOT_CLEANUP_EVIDENCE"
+        assert "snapshot_error" in snapshot
+        assert snapshot.get("populated") is None
+    finally:
+        os.close(leaf_fd)
+
+
 def test_cgroup_proof_snapshot_reads_pinned_memory_events(tmp_path):
     root = tmp_path / "run"
     root.mkdir()

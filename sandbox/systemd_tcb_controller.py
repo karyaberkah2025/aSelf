@@ -1056,7 +1056,111 @@ class SystemdTcbController:
             offset += len(chunk)
         return b"".join(chunks)
 
+    @staticmethod
+    def _read_leaf_cgroup_diagnostic(
+        handle: TcbRunHandle,
+        *,
+        proc_root: Path = Path("/proc"),
+    ) -> dict[str, object]:
+        """Collect diagnostic-only evidence from the pinned delegated init subgroup.
+
+        The leaf is owned by the delegated manager, so direct leaf membership can
+        differ from unit-root cgroup.procs. This snapshot is never accepted as
+        cleanup proof; root populated=0 and pids.current=0 remain mandatory.
+        """
+        result: dict[str, object] = {
+            "meaning": "DIAGNOSTIC_ONLY_NOT_CLEANUP_EVIDENCE",
+            "leaf_dev": None,
+            "leaf_ino": None,
+            "populated": None,
+            "pids_current": None,
+            "direct_pids": [],
+            "processes": [],
+        }
+        try:
+            leaf_st = os.fstat(handle.leaf_fd)
+            result["leaf_dev"] = leaf_st.st_dev
+            result["leaf_ino"] = leaf_st.st_ino
+            reads: dict[str, bytes] = {}
+            for name in ("cgroup.events", "cgroup.procs", "pids.current"):
+                fd = os.open(
+                    name,
+                    os.O_RDONLY
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=handle.leaf_fd,
+                )
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise OSError(getattr(os, "EINVAL", 22), f"{name} is not a regular cgroup control file")
+                    chunks: list[bytes] = []
+                    total = 0
+                    while True:
+                        chunk = os.read(fd, 4096)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > 65536:
+                            raise OSError(getattr(os, "EOVERFLOW", 75), f"{name} exceeded diagnostic size bound")
+                        chunks.append(chunk)
+                    reads[name] = b"".join(chunks)
+                finally:
+                    os.close(fd)
+
+            events: dict[str, int] = {}
+            for line in reads["cgroup.events"].decode("ascii", "strict").splitlines():
+                fields = line.split()
+                if len(fields) != 2 or not fields[1].isdecimal() or fields[0] in events:
+                    raise ValueError("malformed delegated-leaf cgroup.events")
+                events[fields[0]] = int(fields[1], 10)
+            if "populated" not in events:
+                raise ValueError("delegated-leaf cgroup.events omitted populated")
+            pids_text = reads["pids.current"].decode("ascii", "strict").strip()
+            if not pids_text.isdecimal():
+                raise ValueError("malformed delegated-leaf pids.current")
+            direct_pids: list[int] = []
+            for line in reads["cgroup.procs"].decode("ascii", "strict").splitlines():
+                if not line.isdecimal():
+                    raise ValueError("malformed delegated-leaf cgroup.procs")
+                pid = int(line, 10)
+                if pid <= 0 or pid in direct_pids:
+                    raise ValueError("invalid or duplicate delegated-leaf PID")
+                direct_pids.append(pid)
+
+            result.update({
+                "populated": events["populated"],
+                "pids_current": int(pids_text, 10),
+                "direct_pids": direct_pids[:32],
+                "direct_pid_count": len(direct_pids),
+                "direct_pid_list_truncated": len(direct_pids) > 32,
+            })
+            processes: list[dict[str, object]] = []
+            for pid in direct_pids[:32]:
+                item: dict[str, object] = {"pid": pid}
+                try:
+                    raw = (proc_root / str(pid) / "stat").read_text(encoding="ascii")
+                    close = raw.rfind(")")
+                    if close < 0:
+                        raise ValueError("malformed proc stat record")
+                    fields = raw[close + 2:].split()
+                    if len(fields) <= 19:
+                        raise ValueError("short proc stat record")
+                    item.update({
+                        "state": fields[0],
+                        "ppid": int(fields[1], 10),
+                        "start_time": fields[19],
+                    })
+                except Exception as exc:
+                    item["proc_stat_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+                processes.append(item)
+            result["processes"] = processes
+        except Exception as exc:
+            result["snapshot_error"] = f"{type(exc).__name__}: {str(exc)[:240]}"
+        return result
+
     def _read_cgroup_proof_snapshot(self, handle: TcbRunHandle) -> dict[str, object]:
+        leaf_diagnostic = self._read_leaf_cgroup_diagnostic(handle)
         root_st = os.fstat(handle.root_pin.fd)
         parent_st = os.fstat(handle.parent_pin.fd)
         identity_ok = (
@@ -1071,6 +1175,7 @@ class SystemdTcbController:
                 "pids_current": None, "root_dev": root_st.st_dev,
                 "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
                 "parent_ino": parent_st.st_ino,
+                "leaf_diagnostic": leaf_diagnostic,
             }
         try:
             reads = {
@@ -1115,6 +1220,7 @@ class SystemdTcbController:
                 "pids_current": pids_current, "oom_kill_count": oom_kill_count,
                 "root_dev": root_st.st_dev, "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
                 "parent_ino": parent_st.st_ino,
+                "leaf_diagnostic": leaf_diagnostic,
             }
         except OSError as exc:
             # EBADF is a local descriptor-lifetime error, not kernel proof
@@ -1137,6 +1243,7 @@ class SystemdTcbController:
                 "pids_current": None, "root_dev": root_st.st_dev,
                 "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
                 "parent_ino": parent_st.st_ino,
+                "leaf_diagnostic": leaf_diagnostic,
             }
 
     @staticmethod
