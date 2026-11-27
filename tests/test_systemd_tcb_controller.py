@@ -209,6 +209,10 @@ def test_delegated_parent_must_be_a_dedicated_direct_child_slice():
     ) == "/system.slice/system-frontiertest.slice"
     with pytest.raises(ValueError, match="dedicated direct child slice"):
         SystemdTcbController._validate_delegated_parent("/system.slice")
+    with pytest.raises(ValueError, match="system-<name>.slice"):
+        SystemdTcbController._validate_delegated_parent(
+            "/system.slice/frontier-runtime.slice"
+        )
     with pytest.raises(ValueError, match="dedicated direct child slice"):
         SystemdTcbController._validate_delegated_parent(
             "/system.slice/frontier.slice/nested.slice"
@@ -260,13 +264,13 @@ def test_systemd_run_template_uses_no_unescaped_instance_specifier():
     lines = template.read_text(encoding="utf-8").splitlines()
     specifier_lines = [line for line in lines if "%i" in line or "%I" in line]
     assert specifier_lines == ["Description=FRONTIER isolated run envelope %i"]
-    assert "Slice=system-frontier-runtime.slice" in lines
+    assert "Slice=system-frontierruntime.slice" in lines
 
 
 def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
     controller = object.__new__(SystemdTcbController)
     controller.limits = SystemdTcbLimits()
-    controller.delegated_parent = "/system.slice/frontier-runtime-test.slice"
+    controller.delegated_parent = "/system.slice/system-frontiertest.slice"
     controller.worker_uid = 65534
     controller.worker_gid = 65534
     controller.backend_uid = 1001

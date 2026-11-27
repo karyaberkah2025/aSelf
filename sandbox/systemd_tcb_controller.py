@@ -449,15 +449,19 @@ class SystemdTcbController:
         if type(value) is not str or not value.startswith("/"):
             raise ValueError("delegated_parent must be an absolute cgroup path")
         path = PurePosixPath(value)
-        if path.as_posix() != value:
+        if (
+            path.as_posix() != value
+            or any(part in {".", ".."} for part in value.split("/"))
+        ):
             raise ValueError("delegated_parent must be canonical")
         if (
             path.parent != PurePosixPath("/system.slice")
+            or not path.name.startswith("system-")
+            or path.name.count("-") != 1
             or not path.name.endswith(".slice")
-            or path.name == "system.slice"
         ):
             raise ValueError(
-                "delegated_parent must be a dedicated direct child slice below /system.slice"
+                "delegated_parent must map to a direct system.slice child unit named system-<name>.slice"
             )
         return value
 
