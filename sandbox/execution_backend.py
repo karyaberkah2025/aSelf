@@ -3392,8 +3392,9 @@ class SandboxExecutionBackend:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
-                os.close(tcb_cgroup_fd)
+                cgroup_fd_to_close = tcb_cgroup_fd
                 tcb_cgroup_fd = None
+                os.close(cgroup_fd_to_close)
             else:
                 process = subprocess.Popen(
                     helper_command,
