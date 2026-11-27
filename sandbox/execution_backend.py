@@ -155,6 +155,103 @@ def _tcb_policy_binding_is_valid(
     ))
 
 
+def _open_verified_tcb_cgroup_target(run: RemoteTcbRun) -> int:
+    """Reopen the TCB-pinned leaf in this mount namespace and revalidate its identity."""
+    try:
+        run.identity.validate()
+    except (TypeError, ValueError) as exc:
+        raise SandboxUnavailable("TCB run identity is invalid before cgroup reopen") from exc
+    leaf_path = Path(run.leaf_path)
+    control_parts = Path(run.identity.control_group).parts[1:]
+    expected_tail = (*control_parts, "init")
+    if (
+        not leaf_path.is_absolute()
+        or leaf_path.name != "init"
+        or len(leaf_path.parts) <= len(expected_tail)
+        or leaf_path.parts[-len(expected_tail):] != expected_tail
+        or any(part in {".", ".."} for part in leaf_path.parts)
+        or type(run.leaf_fd) is not int
+        or run.leaf_fd < 0
+    ):
+        raise SandboxUnavailable("TCB cgroup leaf path is not bound to the enrolled ControlGroup")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    def open_directory_without_symlinks(path: Path) -> int:
+        if not path.is_absolute():
+            raise SandboxUnavailable("cgroup identity path must be absolute")
+        current_fd = os.open("/", flags)
+        try:
+            for component in path.parts[1:]:
+                next_fd = os.open(component, flags, dir_fd=current_fd)
+                os.close(current_fd)
+                current_fd = next_fd
+            return current_fd
+        except BaseException:
+            os.close(current_fd)
+            raise
+    root_fd = -1
+    parent_fd = -1
+    leaf_fd = -1
+    try:
+        root_path = leaf_path.parent
+        parent_path = root_path.parent
+        root_fd = open_directory_without_symlinks(root_path)
+        parent_fd = open_directory_without_symlinks(parent_path)
+        root_st = os.fstat(root_fd)
+        parent_st = os.fstat(parent_fd)
+        pinned_leaf_st = os.fstat(run.leaf_fd)
+        if (
+            root_st.st_dev != run.identity.cgroup_dev
+            or root_st.st_ino != run.identity.cgroup_ino
+            or parent_st.st_dev != run.identity.parent_dev
+            or parent_st.st_ino != run.identity.parent_ino
+        ):
+            raise SandboxUnavailable("reopened cgroup root/parent differs from the TCB enrollment identity")
+        leaf_fd = os.open("init", flags, dir_fd=root_fd)
+        leaf_st = os.fstat(leaf_fd)
+        if (
+            not stat.S_ISDIR(leaf_st.st_mode)
+            or leaf_st.st_dev != pinned_leaf_st.st_dev
+            or leaf_st.st_ino != pinned_leaf_st.st_ino
+            or leaf_st.st_uid != os.getuid()
+            or leaf_st.st_gid != os.getgid()
+        ):
+            raise SandboxUnavailable("reopened cgroup leaf differs from the TCB-pinned directory or backend owner")
+        procs_st = os.stat("cgroup.procs", dir_fd=leaf_fd, follow_symlinks=False)
+        procs_mode = stat.S_IMODE(procs_st.st_mode)
+        if (
+            procs_st.st_uid != os.getuid()
+            or procs_st.st_gid != os.getgid()
+            or not (procs_mode & stat.S_IWUSR)
+            or (procs_mode & (stat.S_IWGRP | stat.S_IWOTH))
+        ):
+            raise SandboxUnavailable("reopened cgroup.procs is not writable only by the trusted backend identity")
+        probe_fd = os.open(
+            "cgroup.procs",
+            os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=leaf_fd,
+        )
+        os.close(probe_fd)
+        result_fd = leaf_fd
+        leaf_fd = -1
+        return result_fd
+    except OSError as exc:
+        raise SandboxUnavailable(
+            f"backend cannot reopen the TCB-pinned cgroup leaf for clone3 placement: {exc}"
+        ) from exc
+    finally:
+        for fd in (leaf_fd, root_fd, parent_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
 def _read_backend_tcb_config(
     path: Path = _BACKEND_TCB_CONFIG_PATH,
     *,
@@ -2874,6 +2971,7 @@ class SandboxExecutionBackend:
         cgroup_leaf: Path | None = None
         workspace: Path | None = None
         tcb_run: RemoteTcbRun | None = None
+        tcb_cgroup_fd: int | None = None
         payload_fd: int | None = None
         payload_binding: dict[str, Any] | None = None
         worker_source_bytes: bytes | None = None
@@ -3218,6 +3316,9 @@ class SandboxExecutionBackend:
                         "TCB rejected cgroup resource-control read-back; worker NOT_RUN: "
                         + repr(prelaunch_policy)
                     )
+                # Keep the TCB's original FD pinned, but reopen the same leaf in the
+                # backend's delegated writable mount and compare root/parent/leaf inodes.
+                tcb_cgroup_fd = _open_verified_tcb_cgroup_target(tcb_run)
                 workspace = self._prepare_workspace(
                     source_artifact_id,
                     input_artifact_id,
@@ -3274,12 +3375,13 @@ class SandboxExecutionBackend:
             )
             if self.tcb_client is not None:
                 assert tcb_run is not None
+                assert tcb_cgroup_fd is not None
                 assert interpreter_fd is not None
                 assert native_launcher_fd is not None
                 process = launch_with_native_clone3(
                     launcher_path=str(launcher_path),
                     launcher_fd=native_launcher_fd,
-                    cgroup_fd=tcb_run.leaf_fd,
+                    cgroup_fd=tcb_cgroup_fd,
                     executable_fd=interpreter_fd,
                     argv=helper_command,
                     uid=os.getuid(),
@@ -3550,6 +3652,11 @@ class SandboxExecutionBackend:
                 tcb_attestation_artifact_id=tcb_attestation_artifact_id,
             )
         finally:
+            if tcb_cgroup_fd is not None:
+                try:
+                    os.close(tcb_cgroup_fd)
+                except OSError:
+                    pass
             if payload_fd is not None:
                 try:
                     os.close(payload_fd)
