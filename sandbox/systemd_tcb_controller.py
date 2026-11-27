@@ -461,7 +461,7 @@ class SystemdTcbController:
             or not path.name.endswith(".slice")
         ):
             raise ValueError(
-                "delegated_parent must map to a direct system.slice child unit named system-<name>.slice"
+                "delegated_parent must be a dedicated direct child slice named system-<name>.slice under /system.slice"
             )
         return value
 
