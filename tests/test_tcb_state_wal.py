@@ -395,6 +395,24 @@ def test_cleanup_must_bind_inode_and_nonregressing_oom_counter(tmp_path):
     assert j.verify()[0].sequence == 5
 
 
+def test_unit_gc_without_cleanup_verified_is_rejected_before_recovery(tmp_path):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    j.append("POST_STOP_PROPERTIES", post_stop_body(j))
+
+    with pytest.raises(JournalIntegrityError, match="illegal WAL transition"):
+        j.append("UNIT_GC_VERIFIED", {
+            "unit_name": f"frontier-run@{j.run_id}.service",
+            "nosuchunit": True,
+            "job_path": "/org/freedesktop/systemd1/job/77",
+        })
+
+    head, entries = j.verify()
+    assert head.sequence == 5
+    assert entries[-1].event == "POST_STOP_PROPERTIES"
+
+
 def test_unit_gc_must_bind_same_stop_job_as_cleanup(tmp_path):
     j = journal(tmp_path)
     append_stop_prefix(j)
