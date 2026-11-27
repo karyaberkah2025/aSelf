@@ -1547,7 +1547,52 @@ def main():
             raise RuntimeError("RT-67 environment trust-anchor override was not blocked: " + override.stderr[-2000:])
         evidence["rt67_env_override"] = "BLOCKED_AS_EXPECTED"
 
-        backend_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C"}
+        # The backend runs with a deliberately minimal environment. Reconstruct
+        # trusted sandbox pins from same-run evidence instead of dropping them.
+        bwrap_identity = json.loads(
+            (REPO / "evidence/github_actions_bubblewrap_identity.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        installed_bwrap = bwrap_identity.get("installed_binary", {})
+        package_record = bwrap_identity.get("apt_package_record", {})
+        authenticated_binary = bwrap_identity.get("authenticated_package_binary", {})
+        if (
+            bwrap_identity.get("status") != "PASS"
+            or installed_bwrap.get("path") != "/usr/bin/bwrap"
+            or installed_bwrap.get("sha256") != authenticated_binary.get("package_binary_sha256")
+            or package_record.get("package") != "bubblewrap"
+            or package_record.get("deb_sha256") != authenticated_binary.get("deb_sha256")
+        ):
+            raise RuntimeError("trusted Bubblewrap evidence is missing or internally inconsistent")
+        delegated_cgroup = json.loads(
+            (REPO / "evidence/github_actions_delegated_cgroup.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        cgroup_parent = delegated_cgroup.get("parent")
+        if (
+            type(cgroup_parent) is not str
+            or not cgroup_parent.startswith("/sys/fs/cgroup/")
+            or not {"cpu", "memory", "pids"}.issubset(
+                set(delegated_cgroup.get("enabled_controllers", []))
+            )
+        ):
+            raise RuntimeError("trusted delegated cgroup evidence is missing or invalid")
+        backend_env = {
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C",
+            "FRONTIER_BWRAP_PATH": installed_bwrap["path"],
+            "FRONTIER_BWRAP_SHA256": installed_bwrap["sha256"],
+            "FRONTIER_BWRAP_ST_DEV": str(installed_bwrap["st_dev"]),
+            "FRONTIER_BWRAP_ST_INO": str(installed_bwrap["st_ino"]),
+            "FRONTIER_BWRAP_PACKAGE": package_record["package"],
+            "FRONTIER_BWRAP_PACKAGE_VERSION": package_record["version"],
+            "FRONTIER_BWRAP_PACKAGE_ARCH": package_record["architecture"],
+            "FRONTIER_BWRAP_ANCHOR_METHOD": bwrap_identity["anchor_method"],
+            "FRONTIER_CGROUP_PARENT": cgroup_parent,
+        }
         backend_proc = subprocess.Popen(
             [RUNUSER, "-u", "frontier-backend", "--", str(python), str(backend_script)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
