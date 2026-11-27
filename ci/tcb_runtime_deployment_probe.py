@@ -1639,12 +1639,12 @@ def main():
             "--",
         ]
         backend_identity_probe_source = (
-            "import json,os\\n"
-            "s={}\\n"
-            "for line in open('/proc/self/status',encoding='ascii'):\\n"
-            "  if ':' in line:\\n"
-            "    k,v=line.split(':',1); s[k]=v.strip()\\n"
-            "print(json.dumps({'uid':os.getresuid(),'gid':os.getresgid(),'groups':os.getgroups(),'status':{k:s.get(k) for k in ('CapEff','CapPrm','CapInh','CapBnd','CapAmb','NoNewPrivs')}}))\\n"
+            "import json,os; "
+            "s={line.split(':',1)[0]:line.split(':',1)[1].strip() "
+            "for line in open('/proc/self/status') if ':' in line}; "
+            "print(json.dumps({'uid':os.getresuid(),'gid':os.getresgid(),"
+            "'groups':os.getgroups(),'status':{k:s.get(k) for k in "
+            "('CapEff','CapPrm','CapInh','CapBnd','CapAmb','NoNewPrivs')}}))"
         )
         identity_probe = run(
             backend_privilege_prefix
