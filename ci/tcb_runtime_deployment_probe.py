@@ -1629,7 +1629,7 @@ def main():
             "FRONTIER_BWRAP_ANCHOR_METHOD": bwrap_identity["anchor_method"],
             "FRONTIER_CGROUP_PARENT": cgroup_parent,
         }
-        backend_unit = f"frontier-backend-probe-{nonce}.service"
+        backend_unit = f"frontier-backend-probe-{token}.service"
         started_units.append(backend_unit)
         backend_command = [
             SYSTEMD_RUN,
@@ -1644,6 +1644,7 @@ def main():
             "--property=NoNewPrivileges=yes",
             "--property=CapabilityBoundingSet=",
             "--property=AmbientCapabilities=",
+            "--property=SupplementaryGroups=",
             "--property=KillMode=control-group",
             "--property=RuntimeMaxSec=120s",
         ]
