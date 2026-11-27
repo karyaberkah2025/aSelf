@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -95,7 +96,19 @@ def make_identity():
     )
 
 
-def setup(tmp_path, *, pin=None, cgroup=None, path_state="same", loaded=True):
+def setup(
+    tmp_path,
+    *,
+    pin=None,
+    cgroup=None,
+    path_state="same",
+    unit_is_loaded_result=False,
+    unit_is_loaded=None,
+    unit_pin_factory=None,
+    timeout_seconds=0.02,
+    clock=None,
+    sleep=None,
+):
     identity = make_identity()
     anchor = MemoryAnchor()
     journal = StopRecoveryJournal(
@@ -150,18 +163,27 @@ def setup(tmp_path, *, pin=None, cgroup=None, path_state="same", loaded=True):
     coordinator = StopRecoveryCoordinator(
         identity=identity,
         journal=journal,
-        unit_pin_factory=lambda *_args, **_kwargs: pin,
+        unit_pin_factory=(
+            unit_pin_factory
+            if unit_pin_factory is not None
+            else lambda *_args, **_kwargs: pin
+        ),
         cgroup_reader=lambda: snapshot,
         path_reader=lambda: path_state,
-        unit_is_loaded=lambda _unit: not loaded,
+        unit_is_loaded=(
+            unit_is_loaded
+            if unit_is_loaded is not None
+            else lambda _unit: unit_is_loaded_result
+        ),
         pre_stop_provenance={
             "run_start_intent": start_body,
             "start_intent_sha256": "f" * 64,
             "controller_nonce": "9" * 64,
             "oom_kill_count_before": 0,
         },
-        timeout_seconds=0.02,
-        sleep=lambda _seconds: None,
+        timeout_seconds=timeout_seconds,
+        sleep=sleep if sleep is not None else (lambda _seconds: None),
+        clock=clock if clock is not None else time.monotonic,
     )
     return identity, journal, pin, coordinator
 
@@ -378,7 +400,7 @@ def test_unit_gc_recovery_requires_saved_stop_and_poststop_wal(tmp_path, legacy_
             "parent_dev": 33, "parent_ino": 44,
         },
         path_state="absent",
-        loaded=False,
+        unit_is_loaded_result=True,
     )
     start_body = dict(journal.run_start_intent().body)
     stop_body = {
@@ -498,7 +520,7 @@ def test_live_unit_pin_is_closed_once_before_confirmed_unit_gc(tmp_path):
         pin=pin,
         cgroup=_dead_gc_snapshot(),
         path_state="absent",
-        loaded=True,
+        unit_is_loaded_result=False,
     )
 
     result = coordinator.execute()
@@ -531,3 +553,155 @@ def test_live_unit_pin_is_closed_once_when_fresh_unit_gc_check_is_negative(tmp_p
     assert events[-1] == "POST_STOP_PROPERTIES"
     assert "CLEANUP_VERIFIED" not in events
     assert "UNIT_GC_VERIFIED" not in events
+
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def test_dead_gc_waits_for_asynchronous_unit_unload(tmp_path):
+    pin = FakeUnitPin()
+    clock = FakeClock()
+    observations = iter([True, True, False])
+    calls = []
+
+    def unit_is_loaded(_unit):
+        calls.append("GetUnit")
+        return next(observations)
+
+    _identity, journal, _pin, coordinator = setup(
+        tmp_path,
+        pin=pin,
+        cgroup=_dead_gc_snapshot(),
+        path_state="absent",
+        unit_is_loaded=unit_is_loaded,
+        timeout_seconds=0.1,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    result = coordinator.execute()
+
+    assert result.mode == "VERIFIED_GC"
+    assert calls == ["GetUnit", "GetUnit", "GetUnit"]
+    assert len(clock.sleeps) == 2
+    assert pin.close_calls == 1
+    assert journal.verify()[1][-2].event == "CLEANUP_VERIFIED"
+    assert journal.verify()[1][-1].event == "UNIT_GC_VERIFIED"
+
+
+def test_retry_after_unit_gc_becomes_visible_recovers_without_reopening_pin(tmp_path):
+    pin = FakeUnitPin()
+    clock = FakeClock()
+    observations = iter([True, True, False])
+    factory_calls = []
+
+    def unit_is_loaded(_unit):
+        return next(observations)
+
+    def pin_factory(*_args, **_kwargs):
+        factory_calls.append("create")
+        return pin
+
+    _identity, journal, _pin, coordinator = setup(
+        tmp_path,
+        pin=pin,
+        cgroup=_dead_gc_snapshot(),
+        path_state="absent",
+        unit_is_loaded=unit_is_loaded,
+        unit_pin_factory=pin_factory,
+        timeout_seconds=0.05,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    with pytest.raises(StopRecoveryBlocked, match="remained loaded"):
+        coordinator.execute()
+
+    assert pin.closed is True
+    assert pin.close_calls == 1
+    assert journal.verify()[1][-1].event == "POST_STOP_PROPERTIES"
+
+    # The next attempt observes exact NoSuchUnit. It must be able to finish
+    # from the anchored Stop/POST_STOP WAL and dead, absent cgroup evidence;
+    # it must not try to reopen a UnitPin that can no longer be constructed.
+    result = coordinator.execute()
+
+    assert result.mode == "VERIFIED_GC"
+    assert result.unit_pin is None
+    assert result.cgroup_snapshot["oom_kill_count"] is None
+    assert pin.close_calls == 1
+    assert factory_calls == ["create"]
+    events = [entry.event for entry in journal.verify()[1]]
+    assert events[-2:] == ["CLEANUP_VERIFIED", "UNIT_GC_VERIFIED"]
+
+
+def test_unit_gc_observation_error_blocks_without_fabricating_cleanup(tmp_path):
+    pin = FakeUnitPin()
+
+    def unavailable(_unit):
+        raise OSError("system bus unavailable")
+
+    _identity, journal, _pin, coordinator = setup(
+        tmp_path,
+        pin=pin,
+        cgroup=_dead_gc_snapshot(),
+        path_state="absent",
+        unit_is_loaded=unavailable,
+    )
+
+    with pytest.raises(StopRecoveryBlocked, match="NoSuchUnit observation is unavailable"):
+        coordinator.execute()
+
+    assert pin.closed is True
+    assert pin.close_calls == 1
+    events = [entry.event for entry in journal.verify()[1]]
+    assert events[-1] == "POST_STOP_PROPERTIES"
+    assert "CLEANUP_VERIFIED" not in events
+    assert "UNIT_GC_VERIFIED" not in events
+
+
+def test_loaded_replacement_invocation_is_never_adopted_after_stop_retry(tmp_path):
+    first_pin = FakeUnitPin()
+    replacement_pin = FakeUnitPin()
+    replacement_pin.before["InvocationID"] = "c" * 32
+    observations = iter([True, True, True])
+    factory_calls = []
+
+    def unit_is_loaded(_unit):
+        return next(observations)
+
+    def pin_factory(*_args, **_kwargs):
+        factory_calls.append("create")
+        return first_pin if len(factory_calls) == 1 else replacement_pin
+
+    _identity, journal, _pin, coordinator = setup(
+        tmp_path,
+        pin=first_pin,
+        cgroup=_dead_gc_snapshot(),
+        path_state="absent",
+        unit_is_loaded=unit_is_loaded,
+        unit_pin_factory=pin_factory,
+    )
+
+    with pytest.raises(StopRecoveryBlocked, match="recovered pinned InvocationID/ControlGroup mismatch"):
+        coordinator.execute()
+
+    # The first attempt reaches the post-stop GC check and times out, releasing
+    # the original pin. A second attempt sees a Unit with the same name but a
+    # different InvocationID; that new invocation must never be adopted.
+    assert first_pin.closed is True
+    assert first_pin.close_calls == 1
+    assert replacement_pin.closed is False
+    assert factory_calls == ["create", "create"]
+    assert journal.verify()[1][-1].event == "POST_STOP_PROPERTIES"
