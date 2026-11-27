@@ -155,8 +155,10 @@ def _tcb_policy_binding_is_valid(
     ))
 
 
-def _open_verified_tcb_cgroup_target(run: RemoteTcbRun) -> int:
-    """Reopen the TCB-pinned leaf in this mount namespace and revalidate its identity."""
+def _open_verified_tcb_cgroup_target(
+    run: RemoteTcbRun, *, source_cgroup_path: Path | None = None
+) -> int:
+    """Reopen the TCB-pinned leaf and verify inode plus CLONE_INTO_CGROUP migration authority."""
     try:
         run.identity.validate()
     except (TypeError, ValueError) as exc:
@@ -174,6 +176,25 @@ def _open_verified_tcb_cgroup_target(run: RemoteTcbRun) -> int:
         or run.leaf_fd < 0
     ):
         raise SandboxUnavailable("TCB cgroup leaf path is not bound to the enrolled ControlGroup")
+    if source_cgroup_path is None:
+        try:
+            cgroup_rows = Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines()
+        except OSError as exc:
+            raise SandboxUnavailable("backend cannot establish its source cgroup for clone3 authority validation") from exc
+        unified_rows = [line[3:] for line in cgroup_rows if line.startswith("0::")]
+        if len(unified_rows) != 1 or not unified_rows[0].startswith("/"):
+            raise SandboxUnavailable("backend source cgroup is not uniquely identified by unified cgroup v2")
+        source_cgroup_path = Path("/sys/fs/cgroup") / unified_rows[0].lstrip("/")
+    source_cgroup_path = Path(source_cgroup_path)
+    if (
+        not source_cgroup_path.is_absolute()
+        or any(part in {".", ".."} for part in source_cgroup_path.parts)
+    ):
+        raise SandboxUnavailable("backend source cgroup path is invalid before clone3 placement")
+    try:
+        common_ancestor_path = Path(os.path.commonpath((str(source_cgroup_path), str(leaf_path))) )
+    except ValueError as exc:
+        raise SandboxUnavailable("backend source and TCB target cgroups are on different path roots") from exc
     flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
@@ -196,6 +217,8 @@ def _open_verified_tcb_cgroup_target(run: RemoteTcbRun) -> int:
     root_fd = -1
     parent_fd = -1
     leaf_fd = -1
+    common_fd = -1
+    common_procs_fd = -1
     try:
         root_path = leaf_path.parent
         parent_path = root_path.parent
@@ -236,6 +259,24 @@ def _open_verified_tcb_cgroup_target(run: RemoteTcbRun) -> int:
             dir_fd=leaf_fd,
         )
         os.close(probe_fd)
+        # cgroup v2 migration requires write authority at both the destination
+        # and the common ancestor of source and destination. Checking only the
+        # target cgroup.procs gives a false-positive for sibling service units.
+        common_fd = open_directory_without_symlinks(common_ancestor_path)
+        try:
+            common_procs_fd = os.open(
+                "cgroup.procs",
+                os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=common_fd,
+            )
+        except OSError as exc:
+            raise SandboxUnavailable(
+                "backend lacks write access to common-ancestor cgroup.procs required by CLONE_INTO_CGROUP: "
+                + str(common_ancestor_path)
+                + f" ({exc})"
+            ) from exc
+        os.close(common_procs_fd)
+        common_procs_fd = -1
         result_fd = leaf_fd
         leaf_fd = -1
         return result_fd
@@ -244,13 +285,12 @@ def _open_verified_tcb_cgroup_target(run: RemoteTcbRun) -> int:
             f"backend cannot reopen the TCB-pinned cgroup leaf for clone3 placement: {exc}"
         ) from exc
     finally:
-        for fd in (leaf_fd, root_fd, parent_fd):
+        for fd in (common_procs_fd, common_fd, leaf_fd, root_fd, parent_fd):
             if fd >= 0:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
-
 
 def _read_backend_tcb_config(
     path: Path = _BACKEND_TCB_CONFIG_PATH,
