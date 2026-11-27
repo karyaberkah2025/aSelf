@@ -746,22 +746,22 @@ def _cgroup_procs_open_probe(*, path=None, dir_fd=None):
         else:
             fd = os.open("cgroup.procs", os.O_WRONLY | getattr(os, "O_CLOEXEC", 0), dir_fd=dir_fd)
         os.close(fd)
-        return {"status": "OPEN_WRITE_ALLOWED", "errno": 0}
+        return {{"status": "OPEN_WRITE_ALLOWED", "errno": 0}}
     except OSError as exc:
-        return {"status": "DENIED", "errno": exc.errno, "error": type(exc).__name__}
-cgroup_write_probe = {
+        return {{"status": "DENIED", "errno": exc.errno, "error": type(exc).__name__}}
+cgroup_write_probe = {{
     "source_path": str(source_cgroup_path) if source_cgroup_path is not None else None,
-    "source_procs": _cgroup_procs_open_probe(path=source_cgroup_path) if source_cgroup_path is not None else {"status": "NO_UNIFIED_CGROUP"},
+    "source_procs": _cgroup_procs_open_probe(path=source_cgroup_path) if source_cgroup_path is not None else {{"status": "NO_UNIFIED_CGROUP"}},
     "target_path": str(remote.leaf_path),
     "target_procs": _cgroup_procs_open_probe(dir_fd=remote.leaf_fd),
     "target_dir_uid": os.fstat(remote.leaf_fd).st_uid,
     "target_dir_gid": os.fstat(remote.leaf_fd).st_gid,
-    "target_procs_stat": {
+    "target_procs_stat": {{
         "uid": os.stat("cgroup.procs", dir_fd=remote.leaf_fd, follow_symlinks=False).st_uid,
         "gid": os.stat("cgroup.procs", dir_fd=remote.leaf_fd, follow_symlinks=False).st_gid,
         "mode": oct(stat.S_IMODE(os.stat("cgroup.procs", dir_fd=remote.leaf_fd, follow_symlinks=False).st_mode)),
-    },
-}
+    }},
+}}
 if remote.identity.payload_digest != policy["payload_binding"]["payload_sha256"]:
     raise RuntimeError("RT-64 payload digest is not bound into signed enrollment identity")
 os.close(payload_fd)
