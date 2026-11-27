@@ -781,6 +781,7 @@ try:
         "backend_uid": os.getuid(),
         "backend_gid": os.getgid(),
         "leaf_fd": remote.leaf_fd,
+        "cgroup_write_probe": cgroup_write_probe,
         "leaf_path": str(remote.leaf_path),
         "worker_pid": None,
         "worker_uid": remote.worker_uid,
