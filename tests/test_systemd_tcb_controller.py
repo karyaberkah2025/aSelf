@@ -17,6 +17,10 @@ from sandbox.execution_backend import SandboxLimits
 
 def _attach_fake_systemd_pin(handle, *, overrides=None):
     values = dict(handle.unit_policy)
+    identity = handle.identity
+    if hasattr(identity, "invocation_id") and hasattr(identity, "control_group"):
+        values["InvocationID"] = identity.invocation_id
+        values["ControlGroup"] = identity.control_group
     values.update(overrides or {})
 
     def read_properties(names, interfaces=None):
@@ -472,6 +476,78 @@ def test_pinned_dbus_policy_rejects_wrong_wire_types(property_name, bad_value):
         )
 
 
+
+
+def test_initial_systemd_policy_read_uses_typed_properties_and_exact_invocation():
+    controller = object.__new__(SystemdTcbController)
+    policy = {
+        "Type": "exec",
+        "ExitType": "cgroup",
+        "Delegate": True,
+        "DelegateSubgroup": "init",
+        "Slice": "system-frontiertest.slice",
+        "DropInPaths": [],
+        "NeedDaemonReload": False,
+    }
+    invocation_id = "a" * 32
+    control_group = (
+        "/system.slice/system-frontiertest.slice/"
+        "frontier-run@unit.service"
+    )
+    seen = {}
+
+    class FakePin:
+        _closed = False
+
+        def read_properties(self, names, *, interfaces=None):
+            seen["interfaces"] = dict(interfaces or {})
+            return {
+                **policy,
+                "InvocationID": bytes.fromhex(invocation_id),
+                "ControlGroup": control_group,
+            }
+
+    observed = controller._read_unit_policy_from_pin(
+        FakePin(),
+        policy,
+        expected_invocation_id=invocation_id,
+        expected_control_group=control_group,
+    )
+    assert observed == policy
+    assert seen["interfaces"]["InvocationID"] == "org.freedesktop.systemd1.Unit"
+    assert seen["interfaces"]["ControlGroup"] == "org.freedesktop.systemd1.Service"
+
+
+def test_pinned_policy_read_rejects_same_name_replacement_invocation():
+    controller = object.__new__(SystemdTcbController)
+    policy = {"Type": "exec", "ExitType": "cgroup"}
+    control_group = (
+        "/system.slice/system-frontiertest.slice/"
+        "frontier-run@unit.service"
+    )
+
+    class ReplacementPin:
+        _closed = False
+
+        def read_properties(self, names, *, interfaces=None):
+            return {
+                "Type": "exec",
+                "ExitType": "cgroup",
+                "InvocationID": bytes.fromhex("b" * 32),
+                "ControlGroup": control_group,
+            }
+
+    with pytest.raises(TcbBlocked, match="pinned Unit.Ref invocation identity mismatch"):
+        controller._read_unit_policy_from_pin(
+            ReplacementPin(),
+            policy,
+            expected_invocation_id="a" * 32,
+            expected_control_group=control_group,
+        )
+
+
+
+
 def test_pinned_dbus_policy_fails_closed_without_live_unit_reference():
     controller = object.__new__(SystemdTcbController)
     with pytest.raises(TcbBlocked, match="live pinned systemd Unit.Ref"):
@@ -565,7 +641,11 @@ def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
     leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     pin = SimpleNamespace(fd=root_fd, matches_current_path=lambda: True)
     handle = SimpleNamespace(
-        identity=SimpleNamespace(run_id=run_id, backend_pid=4242),
+        identity=SimpleNamespace(
+            run_id=run_id, backend_pid=4242,
+            invocation_id="a" * 32,
+            control_group="/system.slice/system-frontiertest.slice/frontier-run@unit.service",
+        ),
         root_pin=pin,
         leaf_fd=leaf_fd,
         leaf_path=leaf,
@@ -646,7 +726,11 @@ def test_tcb_rejects_unit_root_limits_more_permissive_than_manifest(tmp_path):
     leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     pin = SimpleNamespace(fd=root_fd, matches_current_path=lambda: True)
     handle = SimpleNamespace(
-        identity=SimpleNamespace(run_id=run_id, backend_pid=4242),
+        identity=SimpleNamespace(
+            run_id=run_id, backend_pid=4242,
+            invocation_id="a" * 32,
+            control_group="/system.slice/system-frontiertest.slice/frontier-run@unit.service",
+        ),
         root_pin=pin,
         leaf_fd=leaf_fd,
         leaf_path=leaf,
@@ -715,7 +799,9 @@ def test_tcb_rejects_systemd_unit_policy_drift_even_when_cgroup_files_match(tmp_
     pin = SimpleNamespace(fd=root_fd, matches_current_path=lambda: True)
     handle = SimpleNamespace(
         identity=SimpleNamespace(
-            run_id=run_id, unit_name="frontier-run@unit.service", backend_pid=4242
+            run_id=run_id, unit_name="frontier-run@unit.service", backend_pid=4242,
+            invocation_id="c" * 32,
+            control_group="/system.slice/system-frontiertest.slice/frontier-run@unit.service",
         ),
         root_pin=pin,
         leaf_fd=leaf_fd,
@@ -935,7 +1021,11 @@ def test_close_run_attempts_parent_and_unitpin_after_root_pin_close_error(tmp_pa
     read_fd, write_fd = os.pipe()
     unit_pin = UnitPin()
     handle = SimpleNamespace(
-        identity=SimpleNamespace(run_id=run_id, backend_pid=4242),
+        identity=SimpleNamespace(
+            run_id=run_id, backend_pid=4242,
+            invocation_id="a" * 32,
+            control_group="/system.slice/system-frontiertest.slice/frontier-run@unit.service",
+        ),
         cgroup_proof_fds={},
         leaf_fd=read_fd,
         root_pin=FaultingPin("root", raises=True),
@@ -978,7 +1068,11 @@ def test_close_run_retains_unitpin_when_connection_close_is_uncertain():
 
     unit_pin = ClosedStateUncertainUnitPin()
     handle = SimpleNamespace(
-        identity=SimpleNamespace(run_id=run_id, backend_pid=4242),
+        identity=SimpleNamespace(
+            run_id=run_id, backend_pid=4242,
+            invocation_id="a" * 32,
+            control_group="/system.slice/system-frontiertest.slice/frontier-run@unit.service",
+        ),
         cgroup_proof_fds={},
         leaf_fd=-1,
         root_pin=SimpleNamespace(close=lambda: None),

@@ -313,3 +313,13 @@ Expected next validation: workflow run #238 on the exact implementation commit; 
 - The fixture now includes `Slice=system-frontiertest.slice`, so the assertion actually verifies it is read from `org.freedesktop.systemd1.Service`.
 - Removed duplicate test assertion and duplicate fake UnitPin attachment. No production security predicate was relaxed.
 - This correction is isolated to test/docs. Actions #239 remains tied to its original commit and must be recorded separately from the next run.
+
+
+## Actions #240 — initial enrollment policy type mismatch root cause
+
+- Actions run [#240](https://github.com/karyaberkah2025/aSelf/actions/runs/45988105670), commit `669d7c44b5314bdaba19d52439a0b9ebef75306c`: static security gates **PASS**; lifecycle and focused tests advanced through the real TCB deployment/restart probe. The runtime probe **FAIL/BLOCKED before worker execution**.
+- Effective live policy readback was exact: `systemd_unit_policy_verified=true`, `cgroup_controls_verified=true`, `unit_policy_error=null`, systemd 255. Yet final `verified=false`.
+- Root cause is source-confirmed: `begin_run()` initialized `resource_policy_verified` by comparing string-valued `systemctl show` results with the new typed D-Bus policy binding (`Delegate=True`, `TimeoutStopUSec=5000000`, etc.). This set the cumulative flag false before the later typed UnitPin verification. The later correct read could not recover it because policy verification is intentionally monotonic/cumulative.
+- The correction replaces initial and startup-recovery policy reads with typed properties from the same held `SystemdUnitPin`, including `InvocationID` and `ControlGroup` binding. A same-name replacement invocation is rejected. Initial read failure is retained as explicit evidence and leaves admission fail-closed.
+- No cleanup predicate or security requirement is relaxed. Runtime worker execution on #240 was **NOT RUN**; production cleanup/recovery remains **NOT VALIDATED**.
+- Next workflow expected: #241 on the exact correction commit.

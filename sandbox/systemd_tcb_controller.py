@@ -131,7 +131,7 @@ class TcbRunHandle:
     leaf_fd: int
     leaf_path: Path
     root_path: Path
-    unit_policy: Mapping[str, str]
+    unit_policy: Mapping[str, Any]
     enrollment_record_path: Path
     resource_policy_verified: bool
     leaf_policy_verified: bool
@@ -157,6 +157,8 @@ class TcbRunHandle:
     post_active_state: str = ""
     post_sub_state: str = ""
     post_control_group: str = ""
+    initial_systemd_unit_policy_observed: Mapping[str, object] = field(default_factory=dict)
+    initial_systemd_unit_policy_error: str | None = None
 
 
 class SystemdTcbController:
@@ -1477,14 +1479,24 @@ class SystemdTcbController:
             if root_type != "domain":
                 raise TcbBlocked(f"systemd unit root is not a domain cgroup: {root_type!r}")
 
-            observed_properties = {
-                name: self._show(unit, name, check=False)
-                for name in unit_policy
-            }
-            resource_policy_verified = all(
-                observed_properties[name] == expected
-                for name, expected in unit_policy.items()
-            )
+            initial_policy_error = None
+            try:
+                observed_properties = self._read_unit_policy_from_pin(
+                    unit_pin,
+                    unit_policy,
+                    expected_invocation_id=invocation_id,
+                    expected_control_group=control_group,
+                )
+                resource_policy_verified = observed_properties == dict(unit_policy)
+            except Exception as policy_exc:
+                # Keep the signed identity-bearing UnitRef so the backend can
+                # request fail-closed finalization even when initial readback
+                # fails. Never discard the active run based on a name-only lookup.
+                observed_properties = {}
+                resource_policy_verified = False
+                initial_policy_error = (
+                    f"{type(policy_exc).__name__}: {str(policy_exc)[:256]}"
+                )
 
             root_st = os.fstat(root_pin.fd)
             parent_st = os.fstat(parent_pin.fd)
@@ -1546,6 +1558,8 @@ class SystemdTcbController:
                 operation_capability_hashes=dict(operation_capability_hashes),
                 systemd_job_result="done",
                 systemd_pin=unit_pin,
+                initial_systemd_unit_policy_observed=dict(observed_properties),
+                initial_systemd_unit_policy_error=initial_policy_error,
             )
             # Register the exact signed identity before any further fallible
             # admission checks. A failure below can then use the anchored Stop
@@ -2036,13 +2050,27 @@ class SystemdTcbController:
                     )
 
                 unit_policy = policy_manifest.get("systemd_unit_policy")
-                if not isinstance(unit_policy, Mapping):
+                if (
+                    not isinstance(unit_policy, Mapping)
+                    or any(type(name) is not str for name in unit_policy)
+                ):
                     raise TcbBlocked("persisted policy omitted systemd unit properties")
-                unit_policy = {str(k): str(v) for k, v in unit_policy.items()}
-                systemd_policy_ok = all(
-                    self._show(unit_name, name, check=False) == expected
-                    for name, expected in unit_policy.items()
-                )
+                unit_policy = dict(unit_policy)
+                recovery_policy_error = None
+                try:
+                    recovery_observed_policy = self._read_unit_policy_from_pin(
+                        unit_pin,
+                        unit_policy,
+                        expected_invocation_id=identity.invocation_id,
+                        expected_control_group=identity.control_group,
+                    )
+                    systemd_policy_ok = recovery_observed_policy == unit_policy
+                except Exception as policy_exc:
+                    recovery_observed_policy = {}
+                    systemd_policy_ok = False
+                    recovery_policy_error = (
+                        f"{type(policy_exc).__name__}: {str(policy_exc)[:256]}"
+                    )
                 handle = TcbRunHandle(
                     identity=identity,
                     enrollment_signature=signature,
@@ -2064,6 +2092,8 @@ class SystemdTcbController:
                         self._read_start_intent_record(run_id)[0]["operation_capability_hashes"]
                     ),
                     systemd_pin=unit_pin,
+                    initial_systemd_unit_policy_observed=dict(recovery_observed_policy),
+                    initial_systemd_unit_policy_error=recovery_policy_error,
                 )
                 self._pin_cgroup_proof_files(handle)
                 handle.closure_premise_verified = self._verify_worker_dac_containment(
@@ -2171,16 +2201,15 @@ class SystemdTcbController:
                                 break
         return recovered
 
-    def _read_pinned_unit_policy(
-        self, handle: TcbRunHandle, expected_policy: Mapping[str, Any]
+    def _read_unit_policy_from_pin(
+        self,
+        pin: object,
+        expected_policy: Mapping[str, Any],
+        *,
+        expected_invocation_id: str,
+        expected_control_group: str,
     ) -> dict[str, object]:
-        """Read effective properties from the exact enrolled systemd Unit.Ref.
-
-        Unit-name lookups can resolve a replacement invocation. The held UnitPin
-        keeps this read attached to the object enrolled by the TCB and checks the
-        systemd D-Bus owner before and after the property batch.
-        """
-        pin = getattr(handle, "systemd_pin", None)
+        """Read effective policy and enrolled identity from the same held Unit.Ref."""
         reader = getattr(pin, "read_properties", None)
         if (
             pin is None
@@ -2188,12 +2217,20 @@ class SystemdTcbController:
             or not callable(reader)
         ):
             raise TcbBlocked("live pinned systemd Unit.Ref is unavailable for policy verification")
+        if (
+            type(expected_invocation_id) is not str
+            or _INVOCATION_ID_RE.fullmatch(expected_invocation_id) is None
+            or expected_invocation_id == "0" * 32
+            or type(expected_control_group) is not str
+            or not expected_control_group.startswith("/")
+        ):
+            raise TcbBlocked("expected pinned Unit.Ref invocation identity is malformed")
 
-        names = tuple(expected_policy)
+        names = tuple(expected_policy) + ("InvocationID", "ControlGroup")
         interfaces = {
             name: (
                 _SYSTEMD_UNIT_IFACE
-                if name in {"DropInPaths", "NeedDaemonReload"}
+                if name in {"DropInPaths", "NeedDaemonReload", "InvocationID"}
                 else _SYSTEMD_SERVICE_IFACE
             )
             for name in names
@@ -2201,10 +2238,37 @@ class SystemdTcbController:
         raw = reader(names, interfaces=interfaces)
         if not isinstance(raw, Mapping) or set(raw) != set(names):
             raise TcbBlocked("pinned D-Bus policy read omitted or added systemd properties")
+
+        observed_invocation_id = _normalize_invocation_id(raw["InvocationID"])
+        observed_control_group = raw["ControlGroup"]
+        if (
+            observed_invocation_id != expected_invocation_id
+            or type(observed_control_group) is not str
+            or observed_control_group != expected_control_group
+        ):
+            raise TcbBlocked(
+                "pinned Unit.Ref invocation identity mismatch: "
+                f"InvocationID expected={expected_invocation_id!r} "
+                f"observed={observed_invocation_id!r}; "
+                f"ControlGroup expected={expected_control_group!r} "
+                f"observed={observed_control_group!r}"
+            )
+
         return {
             name: _normalize_live_unit_policy_property(name, raw[name])
-            for name in names
+            for name in expected_policy
         }
+
+    def _read_pinned_unit_policy(
+        self, handle: TcbRunHandle, expected_policy: Mapping[str, Any]
+    ) -> dict[str, object]:
+        """Read effective policy and identity from the exact enrolled Unit.Ref."""
+        return self._read_unit_policy_from_pin(
+            getattr(handle, "systemd_pin", None),
+            expected_policy,
+            expected_invocation_id=handle.identity.invocation_id,
+            expected_control_group=handle.identity.control_group,
+        )
 
     def verify_prelaunch_policy(self, handle: TcbRunHandle) -> Mapping[str, Any]:
         """Revalidate signed systemd policy and unit-root cgroup limits.
@@ -2312,6 +2376,12 @@ class SystemdTcbController:
             "expected_unit_policy": dict(expected_unit_policy),
             "observed_unit_policy": observed_unit_policy,
             "unit_policy_error": unit_policy_error,
+            "initial_unit_policy_observed": dict(
+                getattr(handle, "initial_systemd_unit_policy_observed", {})
+            ),
+            "initial_unit_policy_error": getattr(
+                handle, "initial_systemd_unit_policy_error", None
+            ),
             "expected": {
                 "memory.max_at_most": requested["memory.max"],
                 "pids.max_at_most": requested["pids.max"],
