@@ -637,7 +637,7 @@ report["fd_entries"] = fd_entries
 print("FRONTIER_TCB_WORKER_CANARY=" + json.dumps(report, sort_keys=True), flush=True)
 '''
     return f'''from __future__ import annotations
-import errno, json, os, select, sys, time, hashlib
+import errno, json, os, select, sys, time, hashlib, stat
 from pathlib import Path
 sys.path.insert(0, {str(repo_path)!r})
 from sandbox.execution_backend import SandboxExecutionBackend, CgroupV2Manager
