@@ -83,6 +83,8 @@ The V27 base already has:
 
 These were inherited from the nine commits after Qwen's R16 target; they were not rewritten in this R17 branch. This remains static/source evidence until tests are executed.
 
+**New cross-restart gap (source-confirmed):** daemon construction sets `_pending_reap_attempts = {}` and then reconstructs `startup_recovery` from durable controller state. `_restore_recovered_operation_capabilities()` assigns `CAPABILITY_REBIND_PENDING` again for recovered live owners. Therefore the maximum of five attempts is enforced per daemon process, not durably across repeated daemon restarts. It does not restore bearer capabilities or grant admission, but it means the claim "bounded retry" must be qualified to one daemon lifetime. Cross-restart attempt/deadline persistence and the interaction with the independent systemd `RuntimeMaxSec` boundary remain OPEN and must be attacked by Qwen/Claude. Do not mark R16-3 globally closed.
+
 ## 3. Changed files
 
 Production:
