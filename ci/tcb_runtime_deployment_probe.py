@@ -33,6 +33,10 @@ RUNUSER = shutil.which("runuser") or next(
     (candidate for candidate in ("/usr/sbin/runuser", "/sbin/runuser") if Path(candidate).is_file()),
     None,
 )
+SETPRIV = shutil.which("setpriv") or next(
+    (candidate for candidate in ("/usr/bin/setpriv", "/bin/setpriv") if Path(candidate).is_file()),
+    None,
+)
 EVIDENCE = Path(os.environ.get(
     "FRONTIER_TCB_RUNTIME_EVIDENCE",
     "evidence/github_actions_tcb_runtime_deployment.json",
@@ -644,6 +648,48 @@ from sandbox.clone3_enrollment import launch_with_native_clone3
 from sandbox.payload_binding import create_sealed_payload_memfd
 from sandbox.systemd_tcb_client import TcbClientError
 
+def _backend_privilege_identity():
+    values = {{}}
+    with open("/proc/self/status", "r", encoding="ascii") as stream:
+        for line in stream:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                values[key] = value.strip()
+    return {{
+        "ruid_euid_suid": list(os.getresuid()),
+        "rgid_egid_sgid": list(os.getresgid()),
+        "supplementary_groups": list(os.getgroups()),
+        "CapEff": values.get("CapEff"),
+        "CapPrm": values.get("CapPrm"),
+        "CapInh": values.get("CapInh"),
+        "CapBnd": values.get("CapBnd"),
+        "CapAmb": values.get("CapAmb"),
+        "NoNewPrivs": values.get("NoNewPrivs"),
+    }}
+
+backend_launcher_identity = _backend_privilege_identity()
+if (
+    len(set(backend_launcher_identity["ruid_euid_suid"])) != 1
+    or len(set(backend_launcher_identity["rgid_egid_sgid"])) != 1
+    or backend_launcher_identity["ruid_euid_suid"][0] == 0
+    or backend_launcher_identity["rgid_egid_sgid"][0] == 0
+    or backend_launcher_identity["supplementary_groups"] != []
+    or any(
+        backend_launcher_identity.get(name) != "0000000000000000"
+        for name in ("CapEff", "CapPrm", "CapInh", "CapBnd", "CapAmb")
+    )
+    or backend_launcher_identity.get("NoNewPrivs") != "1"
+):
+    raise RuntimeError(
+        "backend did not inherit the native clone3 no-capability identity contract: "
+        + repr(backend_launcher_identity)
+    )
+print(
+    "FRONTIER_BACKEND_LAUNCH_IDENTITY="
+    + json.dumps(backend_launcher_identity, sort_keys=True),
+    flush=True,
+)
+
 class _ProbeArtifactStore:
     def __init__(self, source):
         self.source = source
@@ -899,6 +945,7 @@ try:
             "termination_verified": worker_result.termination_verified,
             "cgroup_removed": worker_result.cgroup_removed,
             "isolation_status": worker_result.isolation_status,
+            "backend_launcher_identity": backend_launcher_identity,
             "canary": canary,
             "host_supervisor_evidence": {{
                 "worker_host_pid": os_evidence.get("sandbox_child_host_pid"),
@@ -1094,6 +1141,8 @@ def main():
         raise RuntimeError("must run as root")
     if RUNUSER is None:
         raise RuntimeError("util-linux runuser is required for distinct-UID runtime probes")
+    if SETPRIV is None:
+        raise RuntimeError("util-linux setpriv is required for the no-capability backend probe")
     if not Path("/run/systemd/system").is_dir():
         raise RuntimeError("BLOCKED: systemd is not PID 1 on this runner")
     if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
@@ -1578,8 +1627,57 @@ def main():
                 + ",".join(missing_bwrap_pins)
             )
         backend_env.update({name: os.environ[name] for name in bwrap_pin_names})
+        backend_privilege_prefix = [
+            SETPRIV,
+            f"--reuid={backend.pw_uid}",
+            f"--regid={backend.pw_gid}",
+            "--clear-groups",
+            "--inh-caps=-all",
+            "--ambient-caps=-all",
+            "--bounding-set=-all",
+            "--no-new-privs",
+            "--",
+        ]
+        backend_identity_probe_source = (
+            "import json,os\\n"
+            "s={}\\n"
+            "for line in open('/proc/self/status',encoding='ascii'):\\n"
+            "  if ':' in line:\\n"
+            "    k,v=line.split(':',1); s[k]=v.strip()\\n"
+            "print(json.dumps({'uid':os.getresuid(),'gid':os.getresgid(),'groups':os.getgroups(),'status':{k:s.get(k) for k in ('CapEff','CapPrm','CapInh','CapBnd','CapAmb','NoNewPrivs')}}))\\n"
+        )
+        identity_probe = run(
+            backend_privilege_prefix
+            + [str(python), "-c", backend_identity_probe_source],
+            check=False,
+            env=backend_env,
+        )
+        if identity_probe.returncode != 0:
+            raise RuntimeError(
+                "setpriv could not establish the backend no-capability identity: "
+                + identity_probe.stderr[-2000:]
+            )
+        identity_result = json.loads(identity_probe.stdout)
+        if (
+            identity_result.get("uid") != [backend.pw_uid] * 3
+            or identity_result.get("gid") != [backend.pw_gid] * 3
+            or identity_result.get("groups") != []
+            or identity_result.get("status") != {{
+                "CapEff": "0000000000000000",
+                "CapPrm": "0000000000000000",
+                "CapInh": "0000000000000000",
+                "CapBnd": "0000000000000000",
+                "CapAmb": "0000000000000000",
+                "NoNewPrivs": "1",
+            }}
+        ):
+            raise RuntimeError(
+                "setpriv backend identity probe did not satisfy launcher invariants: "
+                + repr(identity_result)
+            )
         backend_proc = subprocess.Popen(
-            [RUNUSER, "-u", "frontier-backend", "--", str(python), str(backend_script)],
+            backend_privilege_prefix
+            + [str(python), str(backend_script)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", errors="replace", env=backend_env,
         )
