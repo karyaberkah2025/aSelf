@@ -541,10 +541,10 @@ def test_live_unit_pin_is_closed_once_when_fresh_unit_gc_check_is_negative(tmp_p
         pin=pin,
         cgroup=_dead_gc_snapshot(),
         path_state="absent",
-        loaded=False,
+        unit_is_loaded_result=True,
     )
 
-    with pytest.raises(StopRecoveryBlocked, match="Unit was not proven garbage-collected"):
+    with pytest.raises(StopRecoveryBlocked, match="remained loaded"):
         coordinator.execute()
 
     assert pin.closed is True
@@ -675,6 +675,7 @@ def test_loaded_replacement_invocation_is_never_adopted_after_stop_retry(tmp_pat
     first_pin = FakeUnitPin()
     replacement_pin = FakeUnitPin()
     replacement_pin.before["InvocationID"] = "c" * 32
+    clock = FakeClock()
     observations = iter([True, True, True])
     factory_calls = []
 
@@ -692,6 +693,9 @@ def test_loaded_replacement_invocation_is_never_adopted_after_stop_retry(tmp_pat
         path_state="absent",
         unit_is_loaded=unit_is_loaded,
         unit_pin_factory=pin_factory,
+        timeout_seconds=0.05,
+        clock=clock,
+        sleep=clock.sleep,
     )
 
     with pytest.raises(StopRecoveryBlocked, match="recovered pinned InvocationID/ControlGroup mismatch"):
