@@ -1696,6 +1696,7 @@ def main():
             "worker_gid": report["worker_gid"],
             "run_id": report["run_id"],
             "unit_name": report["unit_name"],
+            "cgroup_write_probe": report.get("cgroup_write_probe"),
             "payload_digest": report["payload_digest"],
             "payload_identity_match": report["payload_identity_match"],
             "prelaunch": report["prelaunch"],
