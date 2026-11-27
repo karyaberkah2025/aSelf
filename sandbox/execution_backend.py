@@ -38,7 +38,7 @@ from sandbox.seccomp_policy import (
     verify_sealed_bpf_fd,
 )
 from sandbox.policy_manifest import build_policy_digest
-from sandbox.clone3_enrollment import launch_with_native_clone3
+from sandbox.clone3_enrollment import Clone3Unavailable, launch_with_native_clone3
 from sandbox.worker_process_identity import open_worker_pidfd
 from sandbox.process_hardening import set_dumpable
 from sandbox.systemd_tcb_client import RemoteTcbRun, SystemdTcbClient
@@ -120,6 +120,86 @@ _TCB_TRUST_ANCHOR_ENV = (
     "FRONTIER_TCB_UID",
     "FRONTIER_TCB_PUBLIC_KEY_FINGERPRINT",
 )
+
+
+def _clone3_cgroup_permission_context(target_fd: int) -> dict[str, Any]:
+    """Diagnostic-only snapshot of source/target/common-ancestor cgroup DAC.
+
+    This output never grants authority or changes launch decisions. It explains
+    EACCES from CLONE_INTO_CGROUP so the hierarchy can be redesigned safely.
+    """
+    result: dict[str, Any] = {
+        "caller_uid": os.getuid(),
+        "caller_gid": os.getgid(),
+        "caller_groups": list(os.getgroups()),
+    }
+    try:
+        result["caller_cgroup_ns"] = os.readlink("/proc/self/ns/cgroup")
+        cgroup_entries = [
+            line.split("::", 1)[1]
+            for line in Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines()
+            if line.startswith("0::")
+        ]
+        if len(cgroup_entries) != 1:
+            result["caller_cgroup_entries"] = cgroup_entries
+            return result
+        mounts: list[Path] = []
+        for line in Path("/proc/self/mountinfo").read_text(encoding="ascii").splitlines():
+            fields = line.split()
+            if "-" not in fields:
+                continue
+            separator = fields.index("-")
+            if fields[separator + 1] == "cgroup2":
+                mount_text = fields[4]
+                for escaped, decoded in (
+                    ("\\\\040", " "),
+                    ("\\\\011", "\\t"),
+                    ("\\\\012", "\\n"),
+                    ("\\\\134", "\\\\"),
+                ):
+                    mount_text = mount_text.replace(escaped, decoded)
+                mounts.append(Path(mount_text))
+        if len(mounts) != 1:
+            result["cgroup2_mounts"] = [str(path) for path in mounts]
+            return result
+
+        mount = mounts[0]
+        caller = (mount / cgroup_entries[0].lstrip("/")).resolve()
+        target_text = os.readlink(f"/proc/self/fd/{target_fd}")
+        target = Path(target_text).resolve()
+        result["caller_cgroup"] = str(caller)
+        result["target_cgroup"] = str(target)
+        if not caller.is_relative_to(mount) or not target.is_relative_to(mount):
+            result["path_scope"] = "outside_cgroup2_mount"
+            return result
+        common = Path(os.path.commonpath((str(caller), str(target))))
+        result["common_ancestor"] = str(common)
+
+        permission_checks: dict[str, Any] = {}
+        for label, path in (
+            ("caller", caller),
+            ("target", target),
+            ("common_ancestor", common),
+        ):
+            directory_stat = path.stat()
+            procs_path = path / "cgroup.procs"
+            procs_stat = procs_path.stat()
+            permission_checks[label] = {
+                "path": str(path),
+                "directory_uid": directory_stat.st_uid,
+                "directory_gid": directory_stat.st_gid,
+                "directory_mode": oct(stat.S_IMODE(directory_stat.st_mode)),
+                "procs_uid": procs_stat.st_uid,
+                "procs_gid": procs_stat.st_gid,
+                "procs_mode": oct(stat.S_IMODE(procs_stat.st_mode)),
+                "procs_writable_by_effective_caller": os.access(
+                    procs_path, os.W_OK, effective_ids=True
+                ),
+            }
+        result["permission_checks"] = permission_checks
+    except (OSError, ValueError, NotImplementedError) as exc:
+        result["diagnostic_error"] = f"{type(exc).__name__}:{str(exc)[:160]}"
+    return result
 
 
 def _read_backend_tcb_config(
@@ -3250,20 +3330,27 @@ class SandboxExecutionBackend:
                 assert tcb_run is not None
                 assert interpreter_fd is not None
                 assert native_launcher_fd is not None
-                process = launch_with_native_clone3(
-                    launcher_path=str(launcher_path),
-                    launcher_fd=native_launcher_fd,
-                    cgroup_fd=tcb_run.leaf_fd,
-                    executable_fd=interpreter_fd,
-                    argv=helper_command,
-                    uid=os.getuid(),
-                    gid=os.getgid(),
-                    keep_fds=inherited_fds,
-                    env=launch_env,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
+                try:
+                    process = launch_with_native_clone3(
+                        launcher_path=str(launcher_path),
+                        launcher_fd=native_launcher_fd,
+                        cgroup_fd=tcb_run.leaf_fd,
+                        executable_fd=interpreter_fd,
+                        argv=helper_command,
+                        uid=os.getuid(),
+                        gid=os.getgid(),
+                        keep_fds=inherited_fds,
+                        env=launch_env,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                except Clone3Unavailable as exc:
+                    cgroup_context = _clone3_cgroup_permission_context(tcb_run.leaf_fd)
+                    raise SandboxUnavailable(
+                        f"{exc}; cgroup_permission_context="
+                        + json.dumps(cgroup_context, sort_keys=True)
+                    ) from exc
             else:
                 process = subprocess.Popen(
                     helper_command,

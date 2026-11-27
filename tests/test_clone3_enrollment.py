@@ -241,3 +241,22 @@ def test_clone3_fd_contract_accepts_explicit_worker_allowlist():
         launcher_fd=12,
         keep_fds=(13, 14, 15),
     ) == (13, 14, 15)
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "expected"),
+    [
+        (64, "descriptor_validation"),
+        (65, "identity_or_child_exec"),
+        (70, "clone3_syscall"),
+        (71, "pidfd_creation_after_clone"),
+        (72, "pidfd_transfer"),
+        (73, "child_wait"),
+        (74, "error_pipe_write"),
+        (0, "unknown"),
+        (None, "unknown"),
+    ],
+)
+def test_native_launcher_failure_exit_code_maps_to_diagnostic_stage(exit_code, expected):
+    assert module._native_launcher_failure_stage(exit_code) == expected
+

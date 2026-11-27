@@ -63,6 +63,19 @@ class EnrolledChild:
     pidfd: int
 
 
+def _native_launcher_failure_stage(exit_code: int | None) -> str:
+    """Map the native helper's stable exit contract to a diagnostic stage."""
+    return {
+        64: "descriptor_validation",
+        65: "identity_or_child_exec",
+        70: "clone3_syscall",
+        71: "pidfd_creation_after_clone",
+        72: "pidfd_transfer",
+        73: "child_wait",
+        74: "error_pipe_write",
+    }.get(exit_code, "unknown")
+
+
 def _validate_exec(executable: str, argv: Sequence[str], env: Mapping[str, str]) -> None:
     if type(executable) is not str or not executable.startswith("/") or "\0" in executable:
         raise ValueError("executable must be an absolute NUL-free path")
@@ -425,11 +438,13 @@ def launch_with_native_clone3(
                 or len(payload) != 8
                 or len(received_fds) != 1
             ):
-                process.wait()
+                helper_exit = process.wait()
                 error_bytes = os.read(error_r, 4)
                 error_number = struct.unpack("i", error_bytes)[0] if len(error_bytes) == 4 else None
+                stage = _native_launcher_failure_stage(helper_exit)
                 raise Clone3Unavailable(
-                    f"native clone3 launcher failed before enrollment; errno={error_number}"
+                    "native clone3 launcher failed before enrollment; "
+                    f"stage={stage}; helper_exit={helper_exit}; errno={error_number}"
                 )
             pid, _status = struct.unpack("ii", payload)
             if pid <= 0:
