@@ -794,24 +794,6 @@ cgroup_write_probe = {{
     "common_ancestor_procs": _cgroup_procs_open_probe(path=common_ancestor_path) if common_ancestor_path is not None else {{"status": "NO_SOURCE_CGROUP"}},
     "nested_delegation_probe": nested_delegation_probe,
     "target_dir_uid": os.fstat(remote.leaf_fd).st_uid,
-    try:
-        if dir_fd is None:
-            fd = os.open(path / "cgroup.procs", os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
-        else:
-            fd = os.open("cgroup.procs", os.O_WRONLY | getattr(os, "O_CLOEXEC", 0), dir_fd=dir_fd)
-        os.close(fd)
-        return {{"status": "OPEN_WRITE_ALLOWED", "errno": 0}}
-    except OSError as exc:
-        return {{"status": "DENIED", "errno": exc.errno, "error": type(exc).__name__}}
-cgroup_write_probe = {{
-    "source_path": str(source_cgroup_path) if source_cgroup_path is not None else None,
-    "source_procs": _cgroup_procs_open_probe(path=source_cgroup_path) if source_cgroup_path is not None else {{"status": "NO_UNIFIED_CGROUP"}},
-    "target_path": str(remote.leaf_path),
-    "target_procs": _cgroup_procs_open_probe(dir_fd=remote.leaf_fd),
-    "target_path_procs": _cgroup_procs_open_probe(path=remote.leaf_path),
-    "common_ancestor_path": str(common_ancestor_path) if common_ancestor_path is not None else None,
-    "common_ancestor_procs": _cgroup_procs_open_probe(path=common_ancestor_path) if common_ancestor_path is not None else {{"status": "NO_SOURCE_CGROUP"}},
-    "target_dir_uid": os.fstat(remote.leaf_fd).st_uid,
     "target_dir_gid": os.fstat(remote.leaf_fd).st_gid,
     "target_procs_stat": {{
         "uid": os.stat("cgroup.procs", dir_fd=remote.leaf_fd, follow_symlinks=False).st_uid,
