@@ -1683,15 +1683,7 @@ def main():
             backend_status.get(name) == "0000000000000000"
             for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
         )
-        if (
-            backend_uid_values != [backend.pw_uid] * 4
-            or backend_gid_values != [backend.pw_gid] * 4
-            or backend_groups
-            or backend_status.get("NoNewPrivs") != "1"
-            or not zero_capabilities
-        ):
-            raise RuntimeError("backend process did not start with the required no-capability/NNP identity")
-        evidence["backend_launch_security_context"] = {
+        backend_security_context = {
             "uid": backend_uid_values,
             "gid": backend_gid_values,
             "groups": backend_groups,
@@ -1701,8 +1693,30 @@ def main():
             "CapEff": backend_status.get("CapEff"),
             "CapBnd": backend_status.get("CapBnd"),
             "CapAmb": backend_status.get("CapAmb"),
-            "verified": True,
         }
+        backend_unit_properties = run([
+            "systemctl", "show", backend_unit,
+            "-p", "User", "-p", "Group", "-p", "NoNewPrivileges",
+            "-p", "CapabilityBoundingSet", "-p", "AmbientCapabilities",
+            "-p", "Delegate", "-p", "DelegateSubgroup", "-p", "ProtectControlGroups",
+            "-p", "ControlGroup",
+        ], timeout=10).stdout
+        evidence["backend_launch_security_context"] = {
+            **backend_security_context,
+            "verified": (
+                backend_uid_values == [backend.pw_uid] * 4
+                and backend_gid_values == [backend.pw_gid] * 4
+                and not backend_groups
+                and backend_status.get("NoNewPrivs") == "1"
+                and zero_capabilities
+            ),
+        }
+        evidence["backend_unit_properties"] = backend_unit_properties
+        if not evidence["backend_launch_security_context"]["verified"]:
+            raise RuntimeError(
+                "backend process did not start with the required no-capability/NNP identity: "
+                + json.dumps(backend_security_context, sort_keys=True)
+            )
         evidence["backend_enrollment"] = {
             "backend_pid": report["backend_pid"],
             "backend_uid": report["backend_uid"],
