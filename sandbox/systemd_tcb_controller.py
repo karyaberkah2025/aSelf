@@ -72,6 +72,62 @@ class TcbBlocked(RuntimeError):
     """TCB admission or finalization failed closed."""
 
 
+def _acquire_unit_pin(
+    handle,
+    pending_unit_pins: dict[str, object],
+    run_id: str,
+    unit_name: str,
+    timeout_seconds: float,
+    factory,
+):
+    """Transfer one unambiguous UnitPin owner to the active run handle.
+
+    A closed handle pointer is cleared before creating/recovering a new pin.
+    The pending map is a transfer slot, not a second owner. Unknown close
+    state or two distinct live pins is a hard invariant failure.
+    """
+    current = handle.systemd_pin
+    pending = pending_unit_pins.get(run_id)
+
+    current_state = getattr(current, "_closed", None) if current is not None else None
+    pending_state = getattr(pending, "_closed", None) if pending is not None else None
+
+    if current is not None and current_state is False:
+        if pending is current:
+            pending_unit_pins.pop(run_id, None)
+        elif pending is not None and pending_state is False:
+            raise TcbBlocked("two distinct live UnitPin owners exist for one run")
+        elif pending is not None and pending_state is True:
+            pending_unit_pins.pop(run_id, None)
+        elif pending is not None:
+            raise TcbBlocked("pending UnitPin close state is unknown")
+        return current
+
+    if current is not None:
+        if current_state is not True:
+            raise TcbBlocked("run handle UnitPin close state is unknown")
+        handle.systemd_pin = None
+        if pending is current:
+            pending_unit_pins.pop(run_id, None)
+
+    pending = pending_unit_pins.pop(run_id, None)
+    if pending is not None:
+        pending_state = getattr(pending, "_closed", None)
+        if pending_state is False:
+            handle.systemd_pin = pending
+            return pending
+        if pending_state is not True:
+            # Put it back: uncertain ownership must never be discarded.
+            pending_unit_pins[run_id] = pending
+            raise TcbBlocked("pending UnitPin close state is unknown")
+
+    pin = factory(unit_name, timeout=timeout_seconds)
+    if getattr(pin, "_closed", None) is not False:
+        raise TcbBlocked("new UnitPin did not establish a live ownership state")
+    handle.systemd_pin = pin
+    return pin
+
+
 @dataclass(frozen=True)
 class SystemdTcbLimits:
     # Align fixed unit ceilings with the backend's default cgroup contract.
@@ -2209,18 +2265,16 @@ class SystemdTcbController:
             raise TcbBlocked("real Jeepney/SystemdUnitPin is required for StopUnit") from exc
 
         def unit_pin_factory(unit_name: str, *, timeout: float):
-            current = handle.systemd_pin
-            if current is not None and getattr(current, "_closed", False) is False:
-                return current
-            pending = self._pending_unit_pins.pop(identity.run_id, None)
-            if pending is not None and getattr(pending, "_closed", False) is False:
-                handle.systemd_pin = pending
-                return pending
-            pin = SystemdUnitPin(
-                unit_name, timeout=timeout, hold_ref=True
+            return _acquire_unit_pin(
+                handle,
+                self._pending_unit_pins,
+                identity.run_id,
+                unit_name,
+                timeout,
+                lambda name, timeout: SystemdUnitPin(
+                    name, timeout=timeout, hold_ref=True
+                ),
             )
-            handle.systemd_pin = pin
-            return pin
 
         coordinator = StopRecoveryCoordinator(
             identity=identity,
@@ -2241,21 +2295,47 @@ class SystemdTcbController:
             result = coordinator.execute()
         except StopRecoveryBlocked as exc:
             # The coordinator returns ownership of its still-live UnitPin on
-            # every blocked exit. Prefer that explicit handoff and retain it
-            # until retry succeeds or the run is deliberately quarantined.
+            # blocked exits. A successfully closed pin is not retained as a
+            # live handle or pending resource; an uncertain close remains owned.
             preserved_pin = getattr(exc, "unit_pin", None)
             if preserved_pin is not None:
                 handle.systemd_pin = preserved_pin
-            if (
-                handle.systemd_pin is not None
-                and getattr(handle.systemd_pin, "_closed", False) is False
+
+            current_pin = handle.systemd_pin
+            current_state = (
+                getattr(current_pin, "_closed", None)
+                if current_pin is not None else None
+            )
+            pending_pin = self._pending_unit_pins.get(identity.run_id)
+
+            if current_pin is not None and current_state is True:
+                handle.systemd_pin = None
+                if pending_pin is current_pin:
+                    self._pending_unit_pins.pop(identity.run_id, None)
+                current_pin = None
+            elif current_pin is not None and current_state is None:
+                raise TcbBlocked(
+                    "Stop recovery failed with unknown UnitPin ownership state"
+                ) from exc
+
+            if current_pin is not None and current_state is False:
+                self._pending_unit_pins[identity.run_id] = current_pin
+            elif (
+                pending_pin is not None
+                and getattr(pending_pin, "_closed", None) is True
             ):
-                self._pending_unit_pins[identity.run_id] = handle.systemd_pin
+                self._pending_unit_pins.pop(identity.run_id, None)
             raise TcbBlocked(f"StopUnit recovery is blocked: {exc}") from exc
         except JournalIntegrityError as exc:
             raise TcbBlocked(f"stop WAL verification failed: {exc}") from exc
 
         handle.systemd_pin = result.unit_pin
+        pending_pin = self._pending_unit_pins.get(identity.run_id)
+        if pending_pin is not None:
+            if pending_pin is result.unit_pin or getattr(pending_pin, "_closed", None) is True:
+                self._pending_unit_pins.pop(identity.run_id, None)
+            elif getattr(pending_pin, "_closed", None) is not False:
+                raise TcbBlocked("successful Stop recovery left uncertain pending UnitPin ownership")
         handle.systemd_job_result = result.job_result
         handle.termination_mode = result.mode
         handle.stop_wal_sequence = result.wal_sequence
