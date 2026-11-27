@@ -128,3 +128,27 @@ Please review **the exact source SHA** `e0684a0dd63a7dcd20053d7b9e0a9783d1dcbb76
 6. Return an actual patch/diff, tests, assumptions, and a clear PASS/FAIL/BLOCKED verdict. No privilege broadening without justification.
 
 **Review status:** this file is a handoff for the team. Qwen/Claude have not been contacted by this GitHub operation; their reviews remain pending.
+
+
+## Latest confirmation — Actions #252
+
+Run **#252**, ID `45998419513`, tested the documentation-only head `a283141089f6907844426fbf016bba854c0bfa66`.
+
+- Static security gates: **PASS 11/11**.
+- Delegated systemd cgroup-v2 / strict lifecycle: **PASS**.
+- Real TCB systemd restart and capability-recovery probe: **FAIL**.
+- Full pytest and follow-on focused/model tests: **SKIPPED** after the runtime probe failure.
+
+The real worker was `run-762d21ba57744c0b9b301689`. Its pre-stop pinned diagnostic repeated the exact denial:
+- `cgroup.kill` owner UID/GID `62001:62001`, mode `0200`.
+- TCB no-write `O_WRONLY` open: `EACCES (errno=13)`; `write_performed=false`.
+- Cgroup `populated=1`, three direct PIDs; worker result `CONTAINMENT_FAILED`, `TCB_INCOMPLETE:NO_VERDICT`, `termination_verified=false`, `cgroup_removed=false`.
+- systemd again logged `Failed to kill control group ... Permission denied` and StopUnit timed out.
+
+Actions #252 evidence artifact:
+- Artifact ID: `15197580533`
+- Size: 41,412 bytes
+- SHA-256: `78fbcd8dfcbdb51bc6f7589932b5caecaa58c32decae241685ec7391d6a44901`
+- [Download artifact ZIP](https://api.github.com/repos/karyaberkah2025/aSelf/actions/artifacts/15197580533/zip)
+
+This second runtime observation strengthens the finding that the current TCB identity cannot write this delegated leaf's `cgroup.kill` in the tested deployment profile. It still does not prove whether the same DAC/mount restriction applies to every production host. The next code change must solve authorization narrowly and then prove kill completion independently.
