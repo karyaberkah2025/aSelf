@@ -394,15 +394,31 @@ def test_pinned_dbus_policy_rejects_dropins_and_daemon_reload_drift():
     }
     seen = {}
 
+    invocation_id = "a" * 32
+    control_group = (
+        "/system.slice/system-frontiertest.slice/"
+        "frontier-run@unit.service"
+    )
+
     class FakePin:
         _closed = False
 
         def read_properties(self, names, *, interfaces=None):
             seen["names"] = names
             seen["interfaces"] = dict(interfaces or {})
-            return dict(policy)
+            return {
+                **policy,
+                "InvocationID": bytes.fromhex(invocation_id),
+                "ControlGroup": control_group,
+            }
 
-    handle = SimpleNamespace(systemd_pin=FakePin())
+    handle = SimpleNamespace(
+        systemd_pin=FakePin(),
+        identity=SimpleNamespace(
+            invocation_id=invocation_id,
+            control_group=control_group,
+        ),
+    )
     observed = controller._read_pinned_unit_policy(handle, policy)
     assert observed == policy
     assert seen["interfaces"]["ExitType"] == "org.freedesktop.systemd1.Service"
@@ -446,11 +462,17 @@ def test_pinned_dbus_policy_rejects_dropins_and_daemon_reload_drift():
 def test_pinned_dbus_policy_rejects_wrong_wire_types(property_name, bad_value):
     controller = object.__new__(SystemdTcbController)
 
+    invocation_id = "a" * 32
+    control_group = (
+        "/system.slice/system-frontiertest.slice/"
+        "frontier-run@unit.service"
+    )
+
     class FakePin:
         _closed = False
 
         def read_properties(self, names, *, interfaces=None):
-            return {name: bad_value if name == property_name else (
+            values = {name: bad_value if name == property_name else (
                 [] if name == "DropInPaths" else (
                     False if name == "NeedDaemonReload" else (
                         True if name in {"Delegate", "SendSIGKILL"} else (
@@ -461,10 +483,19 @@ def test_pinned_dbus_policy_rejects_wrong_wire_types(property_name, bad_value):
                     )
                 )
             ) for name in names}
+            values["InvocationID"] = bytes.fromhex(invocation_id)
+            values["ControlGroup"] = control_group
+            return values
 
     with pytest.raises(TcbBlocked):
         controller._read_pinned_unit_policy(
-            SimpleNamespace(systemd_pin=FakePin()),
+            SimpleNamespace(
+                systemd_pin=FakePin(),
+                identity=SimpleNamespace(
+                    invocation_id=invocation_id,
+                    control_group=control_group,
+                ),
+            ),
             {
                 "Delegate": True,
                 "SendSIGKILL": True,
@@ -552,7 +583,17 @@ def test_pinned_dbus_policy_fails_closed_without_live_unit_reference():
     controller = object.__new__(SystemdTcbController)
     with pytest.raises(TcbBlocked, match="live pinned systemd Unit.Ref"):
         controller._read_pinned_unit_policy(
-            SimpleNamespace(systemd_pin=None), {"ExitType": "cgroup"}
+            SimpleNamespace(
+                systemd_pin=None,
+                identity=SimpleNamespace(
+                    invocation_id="a" * 32,
+                    control_group=(
+                        "/system.slice/system-frontiertest.slice/"
+                        "frontier-run@unit.service"
+                    ),
+                ),
+            ),
+            {"ExitType": "cgroup"},
         )
 
 

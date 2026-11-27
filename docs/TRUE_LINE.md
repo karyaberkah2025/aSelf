@@ -323,3 +323,10 @@ Expected next validation: workflow run #238 on the exact implementation commit; 
 - The correction replaces initial and startup-recovery policy reads with typed properties from the same held `SystemdUnitPin`, including `InvocationID` and `ControlGroup` binding. A same-name replacement invocation is rejected. Initial read failure is retained as explicit evidence and leaves admission fail-closed.
 - No cleanup predicate or security requirement is relaxed. Runtime worker execution on #240 was **NOT RUN**; production cleanup/recovery remains **NOT VALIDATED**.
 - Next workflow expected: #241 on the exact correction commit.
+
+
+## Actions #241 — typed initial D-Bus enrollment check; test fixture follow-up
+
+- Actions run [#241](https://github.com/karyaberkah2025/aSelf/actions/runs/45988781391), commit `0ae670e41a51c704a37e697e2d4db0182a08c6a6`: static security gates **PASS**; focused pytest **FAIL**, 869 passed, 8 failed, 1 deselected. All eight failures originate in two policy-helper test fixtures and the missing-UnitPin fixture, which did not supply the newly required `identity.invocation_id` / `identity.control_group` fields or return those D-Bus properties. Runtime deployment/recovery probe was **NOT RUN**.
+- The failing assertions do not indicate a production property mismatch. The helper correctly requires the enrolled invocation identity before accepting a policy read. The tests are updated to provide exact InvocationID/ControlGroup values, including D-Bus byte-array form for InvocationID, while malformed policy-property cases remain negative controls.
+- No identity comparison or admission check is relaxed. Next Actions run is expected to be **#242**.
