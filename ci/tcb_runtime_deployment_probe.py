@@ -753,6 +753,56 @@ def _cgroup_procs_open_probe(*, path=None, dir_fd=None):
         return {{"status": "OPEN_WRITE_ALLOWED", "errno": 0}}
     except OSError as exc:
         return {{"status": "DENIED", "errno": exc.errno, "error": type(exc).__name__}}
+# Probe a safer topology without moving any process: create a temporary child
+# beneath the backend's own delegated service cgroup. If this succeeds, the
+# backend service root is a candidate common ancestor for a same-subtree run.
+nested_delegation_probe = {{"status": "NOT_RUN"}}
+if source_cgroup_path is not None:
+    backend_delegated_root = source_cgroup_path.parent
+    nested_candidate = backend_delegated_root / ("frontier-probe-" + run_id)
+    parent_write = _cgroup_procs_open_probe(path=backend_delegated_root)
+    nested_delegation_probe = {{
+        "delegated_root": str(backend_delegated_root),
+        "parent_cgroup_procs": parent_write,
+        "child_create": "NOT_ATTEMPTED",
+        "child_cgroup_procs": {{"status": "NOT_ATTEMPTED"}},
+        "cleanup": "NOT_ATTEMPTED",
+    }}
+    if parent_write["status"] == "OPEN_WRITE_ALLOWED":
+        try:
+            nested_candidate.mkdir(mode=0o700)
+            nested_delegation_probe["child_create"] = "CREATED"
+            nested_delegation_probe["child_cgroup_procs"] = _cgroup_procs_open_probe(path=nested_candidate)
+        except OSError as exc:
+            nested_delegation_probe["child_create"] = "DENIED"
+            nested_delegation_probe["child_create_errno"] = exc.errno
+        finally:
+            if nested_candidate.exists():
+                try:
+                    nested_candidate.rmdir()
+                    nested_delegation_probe["cleanup"] = "REMOVED_EMPTY_CHILD"
+                except OSError as exc:
+                    nested_delegation_probe["cleanup"] = "FAILED"
+                    nested_delegation_probe["cleanup_errno"] = exc.errno
+cgroup_write_probe = {{
+    "source_path": str(source_cgroup_path) if source_cgroup_path is not None else None,
+    "source_procs": _cgroup_procs_open_probe(path=source_cgroup_path) if source_cgroup_path is not None else {{"status": "NO_UNIFIED_CGROUP"}},
+    "target_path": str(remote.leaf_path),
+    "target_procs": _cgroup_procs_open_probe(dir_fd=remote.leaf_fd),
+    "target_path_procs": _cgroup_procs_open_probe(path=remote.leaf_path),
+    "common_ancestor_path": str(common_ancestor_path) if common_ancestor_path is not None else None,
+    "common_ancestor_procs": _cgroup_procs_open_probe(path=common_ancestor_path) if common_ancestor_path is not None else {{"status": "NO_SOURCE_CGROUP"}},
+    "nested_delegation_probe": nested_delegation_probe,
+    "target_dir_uid": os.fstat(remote.leaf_fd).st_uid,
+    try:
+        if dir_fd is None:
+            fd = os.open(path / "cgroup.procs", os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
+        else:
+            fd = os.open("cgroup.procs", os.O_WRONLY | getattr(os, "O_CLOEXEC", 0), dir_fd=dir_fd)
+        os.close(fd)
+        return {{"status": "OPEN_WRITE_ALLOWED", "errno": 0}}
+    except OSError as exc:
+        return {{"status": "DENIED", "errno": exc.errno, "error": type(exc).__name__}}
 cgroup_write_probe = {{
     "source_path": str(source_cgroup_path) if source_cgroup_path is not None else None,
     "source_procs": _cgroup_procs_open_probe(path=source_cgroup_path) if source_cgroup_path is not None else {{"status": "NO_UNIFIED_CGROUP"}},
