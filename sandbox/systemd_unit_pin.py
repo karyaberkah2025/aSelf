@@ -61,6 +61,7 @@ class SystemdUnitPin:
         self.unit_path: str | None = None
         self._referenced = False
         self._closed = False
+        self._close_state = "HELD"
         self.last_job_path: str | None = None
         self.last_job_removed: dict[str, str] | None = None
         try:
@@ -336,6 +337,10 @@ class SystemdUnitPin:
     def close(self) -> None:
         if self._closed:
             return
+        if self._close_state == "RELEASING":
+            raise SystemdUnitPinError("systemd Unit reference release is already in progress")
+
+        self._close_state = "RELEASING"
         try:
             if self._referenced and self.unit_path:
                 unit = DBusAddress(
@@ -347,10 +352,20 @@ class SystemdUnitPin:
                     # Closing the bus connection releases the reference even
                     # if Unref cannot be acknowledged during daemon shutdown.
                     pass
-        finally:
+                self._referenced = False
+
+            # Do not publish RELEASED/_closed until the local D-Bus connection
+            # has actually completed its close operation. If close raises, the
+            # owner must retain this object as GC_UNPROVEN and may retry close;
+            # it must not silently discard an uncertain live reference.
+            self.connection.close()
+        except BaseException:
+            self._close_state = "GC_UNPROVEN"
+            raise
+        else:
             self._referenced = False
             self._closed = True
-            self.connection.close()
+            self._close_state = "RELEASED"
 
     def __enter__(self):
         if self._closed:
