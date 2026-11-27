@@ -248,6 +248,48 @@ def test_empty_invocation_id_is_accepted_only_with_anchored_cleanup(tmp_path):
     assert coordinator.execute().mode == "DIRECT"
 
 
+
+def test_post_stop_property_failure_reports_exact_field_and_pinned_cgroup_snapshot(tmp_path):
+    post = {
+        "InvocationID": "",
+        "ControlGroup": "",
+        "ActiveState": "inactive",
+        "SubState": "running",
+        "Restart": "no",
+        "NRestarts": "0",
+        "Result": "signal",
+    }
+    snapshot = {
+        "state": "populated",
+        "populated": 1,
+        "procs_empty": False,
+        "pids_current": 1,
+        "oom_kill_count": 0,
+        "root_dev": 11,
+        "root_ino": 22,
+        "parent_dev": 33,
+        "parent_ino": 44,
+    }
+    _identity, journal, pin, coordinator = setup(
+        tmp_path, pin=FakeUnitPin(post=post), cgroup=snapshot
+    )
+
+    with pytest.raises(StopRecoveryBlocked) as blocked:
+        coordinator.execute()
+
+    message = str(blocked.value)
+    assert '"failed_fields":["SubState"]' in message
+    assert '"populated":1' in message
+    assert '"procs_empty":false' in message
+    assert "DIAGNOSTIC_ONLY_NOT_CLEANUP_EVIDENCE" in message
+    assert pin.closed is False
+    events = [entry.event for entry in journal.verify()[1]]
+    assert "STOP_JOB_DONE" in events
+    assert "POST_STOP_PROPERTIES" not in events
+    assert "CLEANUP_VERIFIED" not in events
+    pin.close()
+
+
 def test_populated_cgroup_after_stop_remains_blocked(tmp_path):
     snapshot = {
         "state": "populated",
@@ -339,7 +381,7 @@ def test_saved_stop_blocks_unknown_unit_load_observation(tmp_path):
 def test_timeout_can_be_retried_without_losing_prior_wal(tmp_path):
     pin = FakeUnitPin(error=TimeoutError("reply lost"))
     _identity, journal, _pin, coordinator = setup(tmp_path, pin=pin)
-    with pytest.raises(StopRecoveryBlocked):
+    with pytest.raises(StopRecoveryBlocked, match="TimeoutError"):
         coordinator.execute()
     assert pin.closed is False
     assert journal.verify()[1][-1].event == "STOP_JOB_FAILED"

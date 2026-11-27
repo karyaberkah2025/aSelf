@@ -47,6 +47,37 @@ _RUN_ID_RE = re.compile(r"run-[0-9a-f]{24}", re.ASCII)
 _INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
+_SYSTEMD_UNIT_IFACE = "org.freedesktop.systemd1.Unit"
+_SYSTEMD_SERVICE_IFACE = "org.freedesktop.systemd1.Service"
+_SYSTEMD_BOOL_POLICY_PROPERTIES = frozenset({
+    "Delegate", "SendSIGKILL", "NeedDaemonReload",
+})
+_SYSTEMD_INT_POLICY_PROPERTIES = frozenset({
+    "KillSignal", "FinalKillSignal", "TimeoutStopUSec", "TasksMax",
+    "MemoryMax", "RuntimeMaxUSec",
+})
+
+def _normalize_live_unit_policy_property(name: str, value: object) -> object:
+    """Validate D-Bus wire types; never coerce malformed policy observations."""
+    if name in _SYSTEMD_BOOL_POLICY_PROPERTIES:
+        if type(value) is not bool:
+            raise TcbBlocked(f"systemd property {name} is not a D-Bus boolean")
+        return value
+    if name in _SYSTEMD_INT_POLICY_PROPERTIES:
+        if type(value) is not int or value < 0:
+            raise TcbBlocked(f"systemd property {name} is not a non-negative D-Bus integer")
+        return value
+    if name == "DropInPaths":
+        if (
+            type(value) not in (list, tuple)
+            or any(type(item) is not str or not item for item in value)
+        ):
+            raise TcbBlocked("systemd property DropInPaths is not a canonical string array")
+        return list(value)
+    if type(value) is not str:
+        raise TcbBlocked(f"systemd property {name} is not a D-Bus string")
+    return value
+
 
 def _normalize_invocation_id(value: object) -> str | None:
     """Normalize systemd Unit.InvocationID (D-Bus ay) to canonical hex."""
@@ -567,14 +598,20 @@ class SystemdTcbController:
                     getattr(self, "delegated_parent", "/system.slice/system-frontierruntime.slice")
                 ).name,
                 "Group": "frontier-backend",
-                "Delegate": "yes",
+                "Delegate": True,
                 "DelegateSubgroup": "init",
                 "KillMode": "control-group",
-                "TimeoutStopUSec": "5s",
-                "TasksMax": str(self.limits.tasks_max),
-                "MemoryMax": str(self.limits.memory_max_bytes),
-                "RuntimeMaxUSec": "2min",
+                "KillSignal": 15,
+                "FinalKillSignal": 9,
+                "SendSIGKILL": True,
+                "TimeoutStopUSec": 5_000_000,
+                "TimeoutStopFailureMode": "terminate",
+                "TasksMax": self.limits.tasks_max,
+                "MemoryMax": self.limits.memory_max_bytes,
+                "RuntimeMaxUSec": 120_000_000,
                 "OOMPolicy": "kill",
+                "DropInPaths": [],
+                "NeedDaemonReload": False,
             },
             "tcb_execution": {
                 "worker_uid": self.worker_uid,
@@ -2134,6 +2171,38 @@ class SystemdTcbController:
                                 break
         return recovered
 
+    def _read_pinned_unit_policy(
+        self, handle: TcbRunHandle, expected_policy: Mapping[str, Any]
+    ) -> dict[str, object]:
+        """Read effective properties from the exact enrolled systemd Unit.Ref.
+
+        Unit-name lookups can resolve a replacement invocation. The held UnitPin
+        keeps this read attached to the object enrolled by the TCB and checks the
+        systemd D-Bus owner before and after the property batch.
+        """
+        pin = getattr(handle, "systemd_pin", None)
+        reader = getattr(pin, "read_properties", None)
+        if (
+            pin is None
+            or getattr(pin, "_closed", None) is not False
+            or not callable(reader)
+        ):
+            raise TcbBlocked("live pinned systemd Unit.Ref is unavailable for policy verification")
+
+        names = tuple(expected_policy)
+        interfaces = {
+            name: _SYSTEMD_SERVICE_IFACE
+            for name in names
+            if name not in {"DropInPaths", "NeedDaemonReload"}
+        }
+        raw = reader(names, interfaces=interfaces)
+        if not isinstance(raw, Mapping) or set(raw) != set(names):
+            raise TcbBlocked("pinned D-Bus policy read omitted or added systemd properties")
+        return {
+            name: _normalize_live_unit_policy_property(name, raw[name])
+            for name in names
+        }
+
     def verify_prelaunch_policy(self, handle: TcbRunHandle) -> Mapping[str, Any]:
         """Revalidate signed systemd policy and unit-root cgroup limits.
 
@@ -2156,14 +2225,19 @@ class SystemdTcbController:
         expected_unit_policy = handle.unit_policy
         if not isinstance(expected_unit_policy, Mapping) or not expected_unit_policy:
             raise TcbBlocked("enrolled run omitted the signed systemd unit policy")
-        observed_unit_policy = {
-            name: self._show(handle.identity.unit_name, name, check=False)
-            for name in expected_unit_policy
-        }
-        unit_policy_verified = all(
-            observed_unit_policy[name] == expected
-            for name, expected in expected_unit_policy.items()
-        )
+        unit_policy_error = None
+        try:
+            observed_unit_policy = self._read_pinned_unit_policy(
+                handle, expected_unit_policy
+            )
+        except Exception as exc:
+            # Missing/closed UnitPin, D-Bus owner changes, missing properties,
+            # or wrong wire types all fail closed and remain visible in evidence.
+            observed_unit_policy = {}
+            unit_policy_error = f"{type(exc).__name__}: {str(exc)[:256]}"
+            unit_policy_verified = False
+        else:
+            unit_policy_verified = observed_unit_policy == dict(expected_unit_policy)
 
         controls = handle.policy_manifest.get("cgroup_controllers")
         if not isinstance(controls, Mapping):
@@ -2234,6 +2308,7 @@ class SystemdTcbController:
             "authority": "systemd-unit-cgroup-root",
             "expected_unit_policy": dict(expected_unit_policy),
             "observed_unit_policy": observed_unit_policy,
+            "unit_policy_error": unit_policy_error,
             "expected": {
                 "memory.max_at_most": requested["memory.max"],
                 "pids.max_at_most": requested["pids.max"],

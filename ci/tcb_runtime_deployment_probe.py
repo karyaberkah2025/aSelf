@@ -1154,6 +1154,24 @@ def main():
     if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
         raise RuntimeError("BLOCKED: unified cgroup v2 is unavailable")
 
+    systemd_version_result = subprocess.run(
+        ["systemd", "--version"],
+        check=True, capture_output=True, text=True, timeout=5,
+    )
+    systemd_version_line = systemd_version_result.stdout.splitlines()[0].strip()
+    systemd_version_parts = systemd_version_line.split()
+    if (
+        len(systemd_version_parts) < 2
+        or systemd_version_parts[0] != "systemd"
+        or not systemd_version_parts[1].isdecimal()
+    ):
+        raise RuntimeError("could not parse the effective systemd version: " + systemd_version_line)
+    systemd_version_major = int(systemd_version_parts[1], 10)
+    if systemd_version_major < 250:
+        raise RuntimeError(
+            f"BLOCKED: ExitType=cgroup requires systemd >=250; found {systemd_version_line}"
+        )
+
     token = uuid.uuid4().hex[:10]
     names = ("frontier-tcb", "frontier-backend", "frontier-worker")
     ids = allocate_ids()
@@ -1202,6 +1220,8 @@ def main():
         "service": service,
         "outside_unit": outside_unit,
         "run_id": "run-" + uuid.uuid4().hex[:24],
+        "systemd_version": systemd_version_line,
+        "systemd_version_major": systemd_version_major,
     }
     try:
         runtime_scratch.__enter__()
@@ -1752,6 +1772,10 @@ def main():
             f"--unit={backend_unit}", f"--slice={delegated_slice}",
             "--property=Type=exec",
             "--property=ExitType=cgroup",
+            "--property=KillSignal=SIGTERM",
+            "--property=FinalKillSignal=SIGKILL",
+            "--property=SendSIGKILL=yes",
+            "--property=TimeoutStopFailureMode=terminate",
             # setpriv must clear the primary GID from getgroups() and drop
             # its temporary SETUID/SETGID/SETPCAP authority before Python runs.
             "--property=User=root",

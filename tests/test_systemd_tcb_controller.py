@@ -15,6 +15,19 @@ from sandbox.systemd_tcb_controller import (
 from sandbox.execution_backend import SandboxLimits
 
 
+def _attach_fake_systemd_pin(handle, *, overrides=None):
+    values = dict(handle.unit_policy)
+    values.update(overrides or {})
+
+    def read_properties(names, interfaces=None):
+        return {name: values[name] for name in names if name in values}
+
+    handle.systemd_pin = SimpleNamespace(
+        _closed=False,
+        read_properties=read_properties,
+    )
+    return handle
+
 
 @pytest.mark.parametrize(
     "value",
@@ -332,6 +345,14 @@ def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
     assert policy["Delegate"] == "yes"
     assert policy["DelegateSubgroup"] == "init"
     assert policy["KillMode"] == "control-group"
+    assert policy["Delegate"] is True
+    assert policy["KillSignal"] == 15
+    assert policy["FinalKillSignal"] == 9
+    assert policy["SendSIGKILL"] is True
+    assert policy["TimeoutStopUSec"] == 5_000_000
+    assert policy["TimeoutStopFailureMode"] == "terminate"
+    assert policy["DropInPaths"] == []
+    assert policy["NeedDaemonReload"] is False
     assert manifest["systemd_unit_policy"]["User"] == "frontier-backend"
 
 
@@ -344,9 +365,69 @@ def test_run_template_pins_one_shot_control_group_lifecycle():
     assert "ExitType=cgroup" in unit
     assert "Restart=no" in unit
     assert "KillMode=control-group" in unit
+    assert "KillSignal=SIGTERM" in unit
+    assert "FinalKillSignal=SIGKILL" in unit
+    assert "SendSIGKILL=yes" in unit
+    assert "TimeoutStopFailureMode=terminate" in unit
     assert "OOMPolicy=kill" in unit
     assert "ExecStart=/usr/bin/sleep infinity" in unit
     assert "MainPID must never be treated as worker identity" in unit
+
+
+
+def test_pinned_dbus_policy_rejects_dropins_and_daemon_reload_drift():
+    controller = object.__new__(SystemdTcbController)
+    policy = {
+        "Type": "exec",
+        "ExitType": "cgroup",
+        "Delegate": True,
+        "SendSIGKILL": True,
+        "KillSignal": 15,
+        "FinalKillSignal": 9,
+        "DropInPaths": [],
+        "NeedDaemonReload": False,
+    }
+    seen = {}
+
+    class FakePin:
+        _closed = False
+
+        def read_properties(self, names, *, interfaces=None):
+            seen["names"] = names
+            seen["interfaces"] = dict(interfaces or {})
+            return dict(policy)
+
+    handle = SimpleNamespace(systemd_pin=FakePin())
+    observed = controller._read_pinned_unit_policy(handle, policy)
+    assert observed == policy
+    assert "DropInPaths" not in seen["interfaces"]
+    assert "NeedDaemonReload" not in seen["interfaces"]
+    assert seen["interfaces"]["ExitType"] == "org.freedesktop.systemd1.Service"
+
+    policy["DropInPaths"] = ["/etc/systemd/system/frontier-run@.service.d/override.conf"]
+    observed = controller._read_pinned_unit_policy(handle, {
+        **policy, "DropInPaths": []
+    })
+    assert observed["DropInPaths"] == [
+        "/etc/systemd/system/frontier-run@.service.d/override.conf"
+    ]
+    assert observed != {**policy, "DropInPaths": []}
+
+    policy["DropInPaths"] = []
+    policy["NeedDaemonReload"] = True
+    observed = controller._read_pinned_unit_policy(handle, {
+        **policy, "NeedDaemonReload": False
+    })
+    assert observed["NeedDaemonReload"] is True
+    assert observed != {**policy, "NeedDaemonReload": False}
+
+
+def test_pinned_dbus_policy_fails_closed_without_live_unit_reference():
+    controller = object.__new__(SystemdTcbController)
+    with pytest.raises(TcbBlocked, match="live pinned systemd Unit.Ref"):
+        controller._read_pinned_unit_policy(
+            SimpleNamespace(systemd_pin=None), {"ExitType": "cgroup"}
+        )
 
 
 def test_host_cgroup_tree_proves_worker_cannot_write_outside_envelope():
@@ -458,19 +539,28 @@ def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
     handle.identity.unit_name = "frontier-run@unit.service"
     handle.unit_policy = {
         "Type": "exec",
+        "ExitType": "cgroup",
         "Restart": "no",
         "User": "frontier-backend",
         "Slice": "system-frontiertest.slice",
         "Group": "frontier-backend",
-        "Delegate": "yes",
+        "Delegate": True,
         "DelegateSubgroup": "init",
         "KillMode": "control-group",
-        "TimeoutStopUSec": "5s",
-        "TasksMax": str(SandboxLimits().pids_max),
-        "MemoryMax": str(SandboxLimits().memory_max_bytes),
-        "RuntimeMaxUSec": "2min",
+        "KillSignal": 15,
+        "FinalKillSignal": 9,
+        "SendSIGKILL": True,
+        "TimeoutStopUSec": 5_000_000,
+        "TimeoutStopFailureMode": "terminate",
+        "TasksMax": SandboxLimits().pids_max,
+        "MemoryMax": SandboxLimits().memory_max_bytes,
+        "RuntimeMaxUSec": 120_000_000,
         "OOMPolicy": "kill",
+        "DropInPaths": [],
+        "NeedDaemonReload": False,
     }
+    _attach_fake_systemd_pin(handle)
+    _attach_fake_systemd_pin(handle)
     controller._show = lambda unit, name, check=False: handle.unit_policy[name]
     try:
         result = controller.verify_prelaunch_policy(handle)
@@ -539,6 +629,7 @@ def test_tcb_rejects_unit_root_limits_more_permissive_than_manifest(tmp_path):
         "RuntimeMaxUSec": "2min",
         "OOMPolicy": "kill",
     }
+    _attach_fake_systemd_pin(handle)
     controller._show = lambda unit, name, check=False: handle.unit_policy[name]
     try:
         result = controller.verify_prelaunch_policy(handle)
@@ -595,9 +686,8 @@ def test_tcb_rejects_systemd_unit_policy_drift_even_when_cgroup_files_match(tmp_
     controller.limits = SystemdTcbLimits()
     controller._runs = {run_id: handle}
     controller._assert_backend_cgroup_placement = lambda _pid: None
-    controller._show = lambda unit, name, check=False: (
-        "999" if name == "TasksMax" else unit_policy[name]
-    )
+    _attach_fake_systemd_pin(handle, overrides={"TasksMax": 999})
+    controller._show = lambda unit, name, check=False: unit_policy[name]
     try:
         result = controller.verify_prelaunch_policy(handle)
         assert result["verified"] is False

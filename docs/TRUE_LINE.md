@@ -275,3 +275,24 @@ These references are design inputs, not claims that FRONTIER has implemented or 
 - FRONTIER implication: retain the narrowly delegated common-ancestor write, prove the backend cannot change sibling/resource controls, and test both permitted migration and denied cross-boundary migration.
 
 Research findings must become threat-model entries, tests, and measured acceptance gates before being called implemented controls.
+
+
+## Post-#237 implementation plan — pinned D-Bus policy and stop diagnostics
+
+Parent checkpoint: `45feb8f17ce945a3f4a022207de371fe78cb9553` (TRUE LINE). The next implementation commit is intended to produce Actions run **#238**.
+
+Changes in this implementation:
+- Replace unit-name `systemctl show` policy reads with typed properties read through the already-held `SystemdUnitPin` D-Bus Unit.Ref. The TCB rejects missing/closed references, property-set mismatch, wrong D-Bus wire types, non-empty `DropInPaths`, and `NeedDaemonReload=true`.
+- Bind `ExitType`, `Delegate`, `DelegateSubgroup`, `KillMode`, `KillSignal`, `FinalKillSignal`, `SendSIGKILL`, `TimeoutStopUSec`, `TimeoutStopFailureMode`, `RuntimeMaxUSec`, `OOMPolicy`, `TasksMax`, and `MemoryMax` to the signed policy. `DropInPaths` is required empty.
+- Make systemd's SIGTERM→bounded TimeoutStopSec→SIGKILL policy explicit in the run template and runtime backend runner; retain `RuntimeMaxSec=120s` and `OOMPolicy=kill`.
+- Record effective systemd version and block systems below v250 before exercising `ExitType=cgroup`.
+- When post-stop properties are unstable, include exact failed fields, observed values, the pinned cgroup snapshot, path state, and UnitPin/job identity in the runtime error evidence. This is diagnostic only and never a cleanup verdict.
+- Preserve `JobRemoved=done` as job evidence only. Existing independent pidfd, pinned inode, cgroup.events populated=0, cgroup.procs, pids.current, OOM counter, and WAL requirements remain mandatory.
+
+Adjudication boundaries:
+- Qwen's `OOMPolicy=continue` concern is not a missing TCB-template control: the TCB template and policy binding already specify `OOMPolicy=kill` and require `memory.oom.group=1`. The new patch retains and makes its effective property part of typed live D-Bus verification.
+- The existing sibling/parent migration probe already records `MIGRATION_ESCAPE_FAIL_CLOSED`; this patch does not reinterpret that as proof against every possible subtree-escape race.
+- `cgroup.kill` is not wired into production stop code in this change. It requires a separate capability/ownership probe and concurrent-fork adversarial test before integration; `KillMode=control-group` and independent cleanup evidence remain in force.
+- A green Actions run is not security acceptance. In particular, a post-stop property diagnosis must identify the failed predicate before a later cleanup fix can be claimed.
+
+Expected next validation: workflow run #238 on the exact implementation commit; all results remain NOT RUN until GitHub reports and its logs/evidence are inspected.
