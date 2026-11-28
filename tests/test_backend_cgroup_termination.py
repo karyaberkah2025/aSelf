@@ -10,7 +10,7 @@ from sandbox.execution_backend import _kill_backend_owned_tcb_leaf, SandboxUnava
 
 
 def _fake_run(tmp_path: Path, *, events="populated 0\n", procs="", pids="0\n"):
-    leaf = tmp_path / "system-frontierruntime.slice" / ("frontier-run@run-" + "a" * 24 + ".service") / "init"
+    leaf = tmp_path / "system.slice" / "system-frontierruntime.slice" / ("frontier-run@run-" + "a" * 24 + ".service") / "init"
     leaf.mkdir(parents=True)
     (leaf / "cgroup.type").write_text("domain\n", encoding="ascii")
     (leaf / "cgroup.events").write_text(events, encoding="ascii")

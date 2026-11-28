@@ -16,15 +16,20 @@ from sandbox.systemd_tcb_client import SystemdTcbClient
 def _controller(tmp_path: Path, *, invocation: str, control_group: str):
     system_slice = tmp_path / "system.slice"
     system_slice.mkdir()
+    delegated_slice = system_slice / "system-frontierruntime.slice"
+    delegated_slice.mkdir()
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     run_id = "run-" + "a" * 24
     unit = f"frontier-run@{run_id}.service"
-    root = system_slice / unit
+    root = delegated_slice / unit
     root.mkdir()
 
     controller = object.__new__(SystemdTcbController)
     controller.cgroup_root = tmp_path
+    controller.delegated_parent = "/system.slice/system-frontierruntime.slice"
+    controller.delegated_parent_path = delegated_slice
+    controller._verify_delegated_parent_contract = lambda: None
     controller.state_dir = state
     controller.tcb_uid = os.getuid()
     controller.systemctl = "/bin/systemctl"
@@ -84,7 +89,7 @@ def test_startup_recovery_quarantines_missing_enrollment_record_without_stopping
     controller, root, unit, calls = _controller(
         tmp_path,
         invocation="b" * 32,
-        control_group=f"/system.slice/{unit}",
+        control_group=f"/system.slice/system-frontierruntime.slice/{unit}",
     )
 
     result = controller.recover_startup_orphans(timeout_seconds=0.2)
@@ -105,7 +110,7 @@ def test_startup_recovery_blocks_control_group_mismatch_without_stopping(tmp_pat
     controller, root, _unit, calls = _controller(
         tmp_path,
         invocation="b" * 32,
-        control_group="/system.slice/other.service",
+        control_group="/system.slice/system-frontierruntime.slice/other.service",
     )
 
     result = controller.recover_startup_orphans(timeout_seconds=0.2)
@@ -127,9 +132,9 @@ def test_startup_recovery_ignores_non_reserved_cgroup_names(tmp_path):
         control_group="/system.slice/not-a-frontier-unit.service",
     )
     # The fixture's reserved cgroup is replaced by an unrelated directory.
-    reserved = tmp_path / "system.slice" / ("frontier-run@run-" + "a" * 24 + ".service")
+    reserved = tmp_path / "system.slice" / "system-frontierruntime.slice" / ("frontier-run@run-" + "a" * 24 + ".service")
     reserved.rmdir()
-    (tmp_path / "system.slice" / "ordinary.service").mkdir()
+    (tmp_path / "system.slice" / "system-frontierruntime.slice" / "ordinary.service").mkdir()
 
     assert controller.recover_startup_orphans(timeout_seconds=0.2) == []
     assert calls == []
@@ -441,7 +446,7 @@ def _write_unenrolled_start_intent(controller, *, start_job_done, cgroup_present
             "result": "done",
         })
     if cgroup_present:
-        root = controller.cgroup_root / "system.slice" / unit
+        root = controller.delegated_parent_path / unit
         root.mkdir()
     return run_id, unit
 
@@ -449,10 +454,15 @@ def _write_unenrolled_start_intent(controller, *, start_job_done, cgroup_present
 def _un_enrolled_recovery_controller(tmp_path):
     system_slice = tmp_path / "system.slice"
     system_slice.mkdir()
+    delegated_slice = system_slice / "system-frontierruntime.slice"
+    delegated_slice.mkdir()
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     controller = object.__new__(SystemdTcbController)
     controller.cgroup_root = tmp_path
+    controller.delegated_parent = "/system.slice/system-frontierruntime.slice"
+    controller.delegated_parent_path = delegated_slice
+    controller._verify_delegated_parent_contract = lambda: None
     controller.state_dir = state
     controller.tcb_uid = os.getuid()
     controller.tcb_gid = os.getgid()
@@ -497,7 +507,7 @@ def test_startup_recovery_quarantines_anchored_start_without_enrollment_and_neve
         "systemd_cgroup_present": "true",
     }]
     assert calls == []
-    assert (controller.cgroup_root / "system.slice" / unit).is_dir()
+    assert (controller.delegated_parent_path / unit).is_dir()
 
 
 def test_startup_recovery_quarantines_start_intent_with_unverifiable_anchor(tmp_path):
@@ -522,6 +532,8 @@ def test_startup_retry_quarantines_unverified_handle_without_stopping_or_closing
 ):
     system_slice = tmp_path / "system.slice"
     system_slice.mkdir()
+    delegated_slice = system_slice / "system-frontierruntime.slice"
+    delegated_slice.mkdir()
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     run_id = "run-" + "f" * 24
@@ -533,6 +545,9 @@ def test_startup_retry_quarantines_unverified_handle_without_stopping_or_closing
     handle = SimpleNamespace(identity=identity, systemd_pin=pin)
     controller = object.__new__(SystemdTcbController)
     controller.cgroup_root = tmp_path
+    controller.delegated_parent = "/system.slice/system-frontierruntime.slice"
+    controller.delegated_parent_path = delegated_slice
+    controller._verify_delegated_parent_contract = lambda: None
     controller.state_dir = state
     controller.tcb_uid = os.getuid()
     controller.tcb_gid = os.getgid()
