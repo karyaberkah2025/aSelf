@@ -961,6 +961,9 @@ def test_failed_enrollment_rollback_retains_handle_when_stop_is_ambiguous(monkey
         def configure_startup_admission(self, recovery):
             self.admission_snapshot = [dict(item) for item in recovery]
 
+        def startup_admission_blockers(self, _run_id):
+            return ()
+
     controller = Controller()
     daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
         systemd_tcb_daemon.SystemdTcbDaemon
