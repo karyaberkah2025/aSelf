@@ -1,0 +1,6 @@
+{
+  "schema": "frontier-backend-tcb-config-v1",
+  "socket_path": "/run/frontier-tcb/control.sock",
+  "tcb_uid": 990,
+  "public_key_fingerprint": "REPLACE_WITH_64_HEX_SHA256_FINGERPRINT"
+}

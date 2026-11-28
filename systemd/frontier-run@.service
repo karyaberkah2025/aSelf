@@ -1,0 +1,44 @@
+[Unit]
+Description=FRONTIER isolated run envelope %i
+After=systemd-user-sessions.service
+Documentation=man:systemd.service(5)
+
+[Service]
+Type=oneshot
+Slice=system-frontierruntime.slice
+User=frontier-backend
+Group=frontier-backend
+# The control command exits immediately but the service remains active/exited.
+# This keeps the Unit and cgroup root pinned while backend terminates only the
+# delegated init subtree; no keeper process is placed inside init.
+ExecStart=/usr/bin/true
+RemainAfterExit=yes
+Restart=no
+
+# TCB owns the start/stop decision. This root-installed template fixes the
+# resource and cgroup contract; unprivileged TCB may only start/stop exact
+# instance names through a narrow polkit rule.
+Delegate=yes
+DelegateSubgroup=init
+KillMode=control-group
+TimeoutStopSec=5s
+TasksMax=16
+MemoryMax=268435456
+CPUQuota=100%
+CPUQuotaPeriodSec=100ms
+RuntimeMaxSec=120s
+OOMPolicy=kill
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native

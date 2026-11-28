@@ -1,0 +1,343 @@
+name: FRONTIER cleanup regression (isolated CI)
+
+on:
+  push:
+    branches:
+      - integration/actions-cleanup-regression-2026-11-25
+      - integration/v26-receipt-model-fault-injection-2026-11-26
+      - integration/v26-adversarial-hardening-2026-11-26
+      - integration/v27-run173-round14-identity-fixes-2026-11-26
+      - frontier/forensic-run210-fstring-fix
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontier-cleanup-regression-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup-regressions:
+    name: Cleanup regressions and full pytest suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PIP_NO_INPUT: "1"
+      PIP_CONFIG_FILE: /dev/null
+
+    steps:
+      - name: Checkout exact triggering commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Python 3.13.5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.5"
+
+      - name: Verify source identity and record environment
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          test "${actual}" = "${GITHUB_SHA}"
+          printf 'SOURCE_COMMIT=%s\n' "${actual}"
+          printf 'RUNNER_OS=%s\n' "${RUNNER_OS}"
+          python -VV
+          uname -a
+          git status --short
+
+      - name: Install hash-locked test and static-analysis dependencies
+        run: |
+          python -m pip install \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            --only-binary=:all: \
+            --require-hashes \
+            -r requirements-ci-tests.txt \
+            -r requirements-ci-static.txt \
+            -r requirements-tcb-dbus.txt \
+            -r requirements-tcb-crypto.txt
+          python -m pip freeze
+
+      - name: Provision disposable Bubblewrap and AppArmor test prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends bubblewrap apparmor-utils strace
+          sudo install -D -o root -g root -m 0555 \
+            sandbox/worker_bootstrap.py /usr/libexec/frontier/worker_bootstrap.py
+          source_sha="$(sha256sum sandbox/worker_bootstrap.py | cut -d ' ' -f 1)"
+          installed_sha="$(sudo sha256sum /usr/libexec/frontier/worker_bootstrap.py | cut -d ' ' -f 1)"
+          test "${source_sha}" = "${installed_sha}"
+          test "$(sudo stat -c '%u:%g:%a' /usr/libexec/frontier/worker_bootstrap.py)" = "0:0:555"
+          sudo install -D -o root -g root -m 0555 \
+            sandbox/cgroup_exec.py /usr/libexec/frontier/cgroup_exec.py
+          helper_source_sha="$(sha256sum sandbox/cgroup_exec.py | cut -d ' ' -f 1)"
+          helper_installed_sha="$(sudo sha256sum /usr/libexec/frontier/cgroup_exec.py | cut -d ' ' -f 1)"
+          test "${helper_source_sha}" = "${helper_installed_sha}"
+          test "$(sudo stat -c '%u:%g:%a' /usr/libexec/frontier/cgroup_exec.py)" = "0:0:555"
+          sudo apparmor_parser -r -W policy/frontier-ci-userns.apparmor
+          sudo grep -Fx 'frontier-ci-bwrap (enforce)' /sys/kernel/security/apparmor/profiles
+          bwrap --version
+          env -u LD_LIBRARY_PATH aa-exec -p frontier-ci-bwrap -- \
+            /usr/bin/cat /proc/self/attr/current | grep -Fx 'frontier-ci-bwrap (enforce)'
+
+      - name: Capture authenticated Bubblewrap package and binary identity
+        run: |
+          set -euo pipefail
+          python ci/capture_bubblewrap_identity.py
+          test -s evidence/github_actions_bubblewrap_identity.json
+
+      - name: Verify AppArmor stacking feature and tracked policy
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+          expected_blob="$(git rev-parse "HEAD:policy/frontier-ci-userns.apparmor")"
+          actual_blob="$(git hash-object policy/frontier-ci-userns.apparmor)"
+          test "${actual_blob}" = "${expected_blob}"
+          test -r /sys/kernel/security/apparmor/features/domain/stack
+          sudo apparmor_parser -Q -W policy/frontier-ci-userns.apparmor
+          printf 'APPARMOR_STACK_FEATURE=present\\n'
+          printf 'APPARMOR_POLICY_PARSE=PASS\\n'
+
+      - name: Build pinned native clone3 launcher
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          python ci/build_clone3_launcher.py | tee artifacts/clone3-build.json
+          test -x .venv/bin/frontier-clone3-launcher
+          test "$(stat -c '%a' .venv/bin/frontier-clone3-launcher)" = "555"
+
+      - name: Collect worker syscall inventory under real Bubblewrap and seccomp
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          strace -f -qq -c -o artifacts/worker-syscall-inventory.txt \
+            python -m pytest -q \
+              tests/test_worker_bootstrap_gate.py \
+              tests/test_worker_pidfd_backend_integration.py \
+              tests/test_worker_process_identity.py \
+              tests/test_worker_seccomp_bpf.py::test_worker_filter_is_supervisor_compiled_and_sealed \
+              tests/test_worker_seccomp_bpf.py::test_complete_memfd_seals_block_truncation_and_are_read_back \
+              tests/test_worker_seccomp_bpf.py::test_verified_bpf_resets_read_offset_and_checks_expected_digest_and_size \
+              tests/test_worker_seccomp_bpf.py::test_worker_bootstrap_closes_all_non_stdio_descriptors \
+              tests/test_worker_seccomp_bpf.py::test_worker_lockdown_denies_executable_memory_transitions_at_runtime \
+              tests/test_worker_seccomp_bpf.py::test_worker_lockdown_denies_io_uring_and_kernel_escape_syscalls_at_runtime \
+              tests/test_worker_seccomp_bpf.py::test_worker_lockdown_denies_inherited_io_uring_ring_fd
+          test -s artifacts/worker-syscall-inventory.txt
+          sha256sum artifacts/worker-syscall-inventory.txt | tee artifacts/worker-syscall-inventory.sha256
+
+      - name: Run root-only pinned-parent ownership regression
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          root_junit="${RUNNER_TEMP}/frontier-root-cleanup-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.xml"
+          rm -f "${root_junit}"
+          sudo -H env "PATH=${PATH}" "PYTHONPATH=${GITHUB_WORKSPACE}" "PYTHONDONTWRITEBYTECODE=1" \
+            "$(command -v python)" -B -m pytest -p no:cacheprovider --assert=plain -q -rs \
+              --junitxml="${root_junit}" \
+              tests/test_tcb_runtime_probe_cleanup.py::test_cleanup_refuses_parent_owner_change_when_root_can_chown
+          python - "${root_junit}" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          assert sum(int(s.get("tests", "0")) for s in suites) == 1, "expected exactly one root-only test"
+          assert sum(int(s.get("failures", "0")) for s in suites) == 0, "root-only test failed"
+          assert sum(int(s.get("errors", "0")) for s in suites) == 0, "root-only test errored"
+          assert sum(int(s.get("skipped", "0")) for s in suites) == 0, "root-only test skipped"
+          print("ROOT_ONLY_CLEANUP_JUNIT=PASS")
+          PY
+          install -m 0644 "${root_junit}" artifacts/root-only-cleanup.junit.xml
+          rm -f "${root_junit}"
+          if find . -path './.git' -prune -o -uid 0 -print -quit | grep -q .; then
+            echo "ROOT_TEST_WORKSPACE_OWNERSHIP=FAIL"
+            exit 1
+          fi
+          printf 'ROOT_TEST_WORKSPACE_OWNERSHIP=PASS\\n'
+
+      - name: Test worker PID namespace and pidfd identity resolver
+        run: |
+          set -euo pipefail
+          python -m pytest -q tests/test_worker_process_identity.py tests/test_capture_bubblewrap_identity.py
+
+      - name: Test TCB peer pidfd fdinfo identity binding
+        run: |
+          set -euo pipefail
+          python -m pytest -q \
+            tests/test_systemd_tcb_daemon.py::test_tcb_peer_identity_is_pinned_to_noninheritable_pidfd \
+            tests/test_systemd_tcb_daemon.py::test_tcb_peer_pidfd_fdinfo_mismatch_fails_closed_and_closes_fd
+
+      - name: Run delegated systemd cgroup-v2 and strict sandbox lifecycle
+        env:
+          GITHUB_ACTIONS: "true"
+        run: |
+          set -euo pipefail
+          unit="frontier-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.service"
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          runner_user="$(id -un)"
+          runner_group="$(id -gn)"
+          python_bin="$(command -v python)"
+          test "${runner_uid}" -ne 0
+          sudo systemd-run --quiet --wait --pipe --collect \
+            --unit="${unit}" \
+            --property=Type=exec \
+            --property=User="${runner_user}" \
+            --property=Group="${runner_group}" \
+            --property=Delegate=yes \
+            --property=DelegateSubgroup=init \
+            --property=KillMode=control-group \
+            --property=Restart=no \
+            --property=OOMPolicy=continue \
+            --property=TimeoutStopSec=3s \
+            --property=RuntimeMaxSec=240s \
+            --property=TasksMax=64 \
+            --working-directory="${GITHUB_WORKSPACE}" \
+            --setenv=PATH="${PATH}" \
+            --setenv=GITHUB_ACTIONS=true \
+            --setenv=GITHUB_WORKSPACE="${GITHUB_WORKSPACE}" \
+            --setenv=GITHUB_SHA="${GITHUB_SHA}" \
+            --setenv=GITHUB_RUN_ID="${GITHUB_RUN_ID}" \
+            --setenv=GITHUB_RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT}" \
+            --setenv=GITHUB_OUTPUT="${GITHUB_OUTPUT}" \
+            --setenv=GITHUB_ENV="${GITHUB_ENV}" \
+            --setenv=FRONTIER_DISPOSABLE_SYSTEMD_VM=YES \
+            --setenv=FRONTIER_OUTER_UNIT="${unit}" \
+            --setenv=FRONTIER_EXPECTED_UID="${runner_uid}" \
+            --setenv=FRONTIER_EXPECTED_GID="${runner_gid}" \
+            --setenv=FRONTIER_BWRAP_PATH="${FRONTIER_BWRAP_PATH}" \
+            --setenv=FRONTIER_BWRAP_SHA256="${FRONTIER_BWRAP_SHA256}" \
+            --setenv=FRONTIER_BWRAP_ST_DEV="${FRONTIER_BWRAP_ST_DEV}" \
+            --setenv=FRONTIER_BWRAP_ST_INO="${FRONTIER_BWRAP_ST_INO}" \
+            --setenv=FRONTIER_BWRAP_PACKAGE="${FRONTIER_BWRAP_PACKAGE}" \
+            --setenv=FRONTIER_BWRAP_PACKAGE_VERSION="${FRONTIER_BWRAP_PACKAGE_VERSION}" \
+            --setenv=FRONTIER_BWRAP_PACKAGE_ARCH="${FRONTIER_BWRAP_PACKAGE_ARCH}" \
+            --setenv=FRONTIER_BWRAP_ANCHOR_METHOD="${FRONTIER_BWRAP_ANCHOR_METHOD}" \
+            --setenv=FRONTIER_BWRAP_DEB_SHA256="${FRONTIER_BWRAP_DEB_SHA256}" \
+            "${python_bin}" -B "${GITHUB_WORKSPACE}/ci/gha_delegated_lifecycle.py"
+          test -s evidence/github_actions_delegated_cgroup.json
+          test -s evidence/github_actions_preflight.json
+          grep -Fx 'STRICT_LIFECYCLE_STATUS=PASS' evidence/github_actions_lifecycle_status.txt
+
+      - name: Run real TCB systemd restart and capability-recovery probe
+        env:
+          FRONTIER_TCB_RUNTIME_EVIDENCE: evidence/github_actions_tcb_runtime_deployment.json
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts evidence
+          python_bin="$(command -v python)"
+          sudo -E "${python_bin}" -B ci/tcb_runtime_deployment_probe.py 2>&1 | tee artifacts/tcb-runtime-deployment.log
+          grep -F '"status": "PASS"' evidence/github_actions_tcb_runtime_deployment.json
+
+      - name: Compile Python source and embedded test helpers
+        if: always()
+        run: python -m compileall -q -f ci sandbox tests
+
+      - name: Run V-26 receipt recovery crash and replay model tests
+        if: always()
+        run: python -m pytest -q tests/test_tcb_receipt_model.py
+
+      - name: Run five focused cleanup regression tests
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          PYTHONPATH=. python -m pytest -q -rs \
+            tests/test_run_envelope_contract.py::test_cgroup_directory_pin_close_error_cannot_double_close_reused_fd \
+            tests/test_systemd_tcb_controller.py::test_close_run_attempts_parent_and_unitpin_after_root_pin_close_error \
+            tests/test_systemd_tcb_controller.py::test_close_run_retains_unitpin_when_connection_close_is_uncertain \
+            tests/test_systemd_tcb_controller.py::test_cgroup_proof_fd_close_errors_do_not_skip_other_fds_or_retry_stale_fd \
+            tests/test_systemd_tcb_controller.py::test_controller_close_attempts_all_fds_and_retains_uncertain_pending_pin \
+            2>&1 | tee artifacts/pytest-cleanup-focused.log
+
+      - name: Verify complete repository pytest suite evidence from delegated service
+        if: always()
+        run: |
+          set -euo pipefail
+          test -s artifacts/junit.xml
+          test -s artifacts/pytest-full.log
+          grep -Fx 'FULL_PYTEST_STATUS=PASS' evidence/github_actions_full_pytest_status.txt
+          grep -E '[0-9]+ passed' artifacts/pytest-full.log
+
+      - name: Upload bounded test evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontier-cleanup-regression-evidence
+          path: |
+            artifacts/junit.xml
+            artifacts/pytest-cleanup-focused.log
+            artifacts/pytest-full.log
+            artifacts/worker-syscall-inventory.txt
+            artifacts/worker-syscall-inventory.sha256
+            artifacts/root-only-cleanup.junit.xml
+            artifacts/clone3-build.json
+            evidence/*.json
+            evidence/*.log
+            evidence/*.txt
+            evidence/github_actions_lifecycle.junit.xml
+          if-no-files-found: ignore
+          retention-days: 7
+
+  static-security:
+    name: Static security gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PIP_NO_INPUT: "1"
+      PIP_CONFIG_FILE: /dev/null
+
+    steps:
+      - name: Checkout exact triggering commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Python 3.13.5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13.5"
+
+      - name: Verify source identity
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          test "${actual}" = "${GITHUB_SHA}"
+          printf 'STATIC_SOURCE_COMMIT=%s\n' "${actual}"
+
+      - name: Install hash-locked Pyflakes
+        run: |
+          python -m pip install \
+            --disable-pip-version-check \
+            --no-cache-dir \
+            --only-binary=:all: \
+            --require-hashes \
+            -r requirements-ci-static.txt
+          python -m pip freeze
+
+      - name: Compile source
+        run: python -m compileall -q -f ci sandbox tests
+
+      - name: Run supplemental stdlib undefined-global guard
+        run: python ci/check_undefined_globals.py ci sandbox tests
+
+      - name: Run independent Pyflakes gate and F821/F823 negative controls
+        run: python ci/pyflakes_gate.py ci sandbox tests
