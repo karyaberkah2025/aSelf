@@ -54,6 +54,7 @@ def validate_job_removed(
     expected_sender: str,
     expected_unit: str,
     expected_job_path: str,
+    operation: str = "StopUnit",
 ) -> JobRemovedEvent | None:
     """Validate the event; ignore unrelated well-formed job paths for this unit."""
     if type(expected_sender) is not str or not expected_sender.startswith(":"):
@@ -62,6 +63,8 @@ def validate_job_removed(
         raise ValueError("expected unit name must be non-empty")
     if type(expected_job_path) is not str or _JOB_PATH_RE.fullmatch(expected_job_path) is None:
         raise ValueError("expected job path is not a canonical systemd job object path")
+    if operation not in ("StartUnit", "StopUnit"):
+        raise ValueError("operation must be StartUnit or StopUnit")
     if sender != expected_sender:
         raise JobRemovedSignalError("JobRemoved sender differs from pinned systemd owner")
     if type(body) not in (tuple, list) or len(body) != 4:
@@ -82,6 +85,6 @@ def validate_job_removed(
         return None
     if result != "done":
         raise JobRemovedSignalError(
-            f"systemd stop job completed with non-success result {result!r}"
+            f"systemd {operation} job completed with non-success result {result!r}"
         )
     return JobRemovedEvent(job_id, job_path, unit_name, result)
