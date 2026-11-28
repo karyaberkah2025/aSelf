@@ -473,7 +473,7 @@ def test_run_template_pins_one_shot_control_group_lifecycle():
     assert "OOMPolicy=kill" in unit
     assert "ExecStart=/usr/bin/sleep infinity" in unit
     assert "DelegateSubgroup=keeper" in unit
-    assert "ExecStartPost=/usr/bin/mkdir -m 0700" in unit
+    assert "ExecStartPost=/usr/bin/mkdir -m 0750" in unit
     assert "/%n/init" in unit
     assert "MainPID must never be treated as worker identity" in unit
 
