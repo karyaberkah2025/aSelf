@@ -9,21 +9,6 @@ import pytest
 from sandbox import clone3_enrollment as module
 
 
-@pytest.mark.parametrize(
-    ("returncode", "expected"),
-    [
-        (64, "fd_or_argument_contract"),
-        (65, "runtime_identity_or_capability_gate"),
-        (70, "clone3_syscall"),
-        (71, "pidfd_contract_after_clone3"),
-        (74, "native_error_channel_failure"),
-        (None, "unknown_or_signal_termination"),
-    ],
-)
-def test_native_launcher_failure_exit_codes_identify_the_failure_stage(returncode, expected):
-    assert module._native_launcher_failure_stage(returncode) == expected
-
-
 def make_cgroup(path):
     path.mkdir()
     (path / "cgroup.type").write_text("domain\n")
@@ -256,3 +241,22 @@ def test_clone3_fd_contract_accepts_explicit_worker_allowlist():
         launcher_fd=12,
         keep_fds=(13, 14, 15),
     ) == (13, 14, 15)
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "expected"),
+    [
+        (64, "descriptor_validation"),
+        (65, "identity_or_child_exec"),
+        (70, "clone3_syscall"),
+        (71, "pidfd_creation_after_clone"),
+        (72, "pidfd_transfer"),
+        (73, "child_wait"),
+        (74, "error_pipe_write"),
+        (0, "unknown"),
+        (None, "unknown"),
+    ],
+)
+def test_native_launcher_failure_exit_code_maps_to_diagnostic_stage(exit_code, expected):
+    assert module._native_launcher_failure_stage(exit_code) == expected
+

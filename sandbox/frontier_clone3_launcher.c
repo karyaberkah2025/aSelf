@@ -94,9 +94,8 @@ static void child_fail(int error_fd, int error_code) {
 
 /*
  * The launcher must inherit an already-confined service identity. It must not
- * attempt a privilege transition after clone3. Some service managers expose
- * the primary GID once more in getgroups(); that exact single duplicate adds
- * no group authority. Any additional or different supplementary GID is denied.
+ * attempt a privilege transition after clone3, and it must never carry host
+ * supplementary groups into the execution boundary.
  */
 static int validate_no_capability_authority(void) {
     struct __user_cap_header_struct header = {
@@ -145,14 +144,7 @@ static int validate_runtime_identity(uid_t target_uid, gid_t target_gid) {
 
     int supplementary_count = getgroups(0, NULL);
     if (supplementary_count < 0) return errno;
-    if (supplementary_count > 1) return EPERM;
-    if (supplementary_count == 1) {
-        gid_t supplementary_gid = (gid_t)-1;
-        int observed_count = getgroups(1, &supplementary_gid);
-        if (observed_count < 0) return errno;
-        if (observed_count != 1) return EPERM;
-        if (supplementary_gid != target_gid) return EPERM;
-    }
+    if (supplementary_count != 0) return EPERM;
 
     int capability_error = validate_no_capability_authority();
     if (capability_error != 0) return capability_error;

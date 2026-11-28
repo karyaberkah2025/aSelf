@@ -46,9 +46,25 @@ def _config(**overrides):
         "launcher_path": "/unused/launcher",
         "launcher_sha256": "b" * 64,
         "wal_anchor_socket": "/unused/anchor.sock",
+        "delegated_parent": "/system.slice/system-frontiertest.slice",
     }
     value.update(overrides)
     return value
+
+
+@pytest.mark.parametrize(
+    "delegated_parent",
+    [None, "/system.slice", "/system.slice/not-a-slice.service"],
+)
+def test_tcb_requires_a_dedicated_delegated_parent(monkeypatch, delegated_parent):
+    monkeypatch.setattr(systemd_tcb_daemon, "SystemdTcbController", _FakeController)
+    config = _config()
+    if delegated_parent is None:
+        config.pop("delegated_parent")
+    else:
+        config["delegated_parent"] = delegated_parent
+    with pytest.raises(ValueError, match="dedicated slice"):
+        systemd_tcb_daemon.SystemdTcbDaemon(config)
 
 
 def test_tcb_client_acl_allows_backend_but_never_worker(monkeypatch):

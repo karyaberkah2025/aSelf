@@ -75,15 +75,16 @@ def append_start_intent(j):
 def stop_intent_body(j):
     run_id = j.run_id
     unit = f"frontier-run@{run_id}.service"
+    parent = "/system.slice/system-frontiertest.slice"
     start = dict(j.run_start_intent().body)
     return {
         "run_id": run_id,
         "unit_name": unit,
         "invocation_id": "b" * 32,
-        "control_group": f"/system.slice/{unit}",
+        "control_group": f"{parent}/{unit}",
         "cgroup_dev": 12,
         "cgroup_ino": 34,
-        "parent_path": "/system.slice",
+        "parent_path": parent,
         "parent_dev": 56,
         "parent_ino": 78,
         "policy_digest": "1" * 64,
@@ -271,6 +272,90 @@ def test_wal_rejects_all_zero_invocation_id_in_stop_intent(tmp_path):
     malformed["invocation_id"] = "0" * 32
     with pytest.raises(JournalIntegrityError, match="STOP_INTENT"):
         j.append("STOP_INTENT", malformed)
+    assert j.verify()[0].sequence == 2
+
+
+def test_wal_accepts_run_under_dedicated_delegated_slice(tmp_path):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+
+    stop = j.verify()[1][2].body
+    assert stop["parent_path"] == "/system.slice/system-frontiertest.slice"
+    assert stop["control_group"] == (
+        "/system.slice/system-frontiertest.slice/"
+        f"frontier-run@{j.run_id}.service"
+    )
+
+
+def test_wal_post_stop_properties_accepts_enrolled_dynamic_control_group(tmp_path):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    properties = post_stop_body(j)
+    properties["properties"]["ControlGroup"] = stop_intent_body(j)["control_group"]
+
+    j.append("POST_STOP_PROPERTIES", properties)
+    head, entries = j.verify()
+    assert head.sequence == 5
+    assert entries[-1].body["properties"]["ControlGroup"] == (
+        "/system.slice/system-frontiertest.slice/"
+        f"frontier-run@{j.run_id}.service"
+    )
+
+
+def test_wal_post_stop_properties_must_match_exact_stop_intent_control_group(tmp_path):
+    j = journal(tmp_path)
+    append_stop_prefix(j)
+    j.append("STOP_JOB_DONE", stop_job_body(j))
+    properties = post_stop_body(j)
+    properties["properties"]["ControlGroup"] = (
+        "/system.slice/system-other.slice/"
+        f"frontier-run@{j.run_id}.service"
+    )
+
+    with pytest.raises(
+        JournalIntegrityError,
+        match="POST_STOP_PROPERTIES does not match the anchored Stop job/STOP_INTENT",
+    ):
+        j.append("POST_STOP_PROPERTIES", properties)
+
+
+@pytest.mark.parametrize(
+    "invalid_parent_path",
+    [
+        "/system.slice",
+        "/tmp/system-frontiertest.slice",
+        "/system.slice/system-frontiertest.slice/../escape.slice",
+    ],
+)
+def test_wal_rejects_non_delegated_or_noncanonical_stop_parent(
+    tmp_path, invalid_parent_path
+):
+    j = journal(tmp_path)
+    append_start_intent(j)
+    malformed = stop_intent_body(j)
+    malformed["parent_path"] = invalid_parent_path
+    malformed["control_group"] = (
+        f"{invalid_parent_path}/frontier-run@{j.run_id}.service"
+    )
+
+    with pytest.raises(JournalIntegrityError, match="STOP_INTENT"):
+        j.append("STOP_INTENT", malformed)
+
+    assert j.verify()[0].sequence == 2
+
+
+def test_wal_rejects_control_group_outside_exact_delegated_parent(tmp_path):
+    j = journal(tmp_path)
+    append_start_intent(j)
+    malformed = stop_intent_body(j)
+    malformed["control_group"] = (
+        f"{malformed['parent_path']}/nested/frontier-run@{j.run_id}.service"
+    )
+
+    with pytest.raises(JournalIntegrityError, match="STOP_INTENT"):
+        j.append("STOP_INTENT", malformed)
+
     assert j.verify()[0].sequence == 2
 
 

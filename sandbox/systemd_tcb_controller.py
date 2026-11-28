@@ -47,6 +47,37 @@ _RUN_ID_RE = re.compile(r"run-[0-9a-f]{24}", re.ASCII)
 _INVOCATION_ID_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
+_SYSTEMD_UNIT_IFACE = "org.freedesktop.systemd1.Unit"
+_SYSTEMD_SERVICE_IFACE = "org.freedesktop.systemd1.Service"
+_SYSTEMD_BOOL_POLICY_PROPERTIES = frozenset({
+    "Delegate", "SendSIGKILL", "NeedDaemonReload",
+})
+_SYSTEMD_INT_POLICY_PROPERTIES = frozenset({
+    "KillSignal", "FinalKillSignal", "TimeoutStopUSec", "TasksMax",
+    "MemoryMax", "RuntimeMaxUSec",
+})
+
+def _normalize_live_unit_policy_property(name: str, value: object) -> object:
+    """Validate D-Bus wire types; never coerce malformed policy observations."""
+    if name in _SYSTEMD_BOOL_POLICY_PROPERTIES:
+        if type(value) is not bool:
+            raise TcbBlocked(f"systemd property {name} is not a D-Bus boolean")
+        return value
+    if name in _SYSTEMD_INT_POLICY_PROPERTIES:
+        if type(value) is not int or value < 0:
+            raise TcbBlocked(f"systemd property {name} is not a non-negative D-Bus integer")
+        return value
+    if name == "DropInPaths":
+        if (
+            type(value) not in (list, tuple)
+            or any(type(item) is not str or not item for item in value)
+        ):
+            raise TcbBlocked("systemd property DropInPaths is not a canonical string array")
+        return list(value)
+    if type(value) is not str:
+        raise TcbBlocked(f"systemd property {name} is not a D-Bus string")
+    return value
+
 
 def _normalize_invocation_id(value: object) -> str | None:
     """Normalize systemd Unit.InvocationID (D-Bus ay) to canonical hex."""
@@ -100,7 +131,7 @@ class TcbRunHandle:
     leaf_fd: int
     leaf_path: Path
     root_path: Path
-    unit_policy: Mapping[str, str]
+    unit_policy: Mapping[str, Any]
     enrollment_record_path: Path
     resource_policy_verified: bool
     leaf_policy_verified: bool
@@ -126,6 +157,9 @@ class TcbRunHandle:
     post_active_state: str = ""
     post_sub_state: str = ""
     post_control_group: str = ""
+    initial_systemd_unit_policy_observed: Mapping[str, object] = field(default_factory=dict)
+    initial_systemd_unit_policy_error: str | None = None
+    pre_stop_cgroup_kill_diagnostic: Mapping[str, object] = field(default_factory=dict)
 
 
 class SystemdTcbController:
@@ -434,14 +468,35 @@ class SystemdTcbController:
         return result.stdout.strip()
 
     @staticmethod
+    def _read_self_cgroup_path() -> str:
+        rows = [
+            line.split(":", 2)[2]
+            for line in Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines()
+            if line.startswith("0::")
+        ]
+        if len(rows) != 1 or not rows[0].startswith("/"):
+            raise TcbBlocked("TCB cannot establish its own unified cgroup membership")
+        return rows[0]
+
+    @staticmethod
     def _validate_delegated_parent(value: str) -> str:
         if type(value) is not str or not value.startswith("/"):
             raise ValueError("delegated_parent must be an absolute cgroup path")
         path = PurePosixPath(value)
-        if path.as_posix() != value or any(part in {"", ".", ".."} for part in value.split("/")[1:]):
+        if (
+            path.as_posix() != value
+            or any(part in {".", ".."} for part in value.split("/"))
+        ):
             raise ValueError("delegated_parent must be canonical")
-        if path.parent != PurePosixPath("/system.slice") or not path.name.startswith("system-") or path.name.count("-") != 1 or not path.name.endswith(".slice"):
-            raise ValueError("delegated_parent must be a dedicated direct child system-<name>.slice")
+        if (
+            path.parent != PurePosixPath("/system.slice")
+            or not path.name.startswith("system-")
+            or path.name.count("-") != 1
+            or not path.name.endswith(".slice")
+        ):
+            raise ValueError(
+                "delegated_parent must be a dedicated direct child slice named system-<name>.slice under /system.slice"
+            )
         return value
 
     @staticmethod
@@ -449,7 +504,11 @@ class SystemdTcbController:
         if type(pid) is not int or pid <= 0:
             raise TcbBlocked("backend PID is malformed")
         try:
-            rows = [line.split(":", 2)[2] for line in Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii").splitlines() if line.startswith("0::")]
+            rows = [
+                line.split(":", 2)[2]
+                for line in Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii").splitlines()
+                if line.startswith("0::")
+            ]
         except OSError as exc:
             raise TcbBlocked("cannot read authenticated backend cgroup membership") from exc
         if len(rows) != 1:
@@ -465,15 +524,25 @@ class SystemdTcbController:
             parent_st = parent.lstat()
             procs_st = (parent / "cgroup.procs").lstat()
             if (
-                not stat.S_ISDIR(parent_st.st_mode) or stat.S_ISLNK(parent_st.st_mode)
-                or parent_st.st_uid != 0 or stat.S_IMODE(parent_st.st_mode) & 0o022
-                or not stat.S_ISREG(procs_st.st_mode) or stat.S_ISLNK(procs_st.st_mode)
-                or procs_st.st_uid != self.backend_uid or procs_st.st_gid != self.backend_gid
+                not stat.S_ISDIR(parent_st.st_mode)
+                or stat.S_ISLNK(parent_st.st_mode)
+                or parent_st.st_uid != 0
+                or stat.S_IMODE(parent_st.st_mode) & 0o022
+                or not stat.S_ISREG(procs_st.st_mode)
+                or stat.S_ISLNK(procs_st.st_mode)
+                or procs_st.st_uid != self.backend_uid
+                or procs_st.st_gid != self.backend_gid
                 or not (stat.S_IMODE(procs_st.st_mode) & stat.S_IWUSR)
                 or (stat.S_IMODE(procs_st.st_mode) & (stat.S_IWGRP | stat.S_IWOTH))
             ):
-                raise TcbBlocked("delegated parent must be root-owned with cgroup.procs writable only by backend")
-            fd = os.open(parent / "cgroup.procs", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0))
+                raise TcbBlocked(
+                    "delegated parent must be root-owned/non-writable while its cgroup.procs "
+                    "is writable only by the trusted backend identity"
+                )
+            fd = os.open(
+                parent / "cgroup.procs",
+                os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
             try:
                 if os.read(fd, 65536).strip():
                     raise TcbBlocked("delegated parent cgroup must not contain direct processes")
@@ -489,24 +558,20 @@ class SystemdTcbController:
         source = self._read_process_cgroup_path(pid)
         parent = PurePosixPath(self.delegated_parent)
         if source == parent or not source.is_relative_to(parent):
-            raise TcbBlocked("backend process is outside delegated slice; CLONE_INTO_CGROUP would cross an undelegated ancestor")
-
-    @staticmethod
-    def _read_self_cgroup_path() -> str:
-        rows = [
-            line.split(":", 2)[2]
-            for line in Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines()
-            if line.startswith("0::")
-        ]
-        if len(rows) != 1 or not rows[0].startswith("/"):
-            raise TcbBlocked("TCB cannot establish its own unified cgroup membership")
-        return rows[0]
+            raise TcbBlocked(
+                "backend process is outside the configured delegated slice; "
+                "CLONE_INTO_CGROUP would cross an undelegated common ancestor"
+            )
 
     @property
     def tcb_authority_present(self) -> bool:
         if os.getuid() != self.tcb_uid or os.getgid() != self.tcb_gid:
             return False
-        if self._self_cgroup_path == self.delegated_parent or self._self_cgroup_path.startswith(self.delegated_parent.rstrip("/") + "/"):
+        delegated_parent = getattr(self, "delegated_parent", "/system.slice/system-frontierruntime.slice")
+        if (
+            self._self_cgroup_path == delegated_parent
+            or self._self_cgroup_path.startswith(delegated_parent.rstrip("/") + "/")
+        ):
             return False
         if any(
             self._self_cgroup_path == handle.identity.control_group
@@ -528,20 +593,28 @@ class SystemdTcbController:
         """Return the exact TCB-controlled policy fields the backend must bind."""
         return {
             "systemd_unit_policy": {
-                "Type": "oneshot",
-                "RemainAfterExit": "yes",
+                "Type": "exec",
+                "ExitType": "cgroup",
                 "Restart": "no",
                 "User": "frontier-backend",
-                "Slice": PurePosixPath(self.delegated_parent).name,
+                "Slice": PurePosixPath(
+                    getattr(self, "delegated_parent", "/system.slice/system-frontierruntime.slice")
+                ).name,
                 "Group": "frontier-backend",
-                "Delegate": "yes",
+                "Delegate": True,
                 "DelegateSubgroup": "init",
                 "KillMode": "control-group",
-                "TimeoutStopUSec": "5s",
-                "TasksMax": str(self.limits.tasks_max),
-                "MemoryMax": str(self.limits.memory_max_bytes),
-                "RuntimeMaxUSec": "2min",
+                "KillSignal": 15,
+                "FinalKillSignal": 9,
+                "SendSIGKILL": True,
+                "TimeoutStopUSec": 5_000_000,
+                "TimeoutStopFailureMode": "terminate",
+                "TasksMax": self.limits.tasks_max,
+                "MemoryMax": self.limits.memory_max_bytes,
+                "RuntimeMaxUSec": 120_000_000,
                 "OOMPolicy": "kill",
+                "DropInPaths": [],
+                "NeedDaemonReload": False,
             },
             "tcb_execution": {
                 "worker_uid": self.worker_uid,
@@ -984,7 +1057,211 @@ class SystemdTcbController:
             offset += len(chunk)
         return b"".join(chunks)
 
+    @staticmethod
+    def _read_leaf_cgroup_diagnostic(
+        handle: TcbRunHandle,
+        *,
+        proc_root: Path = Path("/proc"),
+    ) -> dict[str, object]:
+        """Collect best-effort diagnostic evidence from the pinned delegated leaf.
+
+        Individual cgroup control files are read independently because not every
+        controller file is necessarily exposed in DelegateSubgroup=init. Missing
+        pids.current must not discard an otherwise readable cgroup.procs list.
+        This snapshot is diagnostic only and never participates in cleanup proof.
+        """
+        result: dict[str, object] = {
+            "meaning": "DIAGNOSTIC_ONLY_NOT_CLEANUP_EVIDENCE",
+            "leaf_dev": None,
+            "leaf_ino": None,
+            "populated": None,
+            "pids_current": None,
+            "direct_pids": None,
+            "direct_pid_count": None,
+            "processes": [],
+            "file_errors": {},
+        }
+        try:
+            leaf_st = os.fstat(handle.leaf_fd)
+            result["leaf_dev"] = leaf_st.st_dev
+            result["leaf_ino"] = leaf_st.st_ino
+        except Exception as exc:
+            result["snapshot_error"] = f"{type(exc).__name__}: {str(exc)[:240]}"
+            return result
+
+        kill_probe: dict[str, object] = {
+            "authority": "TCB_PROCESS_OPEN_TEST_ONLY_NO_WRITE",
+            "write_performed": False,
+            "present": False,
+            "write_open": "NOT_ATTEMPTED",
+        }
+        kill_fd = -1
+        try:
+            kill_st = os.stat(
+                "cgroup.kill", dir_fd=handle.leaf_fd, follow_symlinks=False
+            )
+            kill_probe.update({
+                "present": True,
+                "uid": kill_st.st_uid,
+                "gid": kill_st.st_gid,
+                "mode": oct(stat.S_IMODE(kill_st.st_mode)),
+                "dev": kill_st.st_dev,
+                "ino": kill_st.st_ino,
+                "regular": stat.S_ISREG(kill_st.st_mode),
+            })
+            if not stat.S_ISREG(kill_st.st_mode):
+                kill_probe["write_open"] = "DENIED_NOT_REGULAR"
+            else:
+                kill_fd = os.open(
+                    "cgroup.kill",
+                    os.O_WRONLY
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=handle.leaf_fd,
+                )
+                opened_st = os.fstat(kill_fd)
+                kill_probe["write_open"] = (
+                    "ALLOWED_NO_WRITE"
+                    if (opened_st.st_dev, opened_st.st_ino)
+                    == (kill_st.st_dev, kill_st.st_ino)
+                    and stat.S_ISREG(opened_st.st_mode)
+                    else "DENIED_IDENTITY_MISMATCH"
+                )
+        except OSError as exc:
+            kill_probe["write_open"] = "DENIED"
+            kill_probe["errno"] = exc.errno
+            kill_probe["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        finally:
+            if kill_fd >= 0:
+                try:
+                    os.close(kill_fd)
+                except OSError as exc:
+                    kill_probe["close_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+        result["cgroup_kill_control"] = kill_probe
+
+        reads: dict[str, bytes] = {}
+        file_errors: dict[str, str] = {}
+        for name in ("cgroup.events", "cgroup.procs", "pids.current"):
+            fd = -1
+            try:
+                fd = os.open(
+                    name,
+                    os.O_RDONLY
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=handle.leaf_fd,
+                )
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(
+                        getattr(os, "EINVAL", 22),
+                        f"{name} is not a regular cgroup control file",
+                    )
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > 65536:
+                        raise OSError(
+                            getattr(os, "EOVERFLOW", 75),
+                            f"{name} exceeded diagnostic size bound",
+                        )
+                    chunks.append(chunk)
+                reads[name] = b"".join(chunks)
+            except Exception as exc:
+                file_errors[name] = f"{type(exc).__name__}: {str(exc)[:160]}"
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError as exc:
+                        file_errors[f"{name}:close"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+
+        events = reads.get("cgroup.events")
+        if events is not None:
+            try:
+                parsed_events: dict[str, int] = {}
+                for line in events.decode("ascii", "strict").splitlines():
+                    fields = line.split()
+                    if (
+                        len(fields) != 2
+                        or not fields[1].isdecimal()
+                        or fields[0] in parsed_events
+                    ):
+                        raise ValueError("malformed delegated-leaf cgroup.events")
+                    parsed_events[fields[0]] = int(fields[1], 10)
+                if "populated" not in parsed_events:
+                    raise ValueError("delegated-leaf cgroup.events omitted populated")
+                result["populated"] = parsed_events["populated"]
+            except Exception as exc:
+                file_errors["cgroup.events:parse"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+        pids_current = reads.get("pids.current")
+        if pids_current is not None:
+            try:
+                pids_text = pids_current.decode("ascii", "strict").strip()
+                if not pids_text.isdecimal():
+                    raise ValueError("malformed delegated-leaf pids.current")
+                result["pids_current"] = int(pids_text, 10)
+            except Exception as exc:
+                file_errors["pids.current:parse"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+        procs = reads.get("cgroup.procs")
+        direct_pids: list[int] | None = None
+        if procs is not None:
+            try:
+                parsed_pids: list[int] = []
+                for line in procs.decode("ascii", "strict").splitlines():
+                    if not line.isdecimal():
+                        raise ValueError("malformed delegated-leaf cgroup.procs")
+                    pid = int(line, 10)
+                    if pid <= 0 or pid in parsed_pids:
+                        raise ValueError("invalid or duplicate delegated-leaf PID")
+                    parsed_pids.append(pid)
+                direct_pids = parsed_pids
+                result["direct_pids"] = parsed_pids[:32]
+                result["direct_pid_count"] = len(parsed_pids)
+                result["direct_pid_list_truncated"] = len(parsed_pids) > 32
+            except Exception as exc:
+                file_errors["cgroup.procs:parse"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+        processes: list[dict[str, object]] = []
+        if direct_pids is not None:
+            for pid in direct_pids[:32]:
+                item: dict[str, object] = {"pid": pid}
+                try:
+                    fd = os.open(
+                        proc_root / str(pid) / "stat",
+                        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+                    )
+                    try:
+                        raw = os.read(fd, 4096).decode("ascii", "strict")
+                    finally:
+                        os.close(fd)
+                    close = raw.rfind(")")
+                    if close < 0:
+                        raise ValueError("malformed proc stat record")
+                    fields = raw[close + 2:].split()
+                    if len(fields) <= 19:
+                        raise ValueError("short proc stat record")
+                    item.update({
+                        "state": fields[0],
+                        "ppid": int(fields[1], 10),
+                        "start_time": fields[19],
+                    })
+                except Exception as exc:
+                    item["proc_stat_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+                processes.append(item)
+        result["processes"] = processes
+        result["file_errors"] = file_errors
+        result["snapshot_complete"] = not file_errors
+        return result
+
     def _read_cgroup_proof_snapshot(self, handle: TcbRunHandle) -> dict[str, object]:
+        leaf_diagnostic = self._read_leaf_cgroup_diagnostic(handle)
         root_st = os.fstat(handle.root_pin.fd)
         parent_st = os.fstat(handle.parent_pin.fd)
         identity_ok = (
@@ -999,6 +1276,7 @@ class SystemdTcbController:
                 "pids_current": None, "root_dev": root_st.st_dev,
                 "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
                 "parent_ino": parent_st.st_ino,
+                "leaf_diagnostic": leaf_diagnostic,
             }
         try:
             reads = {
@@ -1038,11 +1316,16 @@ class SystemdTcbController:
                 state = "populated"
             else:
                 state = "unknown"
+            pre_stop_kill = getattr(handle, "pre_stop_cgroup_kill_diagnostic", {})
+            if not isinstance(pre_stop_kill, Mapping):
+                pre_stop_kill = {}
             return {
                 "state": state, "populated": populated, "procs_empty": procs_empty,
                 "pids_current": pids_current, "oom_kill_count": oom_kill_count,
                 "root_dev": root_st.st_dev, "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
                 "parent_ino": parent_st.st_ino,
+                "leaf_diagnostic": leaf_diagnostic,
+                "pre_stop_cgroup_kill_control": dict(pre_stop_kill),
             }
         except OSError as exc:
             # EBADF is a local descriptor-lifetime error, not kernel proof
@@ -1065,6 +1348,7 @@ class SystemdTcbController:
                 "pids_current": None, "root_dev": root_st.st_dev,
                 "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
                 "parent_ino": parent_st.st_ino,
+                "leaf_diagnostic": leaf_diagnostic,
             }
 
     @staticmethod
@@ -1407,14 +1691,24 @@ class SystemdTcbController:
             if root_type != "domain":
                 raise TcbBlocked(f"systemd unit root is not a domain cgroup: {root_type!r}")
 
-            observed_properties = {
-                name: self._show(unit, name, check=False)
-                for name in unit_policy
-            }
-            resource_policy_verified = all(
-                observed_properties[name] == expected
-                for name, expected in unit_policy.items()
-            )
+            initial_policy_error = None
+            try:
+                observed_properties = self._read_unit_policy_from_pin(
+                    unit_pin,
+                    unit_policy,
+                    expected_invocation_id=invocation_id,
+                    expected_control_group=control_group,
+                )
+                resource_policy_verified = observed_properties == dict(unit_policy)
+            except Exception as policy_exc:
+                # Keep the signed identity-bearing UnitRef so the backend can
+                # request fail-closed finalization even when initial readback
+                # fails. Never discard the active run based on a name-only lookup.
+                observed_properties = {}
+                resource_policy_verified = False
+                initial_policy_error = (
+                    f"{type(policy_exc).__name__}: {str(policy_exc)[:256]}"
+                )
 
             root_st = os.fstat(root_pin.fd)
             parent_st = os.fstat(parent_pin.fd)
@@ -1476,6 +1770,8 @@ class SystemdTcbController:
                 operation_capability_hashes=dict(operation_capability_hashes),
                 systemd_job_result="done",
                 systemd_pin=unit_pin,
+                initial_systemd_unit_policy_observed=dict(observed_properties),
+                initial_systemd_unit_policy_error=initial_policy_error,
             )
             # Register the exact signed identity before any further fallible
             # admission checks. A failure below can then use the anchored Stop
@@ -1558,19 +1854,8 @@ class SystemdTcbController:
     ) -> tuple[StopRecoveryJournal, tuple[object, ...]]:
         """Revalidate durable start attribution before reusing an in-memory handle."""
         identity = handle.identity
-        start_intent_sha256 = getattr(handle, "start_intent_sha256", None)
-        controller_nonce = getattr(handle, "controller_nonce", None)
-        if (
-            type(start_intent_sha256) is not str
-            or _SHA256_RE.fullmatch(start_intent_sha256) is None
-            or type(controller_nonce) is not str
-            or _SHA256_RE.fullmatch(controller_nonce) is None
-        ):
-            raise TcbBlocked(
-                "in-memory pending handle lacks a valid durable start-intent digest/nonce"
-            )
         _intent_record, start_body = self._verify_start_intent_for_identity(
-            identity, start_intent_sha256, controller_nonce
+            identity, handle.start_intent_sha256, handle.controller_nonce
         )
         journal = self._stop_journal(identity.run_id)
         _head, entries = journal.verify()
@@ -1977,13 +2262,27 @@ class SystemdTcbController:
                     )
 
                 unit_policy = policy_manifest.get("systemd_unit_policy")
-                if not isinstance(unit_policy, Mapping):
+                if (
+                    not isinstance(unit_policy, Mapping)
+                    or any(type(name) is not str for name in unit_policy)
+                ):
                     raise TcbBlocked("persisted policy omitted systemd unit properties")
-                unit_policy = {str(k): str(v) for k, v in unit_policy.items()}
-                systemd_policy_ok = all(
-                    self._show(unit_name, name, check=False) == expected
-                    for name, expected in unit_policy.items()
-                )
+                unit_policy = dict(unit_policy)
+                recovery_policy_error = None
+                try:
+                    recovery_observed_policy = self._read_unit_policy_from_pin(
+                        unit_pin,
+                        unit_policy,
+                        expected_invocation_id=identity.invocation_id,
+                        expected_control_group=identity.control_group,
+                    )
+                    systemd_policy_ok = recovery_observed_policy == unit_policy
+                except Exception as policy_exc:
+                    recovery_observed_policy = {}
+                    systemd_policy_ok = False
+                    recovery_policy_error = (
+                        f"{type(policy_exc).__name__}: {str(policy_exc)[:256]}"
+                    )
                 handle = TcbRunHandle(
                     identity=identity,
                     enrollment_signature=signature,
@@ -2005,6 +2304,8 @@ class SystemdTcbController:
                         self._read_start_intent_record(run_id)[0]["operation_capability_hashes"]
                     ),
                     systemd_pin=unit_pin,
+                    initial_systemd_unit_policy_observed=dict(recovery_observed_policy),
+                    initial_systemd_unit_policy_error=recovery_policy_error,
                 )
                 self._pin_cgroup_proof_files(handle)
                 handle.closure_premise_verified = self._verify_worker_dac_containment(
@@ -2112,6 +2413,75 @@ class SystemdTcbController:
                                 break
         return recovered
 
+    def _read_unit_policy_from_pin(
+        self,
+        pin: object,
+        expected_policy: Mapping[str, Any],
+        *,
+        expected_invocation_id: str,
+        expected_control_group: str,
+    ) -> dict[str, object]:
+        """Read effective policy and enrolled identity from the same held Unit.Ref."""
+        reader = getattr(pin, "read_properties", None)
+        if (
+            pin is None
+            or getattr(pin, "_closed", None) is not False
+            or not callable(reader)
+        ):
+            raise TcbBlocked("live pinned systemd Unit.Ref is unavailable for policy verification")
+        if (
+            type(expected_invocation_id) is not str
+            or _INVOCATION_ID_RE.fullmatch(expected_invocation_id) is None
+            or expected_invocation_id == "0" * 32
+            or type(expected_control_group) is not str
+            or not expected_control_group.startswith("/")
+        ):
+            raise TcbBlocked("expected pinned Unit.Ref invocation identity is malformed")
+
+        names = tuple(expected_policy) + ("InvocationID", "ControlGroup")
+        interfaces = {
+            name: (
+                _SYSTEMD_UNIT_IFACE
+                if name in {"DropInPaths", "NeedDaemonReload", "InvocationID"}
+                else _SYSTEMD_SERVICE_IFACE
+            )
+            for name in names
+        }
+        raw = reader(names, interfaces=interfaces)
+        if not isinstance(raw, Mapping) or set(raw) != set(names):
+            raise TcbBlocked("pinned D-Bus policy read omitted or added systemd properties")
+
+        observed_invocation_id = _normalize_invocation_id(raw["InvocationID"])
+        observed_control_group = raw["ControlGroup"]
+        if (
+            observed_invocation_id != expected_invocation_id
+            or type(observed_control_group) is not str
+            or observed_control_group != expected_control_group
+        ):
+            raise TcbBlocked(
+                "pinned Unit.Ref invocation identity mismatch: "
+                f"InvocationID expected={expected_invocation_id!r} "
+                f"observed={observed_invocation_id!r}; "
+                f"ControlGroup expected={expected_control_group!r} "
+                f"observed={observed_control_group!r}"
+            )
+
+        return {
+            name: _normalize_live_unit_policy_property(name, raw[name])
+            for name in expected_policy
+        }
+
+    def _read_pinned_unit_policy(
+        self, handle: TcbRunHandle, expected_policy: Mapping[str, Any]
+    ) -> dict[str, object]:
+        """Read effective policy and identity from the exact enrolled Unit.Ref."""
+        return self._read_unit_policy_from_pin(
+            getattr(handle, "systemd_pin", None),
+            expected_policy,
+            expected_invocation_id=handle.identity.invocation_id,
+            expected_control_group=handle.identity.control_group,
+        )
+
     def verify_prelaunch_policy(self, handle: TcbRunHandle) -> Mapping[str, Any]:
         """Revalidate signed systemd policy and unit-root cgroup limits.
 
@@ -2122,6 +2492,7 @@ class SystemdTcbController:
         """
         if self._runs.get(handle.identity.run_id) is not handle:
             raise TcbBlocked("run handle is not owned by this TCB process")
+        self._assert_backend_cgroup_placement(handle.identity.backend_pid)
         if not handle.root_pin.matches_current_path():
             raise TcbBlocked("unit cgroup root changed before policy verification")
 
@@ -2133,14 +2504,19 @@ class SystemdTcbController:
         expected_unit_policy = handle.unit_policy
         if not isinstance(expected_unit_policy, Mapping) or not expected_unit_policy:
             raise TcbBlocked("enrolled run omitted the signed systemd unit policy")
-        observed_unit_policy = {
-            name: self._show(handle.identity.unit_name, name, check=False)
-            for name in expected_unit_policy
-        }
-        unit_policy_verified = all(
-            observed_unit_policy[name] == expected
-            for name, expected in expected_unit_policy.items()
-        )
+        unit_policy_error = None
+        try:
+            observed_unit_policy = self._read_pinned_unit_policy(
+                handle, expected_unit_policy
+            )
+        except Exception as exc:
+            # Missing/closed UnitPin, D-Bus owner changes, missing properties,
+            # or wrong wire types all fail closed and remain visible in evidence.
+            observed_unit_policy = {}
+            unit_policy_error = f"{type(exc).__name__}: {str(exc)[:256]}"
+            unit_policy_verified = False
+        else:
+            unit_policy_verified = observed_unit_policy == dict(expected_unit_policy)
 
         controls = handle.policy_manifest.get("cgroup_controllers")
         if not isinstance(controls, Mapping):
@@ -2211,6 +2587,13 @@ class SystemdTcbController:
             "authority": "systemd-unit-cgroup-root",
             "expected_unit_policy": dict(expected_unit_policy),
             "observed_unit_policy": observed_unit_policy,
+            "unit_policy_error": unit_policy_error,
+            "initial_unit_policy_observed": dict(
+                getattr(handle, "initial_systemd_unit_policy_observed", {})
+            ),
+            "initial_unit_policy_error": getattr(
+                handle, "initial_systemd_unit_policy_error", None
+            ),
             "expected": {
                 "memory.max_at_most": requested["memory.max"],
                 "pids.max_at_most": requested["pids.max"],
@@ -2298,6 +2681,10 @@ class SystemdTcbController:
             )
             handle.systemd_pin = pin
             return pin
+
+        handle.pre_stop_cgroup_kill_diagnostic = dict(
+            self._read_leaf_cgroup_diagnostic(handle).get("cgroup_kill_control", {})
+        )
 
         coordinator = StopRecoveryCoordinator(
             identity=identity,

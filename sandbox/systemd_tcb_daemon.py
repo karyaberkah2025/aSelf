@@ -226,6 +226,16 @@ class SystemdTcbDaemon:
         if type(anchor_socket) is not str or not anchor_socket.startswith("/"):
             raise ValueError("wal_anchor_socket must be configured as an absolute root-broker socket path")
         self.wal_anchor = SocketMonotonicAnchor(anchor_socket)
+        delegated_parent = config.get("delegated_parent")
+        if (
+            type(delegated_parent) is not str
+            or delegated_parent == "/system.slice"
+            or not delegated_parent.startswith("/system.slice/")
+            or not delegated_parent.endswith(".slice")
+        ):
+            raise ValueError(
+                "TCB delegated_parent must name a dedicated slice below /system.slice"
+            )
         self.controller = SystemdTcbController(
             tcb_uid=tcb_uid,
             tcb_gid=tcb_gid,
@@ -240,7 +250,7 @@ class SystemdTcbDaemon:
             launcher_path=config["launcher_path"],
             launcher_sha256=config["launcher_sha256"],
             cgroup_root=config.get("cgroup_root", "/sys/fs/cgroup"),
-            delegated_parent=config.get("delegated_parent", "/system.slice/system-frontierruntime.slice"),
+            delegated_parent=delegated_parent,
             systemd_run=config.get("systemd_run", "/usr/bin/systemd-run"),
             systemctl=config.get("systemctl", "/usr/bin/systemctl"),
             wal_anchor=self.wal_anchor,

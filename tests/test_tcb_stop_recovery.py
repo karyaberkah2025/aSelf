@@ -36,7 +36,7 @@ class FakeUnitPin:
         self.closed = False
         self.before = {
             "InvocationID": "b" * 32,
-            "ControlGroup": "/system.slice/frontier-run@run-" + "a" * 24 + ".service",
+            "ControlGroup": "/system.slice/system-frontiertest.slice/frontier-run@run-" + "a" * 24 + ".service",
             "ActiveState": "active",
             "SubState": "running",
             "Restart": "no",
@@ -53,6 +53,7 @@ class FakeUnitPin:
             "Result": "signal",
         }
         self.read_count = 0
+        self.close_calls = 0
         self.interfaces_seen = []
 
     def read_properties(self, _names, interfaces=None):
@@ -73,6 +74,7 @@ class FakeUnitPin:
         return self.stop_result
 
     def close(self):
+        self.close_calls += 1
         self.closed = True
 
 
@@ -81,10 +83,10 @@ def make_identity():
         run_id="run-" + "a" * 24,
         unit_name="frontier-run@run-" + "a" * 24 + ".service",
         invocation_id="b" * 32,
-        control_group="/system.slice/frontier-run@run-" + "a" * 24 + ".service",
+        control_group="/system.slice/system-frontiertest.slice/frontier-run@run-" + "a" * 24 + ".service",
         cgroup_dev=11,
         cgroup_ino=22,
-        delegated_parent="/system.slice",
+        delegated_parent="/system.slice/system-frontiertest.slice",
         parent_dev=33,
         parent_ino=44,
         policy_digest="c" * 64,
@@ -246,6 +248,48 @@ def test_empty_invocation_id_is_accepted_only_with_anchored_cleanup(tmp_path):
     assert coordinator.execute().mode == "DIRECT"
 
 
+
+def test_post_stop_property_failure_reports_exact_field_and_pinned_cgroup_snapshot(tmp_path):
+    post = {
+        "InvocationID": "",
+        "ControlGroup": "",
+        "ActiveState": "inactive",
+        "SubState": "running",
+        "Restart": "no",
+        "NRestarts": "0",
+        "Result": "signal",
+    }
+    snapshot = {
+        "state": "populated",
+        "populated": 1,
+        "procs_empty": False,
+        "pids_current": 1,
+        "oom_kill_count": 0,
+        "root_dev": 11,
+        "root_ino": 22,
+        "parent_dev": 33,
+        "parent_ino": 44,
+    }
+    _identity, journal, pin, coordinator = setup(
+        tmp_path, pin=FakeUnitPin(post=post), cgroup=snapshot
+    )
+
+    with pytest.raises(StopRecoveryBlocked) as blocked:
+        coordinator.execute()
+
+    message = str(blocked.value)
+    assert '"failed_fields":["SubState"]' in message
+    assert '"populated":1' in message
+    assert '"procs_empty":false' in message
+    assert "DIAGNOSTIC_ONLY_NOT_CLEANUP_EVIDENCE" in message
+    assert pin.closed is False
+    events = [entry.event for entry in journal.verify()[1]]
+    assert "STOP_JOB_DONE" in events
+    assert "POST_STOP_PROPERTIES" not in events
+    assert "CLEANUP_VERIFIED" not in events
+    pin.close()
+
+
 def test_populated_cgroup_after_stop_remains_blocked(tmp_path):
     snapshot = {
         "state": "populated",
@@ -296,10 +340,48 @@ def test_non_done_systemd_result_never_creates_cleanup(tmp_path):
     assert "CLEANUP_VERIFIED" not in events
 
 
+def test_saved_stop_refuses_same_name_replacement_invocation(tmp_path):
+    _identity, journal, _pin, coordinator = setup(tmp_path)
+    coordinator.execute()
+    replacement = FakeUnitPin()
+    replacement.before["InvocationID"] = "c" * 32
+    replacement.before["ControlGroup"] = "/system.slice/frontier-run@replacement.service"
+    _identity, _journal, _pin, retry = setup_existing(tmp_path, journal, replacement)
+    before_head = journal.verify()[0]
+
+    with pytest.raises(
+        StopRecoveryBlocked,
+        match="recovered pinned InvocationID/ControlGroup mismatch",
+    ) as blocked:
+        retry.execute()
+
+    assert blocked.value.unit_pin is replacement
+    assert replacement.last_job_path is None
+    assert replacement.closed is False
+    assert journal.verify()[0] == before_head
+    replacement.close()
+
+
+def test_saved_stop_blocks_unknown_unit_load_observation(tmp_path):
+    _identity, journal, _pin, coordinator = setup(tmp_path)
+    coordinator.execute()
+    retry_pin = FakeUnitPin()
+    _identity, _journal, _pin, retry = setup_existing(
+        tmp_path, journal, retry_pin, loaded=None
+    )
+
+    with pytest.raises(StopRecoveryBlocked, match="non-boolean result"):
+        retry.execute()
+
+    assert retry_pin.last_job_path is None
+    assert retry_pin.closed is False
+    retry_pin.close()
+
+
 def test_timeout_can_be_retried_without_losing_prior_wal(tmp_path):
     pin = FakeUnitPin(error=TimeoutError("reply lost"))
     _identity, journal, _pin, coordinator = setup(tmp_path, pin=pin)
-    with pytest.raises(StopRecoveryBlocked):
+    with pytest.raises(StopRecoveryBlocked, match="TimeoutError"):
         coordinator.execute()
     assert pin.closed is False
     assert journal.verify()[1][-1].event == "STOP_JOB_FAILED"
@@ -316,7 +398,7 @@ def test_timeout_can_be_retried_without_losing_prior_wal(tmp_path):
     assert result.mode == "DIRECT"
 
 
-def setup_existing(tmp_path, journal, pin):
+def setup_existing(tmp_path, journal, pin, *, loaded=True):
     identity = make_identity()
     start_body = dict(journal.run_start_intent().body)
     snapshot = {
@@ -336,7 +418,7 @@ def setup_existing(tmp_path, journal, pin):
         unit_pin_factory=lambda *_args, **_kwargs: pin,
         cgroup_reader=lambda: snapshot,
         path_reader=lambda: "same",
-        unit_is_loaded=lambda _unit: True,
+        unit_is_loaded=lambda _unit: loaded,
         pre_stop_provenance={
             "run_start_intent": start_body,
             "start_intent_sha256": "f" * 64,
@@ -472,3 +554,61 @@ def test_blocked_stop_returns_the_live_unit_pin_to_its_controller(tmp_path):
     assert captured.value.unit_pin is pin
     assert pin.closed is False
     pin.close()
+
+
+
+def _dead_gc_snapshot():
+    return {
+        "state": "dead",
+        "populated": None,
+        "procs_empty": None,
+        "pids_current": None,
+        "oom_kill_count": 0,
+        "root_dev": 11,
+        "root_ino": 22,
+        "parent_dev": 33,
+        "parent_ino": 44,
+    }
+
+
+def test_live_unit_pin_is_closed_once_before_confirmed_unit_gc(tmp_path):
+    pin = FakeUnitPin()
+    _identity, journal, _pin, coordinator = setup(
+        tmp_path,
+        pin=pin,
+        cgroup=_dead_gc_snapshot(),
+        path_state="absent",
+        loaded=True,
+    )
+
+    result = coordinator.execute()
+
+    assert result.mode == "VERIFIED_GC"
+    assert result.pre_stop_n_restarts is None
+    assert result.unit_pin is None
+    assert result.cgroup_snapshot["oom_kill_count"] is None
+    assert pin.closed is True
+    assert pin.close_calls == 1
+    events = [entry.event for entry in journal.verify()[1]]
+    assert events[-2:] == ["CLEANUP_VERIFIED", "UNIT_GC_VERIFIED"]
+
+
+def test_live_unit_pin_is_closed_once_when_fresh_unit_gc_check_is_negative(tmp_path):
+    pin = FakeUnitPin()
+    _identity, journal, _pin, coordinator = setup(
+        tmp_path,
+        pin=pin,
+        cgroup=_dead_gc_snapshot(),
+        path_state="absent",
+        loaded=False,
+    )
+
+    with pytest.raises(StopRecoveryBlocked, match="Unit was not proven garbage-collected"):
+        coordinator.execute()
+
+    assert pin.closed is True
+    assert pin.close_calls == 1
+    events = [entry.event for entry in journal.verify()[1]]
+    assert events[-1] == "POST_STOP_PROPERTIES"
+    assert "CLEANUP_VERIFIED" not in events
+    assert "UNIT_GC_VERIFIED" not in events

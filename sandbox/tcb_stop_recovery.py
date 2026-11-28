@@ -1,6 +1,7 @@
 """Adversarially conservative StopUnit execution and recovery coordinator."""
 from __future__ import annotations
 
+import json
 import re
 import time
 from dataclasses import dataclass
@@ -60,7 +61,7 @@ class StopRecoveryResult:
     cgroup_snapshot: Mapping[str, object]
     wal_sequence: int
     wal_digest: str
-    pre_stop_n_restarts: int
+    pre_stop_n_restarts: int | None
     unit_pin: object | None
 
 
@@ -227,20 +228,110 @@ class StopRecoveryCoordinator:
         }
 
     @staticmethod
+    def _post_properties_diagnostics(
+        identity: object, properties: Mapping[str, object], n_restarts: int
+    ) -> dict[str, object]:
+        checks = {
+            "InvocationID": properties.get("InvocationID")
+            in (identity.invocation_id, ""),
+            "ControlGroup": properties.get("ControlGroup")
+            in (identity.control_group, ""),
+            "ActiveState": properties.get("ActiveState") == "inactive",
+            "SubState": properties.get("SubState") == "dead",
+            "Restart": properties.get("Restart") == "no",
+            "NRestarts": (
+                StopRecoveryCoordinator._restart_count(properties.get("NRestarts"))
+                == n_restarts
+            ),
+            "Result": (
+                type(properties.get("Result")) is str
+                and bool(properties.get("Result"))
+            ),
+        }
+        observed = {
+            name: (
+                properties.get(name)
+                if properties.get(name) is None
+                or type(properties.get(name)) in (str, int, bool)
+                else repr(properties.get(name))[:160]
+            )
+            for name in StopRecoveryCoordinator._PROPERTY_NAMES
+        }
+        return {
+            "stable": all(checks.values()),
+            "failed_fields": [name for name, passed in checks.items() if not passed],
+            "observed_properties": observed,
+            "expected": {
+                "InvocationID": [identity.invocation_id, ""],
+                "ControlGroup": [identity.control_group, ""],
+                "ActiveState": "inactive",
+                "SubState": "dead",
+                "Restart": "no",
+                "NRestarts": n_restarts,
+                "Result": "non-empty string",
+            },
+        }
+
+    @staticmethod
     def _post_properties_are_stable(
         identity: object, properties: Mapping[str, object], n_restarts: int
     ) -> bool:
-        invocation = properties.get("InvocationID")
-        control_group = properties.get("ControlGroup")
-        return all((
-            invocation in (identity.invocation_id, ""),
-            control_group in (identity.control_group, ""),
-            properties.get("ActiveState") == "inactive",
-            properties.get("SubState") == "dead",
-            properties.get("Restart") == "no",
-            StopRecoveryCoordinator._restart_count(properties.get("NRestarts")) == n_restarts,
-            type(properties.get("Result")) is str and bool(properties.get("Result")),
-        ))
+        return bool(
+            StopRecoveryCoordinator._post_properties_diagnostics(
+                identity, properties, n_restarts
+            )["stable"]
+        )
+
+    def _post_stop_failure_diagnostic(
+        self,
+        pin: object,
+        properties: Mapping[str, object],
+        n_restarts: int,
+        *,
+        stored_properties: Mapping[str, object] | None = None,
+    ) -> str:
+        diagnostic = self._post_properties_diagnostics(
+            self.identity, properties, n_restarts
+        )
+        if stored_properties is not None:
+            diagnostic["stored_mismatch_fields"] = [
+                name for name in self._PROPERTY_NAMES
+                if stored_properties.get(name) != properties.get(name)
+            ]
+
+        snapshot: Mapping[str, object] = {}
+        try:
+            snapshot = dict(self.cgroup_reader())
+        except Exception as exc:
+            diagnostic["cgroup_snapshot_error"] = (
+                f"{type(exc).__name__}: {str(exc)[:160]}"
+            )
+        else:
+            diagnostic["pinned_cgroup_snapshot"] = {
+                name: snapshot.get(name)
+                for name in (
+                    "state", "populated", "procs_empty", "pids_current",
+                    "root_dev", "root_ino", "parent_dev", "parent_ino",
+                    "oom_kill_count", "leaf_diagnostic",
+                    "pre_stop_cgroup_kill_control",
+                )
+            }
+        try:
+            diagnostic["pinned_path_state"] = self.path_reader()
+        except Exception as exc:
+            diagnostic["pinned_path_state_error"] = (
+                f"{type(exc).__name__}: {str(exc)[:160]}"
+            )
+        diagnostic["unit_ref"] = {
+            "systemd_owner": getattr(pin, "systemd_owner", None),
+            "unit_path": getattr(pin, "unit_path", None),
+            "job_path": getattr(pin, "last_job_path", None),
+            "job_removed": getattr(pin, "last_job_removed", None),
+        }
+        diagnostic["meaning"] = "DIAGNOSTIC_ONLY_NOT_CLEANUP_EVIDENCE"
+        return json.dumps(
+            diagnostic, sort_keys=True, separators=(",", ":"), default=repr
+        )[:4096]
 
     def _stored_stop_and_properties(
         self, entries: tuple[object, ...], n_restarts: int
@@ -268,9 +359,16 @@ class StopRecoveryCoordinator:
             or property_body.get("stable") is not True
             or property_body.get("pre_stop_n_restarts") != n_restarts
             or not isinstance(properties, Mapping)
-            or not self._post_properties_are_stable(self.identity, properties, n_restarts)
         ):
             raise StopRecoveryBlocked("anchored post-stop properties are incomplete or inconsistent")
+        diagnostics = self._post_properties_diagnostics(
+            self.identity, properties, n_restarts
+        )
+        if not diagnostics["stable"]:
+            raise StopRecoveryBlocked(
+                "anchored post-stop properties failed exact predicates: "
+                + json.dumps(diagnostics, sort_keys=True, separators=(",", ":"))
+            )
         return job_body, dict(properties)
 
     def _verify_wal_identity(self, entries: tuple[object, ...]) -> int:
@@ -475,10 +573,13 @@ class StopRecoveryCoordinator:
             ):
                 raise StopRecoveryBlocked("pre-stop pinned InvocationID/ControlGroup mismatch")
             if has_done and (
-                before.get("InvocationID") not in (self.identity.invocation_id, "")
-                or before.get("ControlGroup") not in (self.identity.control_group, "")
+                before.get("InvocationID") != self.identity.invocation_id
+                or before.get("ControlGroup") != self.identity.control_group
             ):
-                raise StopRecoveryBlocked("recovered pinned InvocationID/ControlGroup mismatch")
+                raise StopRecoveryBlocked(
+                    "recovered pinned InvocationID/ControlGroup mismatch",
+                    unit_pin=pin,
+                )
 
             head, entries = self.journal.verify()
             had_prior_stop_wal = any(
@@ -522,7 +623,8 @@ class StopRecoveryCoordinator:
                             "StopUnit failed and failure WAL could not be anchored"
                         ) from wal_exc
                     raise StopRecoveryBlocked(
-                        "StopUnit completion was not positively observed"
+                        "StopUnit completion was not positively observed "
+                        f"({type(exc).__name__}: {str(exc)[:256]})"
                     ) from exc
             else:
                 job_entries = [entry for entry in entries if entry.event == "STOP_JOB_DONE"]
@@ -534,17 +636,26 @@ class StopRecoveryCoordinator:
             # snapshot is a separate durable WAL event so a crash between
             # JobRemoved and property capture remains recoverable but BLOCKED.
             after = self._read_properties(pin)
-            stable = self._post_properties_are_stable(self.identity, after, n_restarts)
+            diagnostics = self._post_properties_diagnostics(
+                self.identity, after, n_restarts
+            )
+            stable = bool(diagnostics["stable"])
             if has_post_properties:
                 _stored_job, stored_after = self._stored_stop_and_properties(entries, n_restarts)
                 if stored_after != after or not stable:
                     raise StopRecoveryBlocked(
-                        "live post-stop properties differ from the anchored snapshot"
+                        "live post-stop properties differ from the anchored snapshot: "
+                        + self._post_stop_failure_diagnostic(
+                            pin, after, n_restarts, stored_properties=stored_after
+                        ),
+                        unit_pin=pin,
                     )
             else:
                 if not stable:
                     raise StopRecoveryBlocked(
-                        "post-stop unit identity/state/restart counters are incomplete"
+                        "post-stop unit identity/state/restart counters are incomplete: "
+                        + self._post_stop_failure_diagnostic(pin, after, n_restarts),
+                        unit_pin=pin,
                     )
                 head = self.journal.append(
                     "POST_STOP_PROPERTIES",
@@ -659,7 +770,7 @@ class StopRecoveryCoordinator:
                     snapshot["oom_kill_count"] = None
                     return StopRecoveryResult(
                         "VERIFIED_GC", "done", after, snapshot,
-                        head.sequence, head.digest, None,
+                        head.sequence, head.digest, None, None,
                     )
                 if self.clock() >= deadline:
                     raise StopRecoveryBlocked("cgroup termination/cleanup proof timed out")
@@ -670,7 +781,8 @@ class StopRecoveryCoordinator:
             # the same systemd object cannot be collected/replaced while the
             # run is quarantined. The controller owns final close semantics.
             raise StopRecoveryBlocked(
-                "WAL verification/anchor failed; run is quarantined",
+                "WAL verification/anchor failed "
+                f"({type(exc).__name__}: {str(exc)[:256]}); run is quarantined",
                 unit_pin=pin,
             ) from exc
         except Exception as exc:

@@ -4,15 +4,19 @@ After=systemd-user-sessions.service
 Documentation=man:systemd.service(5)
 
 [Service]
-Type=oneshot
+Type=exec
+# Keep the unit active while any process remains in its cgroup.
+# TCB still independently verifies the pinned subtree and worker PIDFD.
+ExitType=cgroup
 Slice=system-frontierruntime.slice
 User=frontier-backend
 Group=frontier-backend
-# The control command exits immediately but the service remains active/exited.
-# This keeps the Unit and cgroup root pinned while backend terminates only the
-# delegated init subtree; no keeper process is placed inside init.
-ExecStart=/usr/bin/true
-RemainAfterExit=yes
+# ExecStart is a cgroup-owning placeholder, not the enrolled worker.
+# MainPID must never be treated as worker identity. The TCB's worker identity
+# comes from the native clone3 enrollment and the signed run record.
+# Unit inactivity is administrative state only; finalization still requires
+# the pinned run-envelope subtree to be empty and its identity to match.
+ExecStart=/usr/bin/sleep infinity
 Restart=no
 
 # TCB owns the start/stop decision. This root-installed template fixes the
@@ -21,7 +25,11 @@ Restart=no
 Delegate=yes
 DelegateSubgroup=init
 KillMode=control-group
+KillSignal=SIGTERM
+FinalKillSignal=SIGKILL
+SendSIGKILL=yes
 TimeoutStopSec=5s
+TimeoutStopFailureMode=terminate
 TasksMax=16
 MemoryMax=268435456
 CPUQuota=100%

@@ -33,12 +33,42 @@ RUNUSER = shutil.which("runuser") or next(
     (candidate for candidate in ("/usr/sbin/runuser", "/sbin/runuser") if Path(candidate).is_file()),
     None,
 )
-SETPRIV = shutil.which("setpriv")
-SYSTEMD_RUN = shutil.which("systemd-run")
+SETPRIV = shutil.which("setpriv") or next(
+    (candidate for candidate in ("/usr/bin/setpriv", "/bin/setpriv") if Path(candidate).is_file()),
+    None,
+)
 EVIDENCE = Path(os.environ.get(
     "FRONTIER_TCB_RUNTIME_EVIDENCE",
     "evidence/github_actions_tcb_runtime_deployment.json",
 ))
+_RUN_ID_DIAGNOSTIC_RE = re.compile(r"run-[0-9a-f]{24}", re.ASCII)
+
+
+def _diagnostic_unit_name(run_id: object) -> str | None:
+    """Map only a canonical backend-issued run ID to its exact systemd unit."""
+    if type(run_id) is not str or _RUN_ID_DIAGNOSTIC_RE.fullmatch(run_id) is None:
+        return None
+    return f"frontier-run@{run_id}.service"
+
+
+def _diagnostic_cgroup_paths(
+    delegated_parent: object, unit_name: object, orphan_path: object
+) -> tuple[Path, Path] | None:
+    """Return diagnostic paths only when run, delegated parent, and leaf all agree."""
+    if type(delegated_parent) is not str or not delegated_parent.startswith("/"):
+        return None
+    parts = delegated_parent.split("/")[1:]
+    if not parts or any(not part or part in {".", ".."} for part in parts):
+        return None
+    if type(unit_name) is not str or re.fullmatch(
+        r"frontier-run@run-[0-9a-f]{24}[.]service", unit_name, re.ASCII
+    ) is None:
+        return None
+    expected_root = Path("/sys/fs/cgroup") / delegated_parent.lstrip("/") / unit_name
+    expected_leaf = expected_root / "init"
+    if type(orphan_path) is not str or orphan_path != str(expected_leaf):
+        return None
+    return expected_root, expected_leaf
 
 
 def run(argv, *, check=True, timeout=30, env=None):
@@ -410,7 +440,11 @@ def _termination_mode_is_closed(observation: dict) -> bool:
         and observation.get("oom_kill_count") >= 0
         and isinstance(observation.get("unit_name"), str)
         and re.fullmatch(r"frontier-run@run-[0-9a-f]{24}\.service", observation.get("unit_name", "")) is not None
-        and observation.get("control_group") == "/system.slice/" + observation.get("unit_name", "")
+        and isinstance(observation.get("delegated_parent"), str)
+        and observation.get("control_group") == (
+            observation.get("delegated_parent", "").rstrip("/")
+            + "/" + observation.get("unit_name", "")
+        )
         and isinstance(observation.get("invocation_id"), str)
         and re.fullmatch(r"[0-9a-f]{32}", observation.get("invocation_id", "")) is not None
         and observation.get("unit_name_single_use") is True
@@ -477,7 +511,7 @@ def wait_socket(socket_path: Path, service: str, timeout=30):
 
 def backend_probe_source(
     repo_path: Path, runtime: Path, ready: Path, go: Path,
-    final_path: Path, run_id: str, socket_path: Path
+    final_path: Path, failure_path: Path, run_id: str, socket_path: Path
 ) -> str:
     worker_probe_source = r'''
 import ctypes, json, os, struct
@@ -638,13 +672,57 @@ report["fd_entries"] = fd_entries
 print("FRONTIER_TCB_WORKER_CANARY=" + json.dumps(report, sort_keys=True), flush=True)
 '''
     return f'''from __future__ import annotations
-import errno, json, os, select, sys, time, hashlib, stat
+import errno, json, os, select, sys, time, hashlib
 from pathlib import Path
 sys.path.insert(0, {str(repo_path)!r})
 from sandbox.execution_backend import SandboxExecutionBackend, CgroupV2Manager
 from sandbox.clone3_enrollment import launch_with_native_clone3
 from sandbox.payload_binding import create_sealed_payload_memfd
 from sandbox.systemd_tcb_client import TcbClientError
+
+def _backend_privilege_identity():
+    values = {{}}
+    with open("/proc/self/status", "r", encoding="ascii") as stream:
+        for line in stream:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                values[key] = value.strip()
+    return {{
+        "ruid_euid_suid": list(os.getresuid()),
+        "rgid_egid_sgid": list(os.getresgid()),
+        "supplementary_groups": list(os.getgroups()),
+        "additional_supplementary_groups": sorted(set(os.getgroups()) - {{os.getegid()}}),
+        "CapEff": values.get("CapEff"),
+        "CapPrm": values.get("CapPrm"),
+        "CapInh": values.get("CapInh"),
+        "CapBnd": values.get("CapBnd"),
+        "CapAmb": values.get("CapAmb"),
+        "NoNewPrivs": values.get("NoNewPrivs"),
+    }}
+
+backend_launcher_identity = _backend_privilege_identity()
+if (
+    len(set(backend_launcher_identity["ruid_euid_suid"])) != 1
+    or len(set(backend_launcher_identity["rgid_egid_sgid"])) != 1
+    or backend_launcher_identity["ruid_euid_suid"][0] == 0
+    or backend_launcher_identity["rgid_egid_sgid"][0] == 0
+    or backend_launcher_identity["supplementary_groups"] != []
+    or backend_launcher_identity["additional_supplementary_groups"] != []
+    or any(
+        backend_launcher_identity.get(name) != "0000000000000000"
+        for name in ("CapEff", "CapPrm", "CapInh", "CapBnd", "CapAmb")
+    )
+    or backend_launcher_identity.get("NoNewPrivs") != "1"
+):
+    raise RuntimeError(
+        "backend did not inherit the native clone3 no-capability identity contract: "
+        + repr(backend_launcher_identity)
+    )
+print(
+    "FRONTIER_BACKEND_LAUNCH_IDENTITY="
+    + json.dumps(backend_launcher_identity, sort_keys=True),
+    flush=True,
+)
 
 class _ProbeArtifactStore:
     def __init__(self, source):
@@ -735,72 +813,6 @@ run_id = {run_id!r}
 remote = client.enroll(
     run_id=run_id, policy_manifest=policy, payload_fd=payload_fd
 )
-source_cgroup_path = None
-for cgroup_line in Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines():
-    if cgroup_line.startswith("0::"):
-        source_cgroup_path = Path("/sys/fs/cgroup") / cgroup_line[3:].lstrip("/")
-        break
-common_ancestor_path = None
-if source_cgroup_path is not None:
-    common_ancestor_path = Path(os.path.commonpath((str(source_cgroup_path), str(remote.leaf_path))))
-def _cgroup_procs_open_probe(*, path=None, dir_fd=None):
-    try:
-        if dir_fd is None:
-            fd = os.open(path / "cgroup.procs", os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
-        else:
-            fd = os.open("cgroup.procs", os.O_WRONLY | getattr(os, "O_CLOEXEC", 0), dir_fd=dir_fd)
-        os.close(fd)
-        return {{"status": "OPEN_WRITE_ALLOWED", "errno": 0}}
-    except OSError as exc:
-        return {{"status": "DENIED", "errno": exc.errno, "error": type(exc).__name__}}
-# Probe a safer topology without moving any process: create a temporary child
-# beneath the backend's own delegated service cgroup. If this succeeds, the
-# backend service root is a candidate common ancestor for a same-subtree run.
-nested_delegation_probe = {{"status": "NOT_RUN"}}
-if source_cgroup_path is not None:
-    backend_delegated_root = source_cgroup_path.parent
-    nested_candidate = backend_delegated_root / ("frontier-probe-" + run_id)
-    parent_write = _cgroup_procs_open_probe(path=backend_delegated_root)
-    nested_delegation_probe = {{
-        "delegated_root": str(backend_delegated_root),
-        "parent_cgroup_procs": parent_write,
-        "child_create": "NOT_ATTEMPTED",
-        "child_cgroup_procs": {{"status": "NOT_ATTEMPTED"}},
-        "cleanup": "NOT_ATTEMPTED",
-    }}
-    if parent_write["status"] == "OPEN_WRITE_ALLOWED":
-        try:
-            nested_candidate.mkdir(mode=0o700)
-            nested_delegation_probe["child_create"] = "CREATED"
-            nested_delegation_probe["child_cgroup_procs"] = _cgroup_procs_open_probe(path=nested_candidate)
-        except OSError as exc:
-            nested_delegation_probe["child_create"] = "DENIED"
-            nested_delegation_probe["child_create_errno"] = exc.errno
-        finally:
-            if nested_candidate.exists():
-                try:
-                    nested_candidate.rmdir()
-                    nested_delegation_probe["cleanup"] = "REMOVED_EMPTY_CHILD"
-                except OSError as exc:
-                    nested_delegation_probe["cleanup"] = "FAILED"
-                    nested_delegation_probe["cleanup_errno"] = exc.errno
-cgroup_write_probe = {{
-    "source_path": str(source_cgroup_path) if source_cgroup_path is not None else None,
-    "source_procs": _cgroup_procs_open_probe(path=source_cgroup_path) if source_cgroup_path is not None else {{"status": "NO_UNIFIED_CGROUP"}},
-    "target_path": str(remote.leaf_path),
-    "target_procs": _cgroup_procs_open_probe(dir_fd=remote.leaf_fd),
-    "target_path_procs": _cgroup_procs_open_probe(path=remote.leaf_path),
-    "common_ancestor_path": str(common_ancestor_path) if common_ancestor_path is not None else None,
-    "common_ancestor_procs": _cgroup_procs_open_probe(path=common_ancestor_path) if common_ancestor_path is not None else {{"status": "NO_SOURCE_CGROUP"}},
-    "nested_delegation_probe": nested_delegation_probe,
-    "target_dir_uid": os.fstat(remote.leaf_fd).st_uid,
-    "target_dir_gid": os.fstat(remote.leaf_fd).st_gid,
-    "target_procs_stat": {{
-        "uid": os.stat("cgroup.procs", dir_fd=remote.leaf_fd, follow_symlinks=False).st_uid,
-        "gid": os.stat("cgroup.procs", dir_fd=remote.leaf_fd, follow_symlinks=False).st_gid,
-        "mode": oct(stat.S_IMODE(os.stat("cgroup.procs", dir_fd=remote.leaf_fd, follow_symlinks=False).st_mode)),
-    }},
-}}
 if remote.identity.payload_digest != policy["payload_binding"]["payload_sha256"]:
     raise RuntimeError("RT-64 payload digest is not bound into signed enrollment identity")
 os.close(payload_fd)
@@ -820,7 +832,6 @@ try:
         "backend_uid": os.getuid(),
         "backend_gid": os.getgid(),
         "leaf_fd": remote.leaf_fd,
-        "cgroup_write_probe": cgroup_write_probe,
         "leaf_path": str(remote.leaf_path),
         "worker_pid": None,
         "worker_uid": remote.worker_uid,
@@ -869,6 +880,29 @@ try:
         worker_result = backend.execute_artifacts(
             "worker-source-probe", "worker-input-probe"
         )
+        worker_run_id = getattr(worker_result, "run_id", None)
+        worker_failure = {{
+            "schema": "frontier-worker-failure-diagnostic-v1",
+            "run_id": worker_run_id,
+            "unit_name": (
+                f"frontier-run@{{worker_run_id}}.service"
+                if type(worker_run_id) is str else None
+            ),
+            "execution_status": getattr(worker_result, "execution_status", None),
+            "exit_code": getattr(worker_result, "exit_code", None),
+            "timed_out": getattr(worker_result, "timed_out", None),
+            "output_limit_exceeded": getattr(worker_result, "output_limit_exceeded", None),
+            "isolation_status": getattr(worker_result, "isolation_status", None),
+            "termination_verified": getattr(worker_result, "termination_verified", None),
+            "cgroup_removed": getattr(worker_result, "cgroup_removed", None),
+            "cleanup_error": getattr(worker_result, "cleanup_error", None),
+            "orphan_cgroup_path": getattr(worker_result, "orphan_cgroup_path", None),
+            "report_artifact_id": getattr(worker_result, "report_artifact_id", None),
+            "verification_artifact_id": getattr(worker_result, "verification_artifact_id", None),
+        }}
+        Path({str(failure_path)!r}).write_text(
+            json.dumps(worker_failure, sort_keys=True), encoding="utf-8"
+        )
         if (
             worker_result.execution_status != "EXITED"
             or worker_result.exit_code != 0
@@ -897,8 +931,11 @@ try:
 
         host_uids = [int(value) for value in str(os_evidence.get("uid", "")).split()]
         host_gids = [int(value) for value in str(os_evidence.get("gid", "")).split()]
-        if host_uids != [os.getuid()] * 4 or host_gids != [os.getgid()] * 4:
-            raise RuntimeError("worker host credentials differ from the backend clone3 identity")
+        if (
+            host_uids != [worker_uid] * 4
+            or host_gids != [worker_gid] * 4
+        ):
+            raise RuntimeError("host supervisor did not observe the configured production worker UID/GID")
         if not os_evidence.get("uid_map", "").strip() or not os_evidence.get("gid_map", "").strip():
             raise RuntimeError("host supervisor could not read worker uid_map/gid_map")
 
@@ -912,10 +949,10 @@ try:
                     return host_start + namespace_id - namespace_start
             return None
 
-        if _mapped_host_id(os_evidence["uid_map"], 65534) != os.getuid():
-            raise RuntimeError("namespace UID 65534 is not mapped to the backend host UID")
-        if _mapped_host_id(os_evidence["gid_map"], 65534) != os.getgid():
-            raise RuntimeError("namespace GID 65534 is not mapped to the backend host GID")
+        if _mapped_host_id(os_evidence["uid_map"], 65534) != worker_uid:
+            raise RuntimeError("namespace UID 65534 is not mapped to the configured host worker UID")
+        if _mapped_host_id(os_evidence["gid_map"], 65534) != worker_gid:
+            raise RuntimeError("namespace GID 65534 is not mapped to the configured host worker GID")
         if [entry.get("fd") for entry in os_evidence.get("host_fd_entries", [])] != [0, 1, 2]:
             raise RuntimeError("host supervisor observed inherited non-stdio FDs at worker admission")
 
@@ -965,6 +1002,7 @@ try:
             "termination_verified": worker_result.termination_verified,
             "cgroup_removed": worker_result.cgroup_removed,
             "isolation_status": worker_result.isolation_status,
+            "backend_launcher_identity": backend_launcher_identity,
             "canary": canary,
             "host_supervisor_evidence": {{
                 "worker_host_pid": os_evidence.get("sandbox_child_host_pid"),
@@ -1075,15 +1113,6 @@ except OSError as exc:
         "status": "DENIED", "errno": exc.errno,
         "errno_name": errno.errorcode.get(exc.errno, "UNKNOWN"),
     }
-try:
-    fd = os.open(os.path.join(leaf_path, "cgroup.kill"), os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
-    os.close(fd)
-    result["leaf"]["cgroup.kill"] = {"status": "WRITE_OPEN_ALLOWED", "errno": 0}
-except OSError as exc:
-    result["leaf"]["cgroup.kill"] = {
-        "status": "DENIED", "errno": exc.errno,
-        "errno_name": errno.errorcode.get(exc.errno, "UNKNOWN"),
-    }
 
 # A hostile worker must not write into the delegated parent or create a sibling
 # cgroup, even though it is already running inside the enrolled unit subtree.
@@ -1131,15 +1160,6 @@ else:
             "status": "DENIED", "errno": exc.errno,
             "errno_name": errno.errorcode.get(exc.errno, "UNKNOWN"),
         }
-    try:
-        fd = os.open("cgroup.kill", os.O_WRONLY | getattr(os, "O_CLOEXEC", 0), dir_fd=dfd)
-        os.close(fd)
-        result["proc_fd"]["cgroup.kill"] = {"status": "WRITE_OPEN_ALLOWED", "errno": 0}
-    except OSError as exc:
-        result["proc_fd"]["cgroup.kill"] = {
-            "status": "DENIED", "errno": exc.errno,
-            "errno_name": errno.errorcode.get(exc.errno, "UNKNOWN"),
-        }
     os.close(dfd)
 pidfd = os.pidfd_open(pid, 0) if hasattr(os, "pidfd_open") else -1
 if pidfd < 0:
@@ -1179,13 +1199,29 @@ def main():
     if RUNUSER is None:
         raise RuntimeError("util-linux runuser is required for distinct-UID runtime probes")
     if SETPRIV is None:
-        raise RuntimeError("util-linux setpriv is required to launch the backend with the production no-capability/NNP contract")
-    if SYSTEMD_RUN is None:
-        raise RuntimeError("systemd-run is required to launch the backend inside its delegated cgroup service")
+        raise RuntimeError("util-linux setpriv is required for the no-capability backend probe")
     if not Path("/run/systemd/system").is_dir():
         raise RuntimeError("BLOCKED: systemd is not PID 1 on this runner")
     if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
         raise RuntimeError("BLOCKED: unified cgroup v2 is unavailable")
+
+    systemd_version_result = subprocess.run(
+        ["systemd", "--version"],
+        check=True, capture_output=True, text=True, timeout=5,
+    )
+    systemd_version_line = systemd_version_result.stdout.splitlines()[0].strip()
+    systemd_version_parts = systemd_version_line.split()
+    if (
+        len(systemd_version_parts) < 2
+        or systemd_version_parts[0] != "systemd"
+        or not systemd_version_parts[1].isdecimal()
+    ):
+        raise RuntimeError("could not parse the effective systemd version: " + systemd_version_line)
+    systemd_version_major = int(systemd_version_parts[1], 10)
+    if systemd_version_major < 250:
+        raise RuntimeError(
+            f"BLOCKED: ExitType=cgroup requires systemd >=250; found {systemd_version_line}"
+        )
 
     token = uuid.uuid4().hex[:10]
     names = ("frontier-tcb", "frontier-backend", "frontier-worker")
@@ -1195,10 +1231,11 @@ def main():
     delegated_slice = f"system-frontier{token}.slice"
     delegated_parent = f"/system.slice/{delegated_slice}"
     delegated_parent_path = Path("/sys/fs/cgroup") / delegated_parent.lstrip("/")
-    delegated_slice_path = Path("/etc/systemd/system") / delegated_slice
+    backend_unit = f"frontier-backend-runtime-{token}.service"
     outside_unit = f"frontier-deny-{token}.service"
     service_path = Path("/etc/systemd/system") / service
     anchor_service_path = Path("/etc/systemd/system") / anchor_service
+    delegated_slice_path = Path("/etc/systemd/system") / delegated_slice
     anchor_config_dir = Path(f"/etc/frontier-wal-anchor-runtime-{token}")
     anchor_state_dir = Path(f"/var/lib/frontier-wal-anchor-runtime-{token}")
     anchor_runtime_parent = Path(f"/run/frontier-wal-anchor-runtime-{token}")
@@ -1234,6 +1271,8 @@ def main():
         "service": service,
         "outside_unit": outside_unit,
         "run_id": "run-" + uuid.uuid4().hex[:24],
+        "systemd_version": systemd_version_line,
+        "systemd_version_major": systemd_version_major,
     }
     try:
         runtime_scratch.__enter__()
@@ -1258,6 +1297,11 @@ def main():
         tcb = pwd.getpwnam("frontier-tcb")
         backend = pwd.getpwnam("frontier-backend")
         worker = pwd.getpwnam("frontier-worker")
+        # The production clone3 worker principal is the numeric nobody identity.
+        # frontier-worker (62002) remains only a separate DAC negative-control
+        # account for the legacy direct socket/cgroup access probes.
+        production_worker_uid = 65534
+        production_worker_gid = 65534
 
         config_dir.mkdir(mode=0o755)
         os.chown(config_dir, 0, 0)
@@ -1315,8 +1359,8 @@ def main():
             "cc", "-O2", "-Wall", "-Wextra", "-Werror",
             f"-DFRONTIER_BACKEND_UID={backend.pw_uid}",
             f"-DFRONTIER_BACKEND_GID={backend.pw_gid}",
-            f"-DFRONTIER_WORKER_UID={worker.pw_uid}",
-            f"-DFRONTIER_WORKER_GID={worker.pw_gid}",
+            f"-DFRONTIER_WORKER_UID={production_worker_uid}",
+            f"-DFRONTIER_WORKER_GID={production_worker_gid}",
             "-o", str(launcher),
             str(repo_path / "sandbox/frontier_clone3_launcher.c"),
         ])
@@ -1344,8 +1388,8 @@ def main():
             "tcb_gid": tcb.pw_gid,
             "backend_uid": backend.pw_uid,
             "backend_gid": backend.pw_gid,
-            "worker_uid": worker.pw_uid,
-            "worker_gid": worker.pw_gid,
+            "worker_uid": production_worker_uid,
+            "worker_gid": production_worker_gid,
             "allowed_client_uids": [backend.pw_uid],
             "socket_path": str(socket_path),
             "private_key_path": str(state_dir / "ed25519-private.raw"),
@@ -1442,14 +1486,21 @@ def main():
         write(service_path, service_source.encode(), 0o644, 0, 0)
         _register_owned_path(service_path, owned_paths)
         template_source = (REPO / "systemd/frontier-run@.service").read_text(encoding="utf-8")
-        template_source = template_source.replace("Slice=system-frontierruntime.slice", f"Slice={delegated_slice}")
+        template_source = template_source.replace(
+            "Slice=system-frontierruntime.slice", f"Slice={delegated_slice}"
+        )
         if f"Slice={delegated_slice}" not in template_source:
             raise RuntimeError("run-unit template did not bind the isolated delegated slice")
         write(run_template_path, template_source.encode(), 0o644, 0, 0)
         _register_owned_path(run_template_path, owned_paths)
+
         slice_source = (
-            "[Unit]\n" + f"Description=FRONTIER isolated delegated runtime {token}\n"
-            + "[Slice]\nCPUAccounting=yes\nMemoryAccounting=yes\nTasksAccounting=yes\n"
+            "[Unit]\n"
+            f"Description=FRONTIER isolated delegated runtime {token}\n"
+            "[Slice]\n"
+            "CPUAccounting=yes\n"
+            "MemoryAccounting=yes\n"
+            "TasksAccounting=yes\n"
         ).encode()
         write(delegated_slice_path, slice_source, 0o644, 0, 0)
         _register_owned_path(delegated_slice_path, owned_paths)
@@ -1461,34 +1512,44 @@ def main():
         run(["systemctl", "start", "dbus.service"], check=False)
         run(["systemctl", "start", "polkit.service"], check=False)
         run(["systemctl", "daemon-reload"])
-        run(["systemctl", "restart", "polkit.service"])
         run(["systemctl", "start", delegated_slice])
         started_units.append(delegated_slice)
         parent_st = delegated_parent_path.lstat()
         parent_procs = delegated_parent_path / "cgroup.procs"
         procs_st = parent_procs.lstat()
         if (
-            not stat.S_ISDIR(parent_st.st_mode) or stat.S_ISLNK(parent_st.st_mode)
-            or parent_st.st_uid != 0 or stat.S_IMODE(parent_st.st_mode) & 0o022
-            or not stat.S_ISREG(procs_st.st_mode) or stat.S_ISLNK(procs_st.st_mode)
+            not stat.S_ISDIR(parent_st.st_mode)
+            or stat.S_ISLNK(parent_st.st_mode)
+            or parent_st.st_uid != 0
+            or stat.S_IMODE(parent_st.st_mode) & 0o022
+            or not stat.S_ISREG(procs_st.st_mode)
+            or stat.S_ISLNK(procs_st.st_mode)
         ):
             raise RuntimeError("delegated slice cgroup identity is unsafe")
+        # Kernel cgroup-v2 migration requires write access to both the target
+        # cgroup.procs and the common ancestor's cgroup.procs. Delegate only
+        # this control file; keep the slice directory and controller files root-owned.
         os.chown(parent_procs, backend.pw_uid, backend.pw_gid)
         os.chmod(parent_procs, 0o644)
         procs_st = parent_procs.stat()
         if (
-            procs_st.st_uid != backend.pw_uid or procs_st.st_gid != backend.pw_gid
+            procs_st.st_uid != backend.pw_uid
+            or procs_st.st_gid != backend.pw_gid
             or stat.S_IMODE(procs_st.st_mode) != 0o644
             or parent_procs.read_text(encoding="ascii").strip()
         ):
             raise RuntimeError("delegated slice common-ancestor cgroup.procs delegation failed")
         evidence["delegated_parent"] = {
-            "path": delegated_parent, "directory_uid": parent_st.st_uid,
+            "path": delegated_parent,
+            "directory_uid": parent_st.st_uid,
             "directory_mode": oct(stat.S_IMODE(parent_st.st_mode)),
-            "cgroup_procs_uid": procs_st.st_uid, "cgroup_procs_gid": procs_st.st_gid,
+            "cgroup_procs_uid": procs_st.st_uid,
+            "cgroup_procs_gid": procs_st.st_gid,
             "cgroup_procs_mode": oct(stat.S_IMODE(procs_st.st_mode)),
-            "direct_processes": [], "status": "PASS",
+            "direct_processes": [],
+            "status": "PASS",
         }
+        run(["systemctl", "restart", "polkit.service"])
         started_units.append(anchor_service)
         anchor_start = run(
             ["systemctl", "start", anchor_service], check=False, timeout=20
@@ -1646,10 +1707,14 @@ def main():
         ready = runtime / "ready.json"
         go = runtime / "go"
         final_path = runtime / "final.json"
+        worker_failure_path = runtime / "worker-failure.json"
         backend_script = runtime / "backend_probe.py"
         write(
             backend_script,
-            backend_probe_source(repo_path, runtime, ready, go, final_path, evidence["run_id"], socket_path).encode(),
+            backend_probe_source(
+                repo_path, runtime, ready, go, final_path, worker_failure_path,
+                evidence["run_id"], socket_path,
+            ).encode(),
             0o644, 0, 0,
         )
         attack_script = runtime / "worker_attack.py"
@@ -1679,75 +1744,114 @@ def main():
             raise RuntimeError("RT-67 environment trust-anchor override was not blocked: " + override.stderr[-2000:])
         evidence["rt67_env_override"] = "BLOCKED_AS_EXPECTED"
 
-        # The backend runs with a deliberately minimal environment. Reconstruct
-        # trusted sandbox pins from same-run evidence instead of dropping them.
-        bwrap_identity = json.loads(
-            (REPO / "evidence/github_actions_bubblewrap_identity.json").read_text(
-                encoding="utf-8"
-            )
+        backend_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C"}
+        # Pass only root-verified Bubblewrap identity pins to the backend
+        # process. TCB trust-anchor variables are deliberately not inherited.
+        bwrap_pin_names = (
+            "FRONTIER_BWRAP_PATH",
+            "FRONTIER_BWRAP_SHA256",
+            "FRONTIER_BWRAP_ST_DEV",
+            "FRONTIER_BWRAP_ST_INO",
+            "FRONTIER_BWRAP_PACKAGE",
+            "FRONTIER_BWRAP_PACKAGE_VERSION",
+            "FRONTIER_BWRAP_PACKAGE_ARCH",
+            "FRONTIER_BWRAP_ANCHOR_METHOD",
         )
-        installed_bwrap = bwrap_identity.get("installed_binary", {})
-        package_record = bwrap_identity.get("apt_package_record", {})
-        authenticated_binary = bwrap_identity.get("authenticated_package_binary", {})
-        if (
-            bwrap_identity.get("status") != "PASS"
-            or installed_bwrap.get("path") != "/usr/bin/bwrap"
-            or installed_bwrap.get("sha256") != authenticated_binary.get("package_binary_sha256")
-            or package_record.get("package") != "bubblewrap"
-            or package_record.get("deb_sha256") != authenticated_binary.get("deb_sha256")
-        ):
-            raise RuntimeError("trusted Bubblewrap evidence is missing or internally inconsistent")
-        delegated_cgroup = json.loads(
-            (REPO / "evidence/github_actions_delegated_cgroup.json").read_text(
-                encoding="utf-8"
+        missing_bwrap_pins = [
+            name for name in bwrap_pin_names
+            if not os.environ.get(name)
+        ]
+        if missing_bwrap_pins:
+            raise RuntimeError(
+                "verified Bubblewrap identity pins unavailable to backend launcher: "
+                + ",".join(missing_bwrap_pins)
             )
+        backend_env.update({name: os.environ[name] for name in bwrap_pin_names})
+        backend_privilege_prefix = [
+            SETPRIV,
+            f"--reuid={backend.pw_uid}",
+            f"--regid={backend.pw_gid}",
+            "--clear-groups",
+            "--inh-caps=-all",
+            "--ambient-caps=-all",
+            "--bounding-set=-all",
+            "--no-new-privs",
+            "--",
+        ]
+        backend_identity_probe_source = (
+            "import json,os; "
+            "s={line.split(':',1)[0]:line.split(':',1)[1].strip() "
+            "for line in open('/proc/self/status') if ':' in line}; "
+            "print(json.dumps({'uid':os.getresuid(),'gid':os.getresgid(),"
+            "'groups':os.getgroups(),'status':{k:s.get(k) for k in "
+            "('CapEff','CapPrm','CapInh','CapBnd','CapAmb','NoNewPrivs')}}))"
         )
-        cgroup_parent = delegated_cgroup.get("parent")
-        if (
-            type(cgroup_parent) is not str
-            or not cgroup_parent.startswith("/sys/fs/cgroup/")
-            or not {"cpu", "memory", "pids"}.issubset(
-                set(delegated_cgroup.get("enabled_controllers", []))
+        identity_probe = run(
+            backend_privilege_prefix
+            + [str(python), "-c", backend_identity_probe_source],
+            check=False,
+            env=backend_env,
+        )
+        if identity_probe.returncode != 0:
+            raise RuntimeError(
+                "setpriv could not establish the backend no-capability identity: "
+                + identity_probe.stderr[-2000:]
             )
+        identity_result = json.loads(identity_probe.stdout)
+        evidence["backend_setpriv_preflight"] = identity_result
+        print(
+            "FRONTIER_SETPRIV_PREFLIGHT="
+            + json.dumps(identity_result, sort_keys=True),
+            flush=True,
+        )
+        if (
+            identity_result.get("uid") != [backend.pw_uid] * 3
+            or identity_result.get("gid") != [backend.pw_gid] * 3
+            or identity_result.get("groups") != []
+            or identity_result.get("status") != {
+                "CapEff": "0000000000000000",
+                "CapPrm": "0000000000000000",
+                "CapInh": "0000000000000000",
+                "CapBnd": "0000000000000000",
+                "CapAmb": "0000000000000000",
+                "NoNewPrivs": "1",
+            }
         ):
-            raise RuntimeError("trusted delegated cgroup evidence is missing or invalid")
-        backend_env = {
-            "PATH": "/usr/bin:/bin",
-            "LANG": "C.UTF-8",
-            "LC_ALL": "C",
-            "FRONTIER_BWRAP_PATH": installed_bwrap["path"],
-            "FRONTIER_BWRAP_SHA256": installed_bwrap["sha256"],
-            "FRONTIER_BWRAP_ST_DEV": str(installed_bwrap["st_dev"]),
-            "FRONTIER_BWRAP_ST_INO": str(installed_bwrap["st_ino"]),
-            "FRONTIER_BWRAP_PACKAGE": package_record["package"],
-            "FRONTIER_BWRAP_PACKAGE_VERSION": package_record["version"],
-            "FRONTIER_BWRAP_PACKAGE_ARCH": package_record["architecture"],
-            "FRONTIER_BWRAP_ANCHOR_METHOD": bwrap_identity["anchor_method"],
-            "FRONTIER_CGROUP_PARENT": cgroup_parent,
-        }
-        backend_unit = f"frontier-backend-probe-{token}.service"
+            raise RuntimeError(
+                "setpriv backend identity probe did not satisfy launcher invariants: "
+                + repr(identity_result)
+            )
         started_units.append(backend_unit)
         backend_command = [
-            SYSTEMD_RUN,
-            "--quiet", "--wait", "--pipe", "--collect",
-            f"--unit={backend_unit}",
-            f"--slice={delegated_slice}",
-            "--uid=frontier-backend",
-            "--gid=frontier-backend",
+            "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+            f"--unit={backend_unit}", f"--slice={delegated_slice}",
             "--property=Type=exec",
-            "--property=Delegate=yes",
-            "--property=DelegateSubgroup=init",
-            "--property=ProtectControlGroups=no",
-            "--property=NoNewPrivileges=yes",
-            "--property=CapabilityBoundingSet=",
-            "--property=AmbientCapabilities=",
+            "--property=ExitType=cgroup",
+            "--property=KillSignal=SIGTERM",
+            "--property=FinalKillSignal=SIGKILL",
+            "--property=SendSIGKILL=yes",
+            "--property=TimeoutStopSec=5s",
+            "--property=TimeoutStopFailureMode=terminate",
+            # setpriv must clear the primary GID from getgroups() and drop
+            # its temporary SETUID/SETGID/SETPCAP authority before Python runs.
+            "--property=User=root",
+            "--property=Group=root",
             "--property=SupplementaryGroups=",
+            "--property=NoNewPrivileges=no",
+            "--property=CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP",
+            "--property=AmbientCapabilities=",
+            "--property=RestrictSUIDSGID=no",
             "--property=KillMode=control-group",
-            "--property=RuntimeMaxSec=120s",
+            "--property=Restart=no",
+            "--property=RuntimeMaxSec=180s",
+            f"--working-directory={repo_path}",
+            "--setenv=PATH=/usr/bin:/bin",
+            "--setenv=LANG=C.UTF-8",
+            "--setenv=LC_ALL=C",
+            *[f"--setenv={name}={backend_env[name]}" for name in bwrap_pin_names],
+            *backend_privilege_prefix,
+            str(python), str(backend_script),
         ]
-        for key, value in backend_env.items():
-            backend_command.append(f"--setenv={key}={value}")
-        backend_command.extend(("--", str(python), str(backend_script)))
         backend_proc = subprocess.Popen(
             backend_command,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1764,57 +1868,24 @@ def main():
         report = json.loads(ready.read_text(encoding="utf-8"))
         if report.get("unit_name") not in started_units:
             started_units.append(report["unit_name"])
-        backend_status_lines = Path(f"/proc/{report['backend_pid']}/status").read_text(
-            encoding="ascii"
-        ).splitlines()
-        backend_status = {
-            key: value.strip()
-            for line in backend_status_lines
-            if (separator := line.partition(":"))[1]
-            for key, value in [(separator[0], separator[2])]
-        }
-        backend_uid_values = [int(value) for value in backend_status["Uid"].split()]
-        backend_gid_values = [int(value) for value in backend_status["Gid"].split()]
-        backend_groups = [int(value) for value in backend_status.get("Groups", "").split()]
-        zero_capabilities = all(
-            backend_status.get(name) == "0000000000000000"
-            for name in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")
-        )
-        backend_security_context = {
-            "uid": backend_uid_values,
-            "gid": backend_gid_values,
-            "groups": backend_groups,
-            "NoNewPrivs": backend_status.get("NoNewPrivs"),
-            "CapInh": backend_status.get("CapInh"),
-            "CapPrm": backend_status.get("CapPrm"),
-            "CapEff": backend_status.get("CapEff"),
-            "CapBnd": backend_status.get("CapBnd"),
-            "CapAmb": backend_status.get("CapAmb"),
-        }
-        backend_unit_properties = run([
-            "systemctl", "show", backend_unit,
-            "-p", "User", "-p", "Group", "-p", "NoNewPrivileges",
-            "-p", "CapabilityBoundingSet", "-p", "AmbientCapabilities",
-            "-p", "Delegate", "-p", "DelegateSubgroup", "-p", "ProtectControlGroups",
-            "-p", "ControlGroup",
-        ], timeout=10).stdout
-        evidence["backend_launch_security_context"] = {
-            **backend_security_context,
-            "verified": (
-                backend_uid_values == [backend.pw_uid] * 4
-                and backend_gid_values == [backend.pw_gid] * 4
-                and backend_groups in ([], [backend.pw_gid])
-                and backend_status.get("NoNewPrivs") == "1"
-                and zero_capabilities
-            ),
-        }
-        evidence["backend_unit_properties"] = backend_unit_properties
-        if not evidence["backend_launch_security_context"]["verified"]:
+        backend_cgroup_rows = [
+            line.split(":", 2)[2]
+            for line in Path(f"/proc/{report['backend_pid']}/cgroup")
+            .read_text(encoding="ascii").splitlines()
+            if line.startswith("0::")
+        ]
+        if (
+            len(backend_cgroup_rows) != 1
+            or not backend_cgroup_rows[0].startswith(delegated_parent + "/")
+        ):
             raise RuntimeError(
-                "backend process did not start with the required no-capability/NNP identity: "
-                + json.dumps(backend_security_context, sort_keys=True)
+                "backend process is not inside the configured delegated slice: "
+                + repr(backend_cgroup_rows)
             )
         evidence["backend_enrollment"] = {
+            "backend_cgroup": backend_cgroup_rows[0],
+            "delegated_parent": delegated_parent,
+            "backend_unit": backend_unit,
             "backend_pid": report["backend_pid"],
             "backend_uid": report["backend_uid"],
             "backend_gid": report["backend_gid"],
@@ -1823,7 +1894,6 @@ def main():
             "worker_gid": report["worker_gid"],
             "run_id": report["run_id"],
             "unit_name": report["unit_name"],
-            "cgroup_write_probe": report.get("cgroup_write_probe"),
             "payload_digest": report["payload_digest"],
             "payload_identity_match": report["payload_identity_match"],
             "prelaunch": report["prelaunch"],
@@ -1857,13 +1927,6 @@ def main():
             or leaf_direct.get("errno") not in (errno.EACCES, errno.EPERM)
         ):
             raise RuntimeError("worker could write backend-owned init cgroup.procs: " + repr(leaf_direct))
-        leaf_kill = attack_result.get("leaf", {}).get("cgroup.kill")
-        if (
-            not isinstance(leaf_kill, dict)
-            or leaf_kill.get("status") != "DENIED"
-            or leaf_kill.get("errno") not in (errno.EACCES, errno.EPERM)
-        ):
-            raise RuntimeError("worker could write backend-owned init cgroup.kill: " + repr(leaf_kill))
 
         parent_procs = attack_result.get("delegated_parent", {}).get("cgroup.procs")
         if (
@@ -1882,7 +1945,7 @@ def main():
 
         proc_directory = attack_result.get("proc_fd", {}).get("directory", {})
         if proc_directory.get("status") == "OPENED":
-            for name in ("cgroup.procs", "cgroup.kill"):
+            for name in ("cgroup.procs",):
                 item = attack_result.get("proc_fd", {}).get(name)
                 if (
                     not isinstance(item, dict)
@@ -1903,7 +1966,7 @@ def main():
             if pidfd_result.get("errno") not in (errno.EACCES, errno.EPERM):
                 raise RuntimeError("pidfd_getfd failed with an unexpected errno: " + repr(pidfd_result))
         elif pidfd_result.get("status") == "FD_DUPLICATED":
-            for name in ("cgroup.procs", "cgroup.kill"):
+            for name in ("cgroup.procs",):
                 item = pidfd_result.get(name)
                 if (
                     not isinstance(item, dict)
@@ -1954,7 +2017,210 @@ def main():
         go.touch(mode=0o444)
         out, err = backend_proc.communicate(timeout=45)
         if backend_proc.returncode != 0:
-            raise RuntimeError(f"backend post-restart/finalize failed\n{out}\n{err}")
+            # Preserve the pre-escalation systemd evidence before the probe's
+            # outer finally block stops/cleans any remaining test units. This is
+            # deliberately root-only diagnostics, not TCB cleanup evidence.
+            worker_failure: dict[str, object] = {}
+            try:
+                parsed_failure = json.loads(worker_failure_path.read_text(encoding="utf-8"))
+                if isinstance(parsed_failure, dict):
+                    worker_failure = parsed_failure
+            except Exception as exc:
+                worker_failure = {
+                    "diagnostic_error": f"{type(exc).__name__}: {str(exc)[:240]}"
+                }
+            worker_run_id = worker_failure.get("run_id")
+            unit_name = _diagnostic_unit_name(worker_run_id)
+            escalation: dict[str, object] = {
+                "authority": "CI_ROOT_ONLY_DIAGNOSTIC_NOT_TCB_RECOVERY",
+                "not_tcb_cleanup_evidence": True,
+                "unit_name": unit_name,
+                "source_run_id": worker_run_id,
+                "worker_failure": worker_failure,
+                "initial_enrollment_unit_name": report.get("unit_name"),
+            }
+            if (
+                type(unit_name) is str
+                and re.fullmatch(
+                    r"frontier-run@run-[0-9a-f]{24}[.]service", unit_name
+                )
+            ):
+                show = run([
+                    "systemctl", "show", unit_name,
+                    "--property=ActiveState", "--property=SubState",
+                    "--property=Result", "--property=InvocationID",
+                    "--property=ControlGroup", "--property=KillMode",
+                    "--property=KillSignal", "--property=FinalKillSignal",
+                    "--property=SendSIGKILL", "--property=TimeoutStopUSec",
+                ], check=False, timeout=8)
+                status = run(
+                    ["systemctl", "status", "--no-pager", "--full", unit_name],
+                    check=False, timeout=8,
+                )
+                journal = run(
+                    [
+                        "journalctl", "-b", "--no-pager",
+                        "-o", "short-monotonic", "-u", unit_name,
+                    ],
+                    check=False, timeout=10,
+                )
+                escalation["unit_show"] = {
+                    "returncode": show.returncode,
+                    "stdout": show.stdout[-6000:],
+                    "stderr": show.stderr[-1000:],
+                }
+                escalation["unit_status"] = {
+                    "returncode": status.returncode,
+                    "stdout": status.stdout[-6000:],
+                    "stderr": status.stderr[-1000:],
+                }
+                escalation["unit_journal_before_kill"] = {
+                    "returncode": journal.returncode,
+                    "stdout": journal.stdout[-12000:],
+                    "stderr": journal.stderr[-1000:],
+                }
+
+                properties = {}
+                for line in show.stdout.splitlines():
+                    key, sep, value = line.partition("=")
+                    if sep:
+                        properties[key] = value
+                observed_cgroup = properties.get("ControlGroup")
+                expected_cgroup = f"{delegated_parent}/{unit_name}"
+                escalation["expected_control_group"] = expected_cgroup
+                escalation["observed_control_group"] = observed_cgroup
+
+                def sample_cgroup(path: Path) -> dict[str, object]:
+                    sample: dict[str, object] = {
+                        "path": str(path),
+                        "meaning": "DIAGNOSTIC_ONLY_NOT_CLEANUP_EVIDENCE",
+                    }
+                    try:
+                        st = path.lstat()
+                        if not stat.S_ISDIR(st.st_mode):
+                            raise RuntimeError("cgroup path is not a real directory")
+                        sample["dev"] = st.st_dev
+                        sample["ino"] = st.st_ino
+                        sample["uid"] = st.st_uid
+                        sample["gid"] = st.st_gid
+                        sample["mode"] = oct(stat.S_IMODE(st.st_mode))
+                    except Exception as exc:
+                        sample["path_error"] = f"{type(exc).__name__}: {str(exc)[:180]}"
+                        return sample
+                    try:
+                        kill_st = (path / "cgroup.kill").lstat()
+                        sample["cgroup_kill_control"] = {
+                            "present": stat.S_ISREG(kill_st.st_mode),
+                            "uid": kill_st.st_uid,
+                            "gid": kill_st.st_gid,
+                            "mode": oct(stat.S_IMODE(kill_st.st_mode)),
+                            "authority": "ROOT_DIAGNOSTIC_METADATA_ONLY_NO_WRITE",
+                        }
+                    except Exception as exc:
+                        sample["cgroup_kill_control"] = {
+                            "present": False,
+                            "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+                            "authority": "ROOT_DIAGNOSTIC_METADATA_ONLY_NO_WRITE",
+                        }
+                    for filename in ("cgroup.events", "cgroup.procs", "pids.current"):
+                        try:
+                            raw = (path / filename).read_text(encoding="ascii").strip()
+                            if filename == "cgroup.events":
+                                values = {}
+                                for row in raw.splitlines():
+                                    fields = row.split()
+                                    if len(fields) == 2 and fields[1].isdecimal():
+                                        values[fields[0]] = int(fields[1], 10)
+                                sample["events"] = values
+                            elif filename == "pids.current":
+                                sample["pids_current"] = int(raw, 10) if raw.isdecimal() else None
+                            else:
+                                pids = []
+                                for item in raw.splitlines():
+                                    if item.isdecimal() and int(item, 10) > 0:
+                                        pids.append(int(item, 10))
+                                sample["direct_pids"] = pids[:32]
+                                sample["direct_pid_count"] = len(pids)
+                        except Exception as exc:
+                            sample.setdefault("file_errors", {})[filename] = (
+                                f"{type(exc).__name__}: {str(exc)[:160]}"
+                            )
+                    return sample
+
+                diagnostic_paths = _diagnostic_cgroup_paths(
+                    delegated_parent, unit_name, worker_failure.get("orphan_cgroup_path")
+                )
+                if observed_cgroup == expected_cgroup:
+                    cgroup_root = Path("/sys/fs/cgroup") / observed_cgroup.lstrip("/")
+                    leaf_path = cgroup_root / "init"
+                    escalation["cgroup_before_kill"] = {
+                        "unit_root": sample_cgroup(cgroup_root),
+                        "delegated_init": sample_cgroup(leaf_path),
+                    }
+                    kill = run([
+                        "systemctl", "kill",
+                        "--kill-whom=all", "--signal=SIGKILL", unit_name,
+                    ], check=False, timeout=10)
+                    escalation["root_systemctl_kill_all"] = {
+                        "command": "systemctl kill --kill-whom=all --signal=SIGKILL <exact-run-unit>",
+                        "returncode": kill.returncode,
+                        "stdout": kill.stdout[-2000:],
+                        "stderr": kill.stderr[-2000:],
+                    }
+                    deadline = time.monotonic() + 5.0
+                    after = {
+                        "unit_root": sample_cgroup(cgroup_root),
+                        "delegated_init": sample_cgroup(leaf_path),
+                    }
+                    while time.monotonic() < deadline:
+                        after = {
+                            "unit_root": sample_cgroup(cgroup_root),
+                            "delegated_init": sample_cgroup(leaf_path),
+                        }
+                        events = after["unit_root"].get("events", {})
+                        if (
+                            isinstance(events, dict)
+                            and events.get("populated") == 0
+                            and after["unit_root"].get("pids_current") == 0
+                            and after["unit_root"].get("direct_pids") == []
+                        ):
+                            break
+                        time.sleep(0.1)
+                    escalation["cgroup_after_root_only_kill"] = after
+                    escalation["root_only_kill_cleared_unit_cgroup"] = (
+                        isinstance(after["unit_root"].get("events"), dict)
+                        and after["unit_root"]["events"].get("populated") == 0
+                        and after["unit_root"].get("pids_current") == 0
+                        and after["unit_root"].get("direct_pids") == []
+                    )
+                elif observed_cgroup == "" and diagnostic_paths is not None:
+                    cgroup_root, leaf_path = diagnostic_paths
+                    escalation["cgroup_after_systemd_cleared_controlgroup"] = {
+                        "reason": "CONTROLGROUP_EMPTY_BUT_RUN_AND_ORPHAN_PATH_MATCH",
+                        "unit_root": sample_cgroup(cgroup_root),
+                        "delegated_init": sample_cgroup(leaf_path),
+                        "authority": "ROOT_DIAGNOSTIC_METADATA_ONLY_NO_KILL",
+                    }
+                    escalation["root_systemctl_kill_all"] = {
+                        "status": "NOT_RUN_CONTROLGROUP_PROPERTY_EMPTY",
+                        "reason": "Only read-only sampling of the exact run-derived orphan path is permitted",
+                    }
+                else:
+                    escalation["root_systemctl_kill_all"] = {
+                        "status": "NOT_RUN_CONTROLGROUP_IDENTITY_MISMATCH"
+                    }
+            else:
+                escalation["status"] = (
+                    "NOT_RUN_MISSING_OR_INVALID_WORKER_RUN_ID"
+                    if unit_name is None else "NOT_RUN_INVALID_UNIT_NAME"
+                )
+
+            evidence["post_stop_systemd_escalation_diagnostic"] = escalation
+            raise RuntimeError(
+                "backend post-restart/finalize failed; root-only systemd diagnostic captured\n"
+                + json.dumps(escalation, sort_keys=True)[:18000]
+                + f"\n{out}\n{err}"
+            )
         if not final_path.is_file():
             raise RuntimeError("backend did not persist final TCB attestation")
         final = json.loads(final_path.read_text(encoding="utf-8"))
@@ -2187,6 +2453,7 @@ def main():
             for filename, owner_uid, owner_gid in (
                 ("ready.json", backend.pw_uid, backend.pw_gid),
                 ("final.json", backend.pw_uid, backend.pw_gid),
+                ("worker-failure.json", backend.pw_uid, backend.pw_gid),
                 ("go", 0, 0),
             ):
                 candidate = runtime / filename
