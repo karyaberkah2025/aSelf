@@ -221,7 +221,7 @@ def test_cgroup_proof_snapshot_reads_pinned_memory_events(tmp_path):
         "cgroup.events": "populated 0\n",
         "cgroup.procs": "",
         "pids.current": "0\n",
-        "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 3\n",
+        "memory.events": "low 0\nhigh 0\nmax 0\noom 0\noom_kill 3\noom_group_kill 0\n",
     }
     for name, value in contents.items():
         (root / name).write_text(value, encoding="ascii")
