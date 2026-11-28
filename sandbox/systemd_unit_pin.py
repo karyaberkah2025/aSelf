@@ -207,6 +207,7 @@ class SystemdUnitPin:
                             expected_sender=self.systemd_owner,
                             expected_unit=self.unit_name,
                             expected_job_path=expected_job_path,
+                            operation=method,
                         )
                     except JobRemovedSignalError as exc:
                         raise SystemdUnitPinError(str(exc)) from exc
