@@ -17,7 +17,8 @@ Group=frontier-backend
 # Unit inactivity is administrative state only; finalization still requires
 # the pinned run-envelope subtree to be empty and its identity to match.
 ExecStart=/usr/bin/sleep infinity
-# The root-owned helper enables cpu/memory/pids, creates the worker leaf,\n# and reserves cgroup.kill for systemd PID 1.
+# The root-owned helper enables cpu/memory/pids, creates the worker leaf,
+# and reserves cgroup.kill for systemd PID 1.
 ExecStartPost=+/usr/bin/python3 /usr/libexec/frontier-tcb/setup-worker-cgroup
 Restart=no
 
