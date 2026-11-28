@@ -320,7 +320,8 @@ def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
     changed["uid"] = 65533
     second, _ = controller._canonical_policy_digest(changed)
     assert first != second
-    assert policy["Type"] == "exec"
+    assert policy["Type"] == "oneshot"
+    assert policy["RemainAfterExit"] == "yes"
     assert policy["Restart"] == "no"
     assert policy["Delegate"] == "yes"
     assert policy["DelegateSubgroup"] == "init"
@@ -333,12 +334,14 @@ def test_run_template_pins_one_shot_control_group_lifecycle():
     unit = (Path(__file__).resolve().parents[1] / "systemd/frontier-run@.service").read_text(
         encoding="utf-8"
     )
-    assert "Type=exec" in unit
+    assert "Type=oneshot" in unit
+    assert "RemainAfterExit=yes" in unit
     assert "Restart=no" in unit
     assert "KillMode=control-group" in unit
     assert "OOMPolicy=kill" in unit
-    assert "ExecStart=/usr/bin/sleep infinity" in unit
-    assert "MainPID must never be treated as worker identity" in unit
+    assert "ExecStart=/usr/bin/true" in unit
+    assert "sleep infinity" not in unit
+    assert "no keeper process is placed inside init" in unit
 
 
 def test_host_cgroup_tree_proves_worker_cannot_write_outside_envelope():
@@ -448,7 +451,8 @@ def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
     controller._runs = {run_id: handle}
     handle.identity.unit_name = "frontier-run@unit.service"
     handle.unit_policy = {
-        "Type": "exec",
+        "Type": "oneshot",
+        "RemainAfterExit": "yes",
         "Restart": "no",
         "User": "frontier-backend",
         "Slice": "system-frontierruntime.slice",

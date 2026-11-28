@@ -4,16 +4,15 @@ After=systemd-user-sessions.service
 Documentation=man:systemd.service(5)
 
 [Service]
-Type=exec
+Type=oneshot
 Slice=system-frontierruntime.slice
 User=frontier-backend
 Group=frontier-backend
-# ExecStart is a cgroup-owning placeholder, not the enrolled worker.
-# MainPID must never be treated as worker identity. The TCB's worker identity
-# comes from the native clone3 enrollment and the signed run record.
-# Unit inactivity is administrative state only; finalization still requires
-# the pinned run-envelope subtree to be empty and its identity to match.
-ExecStart=/usr/bin/sleep infinity
+# The control command exits immediately but the service remains active/exited.
+# This keeps the Unit and cgroup root pinned while backend terminates only the
+# delegated init subtree; no keeper process is placed inside init.
+ExecStart=/usr/bin/true
+RemainAfterExit=yes
 Restart=no
 
 # TCB owns the start/stop decision. This root-installed template fixes the

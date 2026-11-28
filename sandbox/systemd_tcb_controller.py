@@ -528,7 +528,8 @@ class SystemdTcbController:
         """Return the exact TCB-controlled policy fields the backend must bind."""
         return {
             "systemd_unit_policy": {
-                "Type": "exec",
+                "Type": "oneshot",
+                "RemainAfterExit": "yes",
                 "Restart": "no",
                 "User": "frontier-backend",
                 "Slice": PurePosixPath(self.delegated_parent).name,
