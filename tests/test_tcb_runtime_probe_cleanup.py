@@ -19,16 +19,26 @@ def test_runtime_probe_binds_unit_slice_and_worker_leaf_to_same_delegated_slice(
         Path(__file__).resolve().parents[1] / "systemd/frontier-run@.service"
     ).read_text(encoding="utf-8")
     delegated_slice = "system-frontierdeadbeef01.slice"
+    helper_path = (
+        "/usr/libexec/frontier-tcb-runtime-deadbeef01/setup-worker-cgroup"
+    )
 
-    bound = _bind_run_template_to_delegated_slice(template, delegated_slice)
+    bound = _bind_run_template_to_delegated_slice(
+        template, delegated_slice, helper_path
+    )
 
     assert f"Slice={delegated_slice}" in bound
-    assert (
-        f"/sys/fs/cgroup/system.slice/{delegated_slice}/%n/init" in bound
-    )
+    assert f"ExecStartPost=+/usr/bin/python3 {helper_path}" in bound
     assert "system-frontierruntime.slice" not in bound
+    assert "/sys/fs/cgroup/system.slice/" not in bound
     with pytest.raises(ValueError, match="canonical probe slice"):
-        _bind_run_template_to_delegated_slice(template, "system-frontier.slice")
+        _bind_run_template_to_delegated_slice(
+            template, "system-frontier.slice", helper_path
+        )
+    with pytest.raises(ValueError, match="canonical probe path"):
+        _bind_run_template_to_delegated_slice(
+            template, delegated_slice, "/tmp/untrusted-helper"
+        )
 
 
 def test_cleanup_never_removes_a_path_not_created_by_the_probe(tmp_path: Path):
