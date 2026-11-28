@@ -1344,56 +1344,48 @@ def test_controller_close_attempts_all_fds_and_retains_uncertain_pending_pin(mon
 
 
 
-def test_delegated_leaf_snapshot_probes_cgroup_kill_open_without_writing(tmp_path):
-    leaf = tmp_path / "init"
-    leaf.mkdir()
-    (leaf / "cgroup.kill").write_text("sentinel", encoding="ascii")
-    (leaf / "cgroup.events").write_text("populated 0\n", encoding="ascii")
-    (leaf / "cgroup.procs").write_text("", encoding="ascii")
-    (leaf / "pids.current").write_text("0\n", encoding="ascii")
-    leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        snapshot = SystemdTcbController._read_leaf_cgroup_diagnostic(
-            SimpleNamespace(leaf_fd=leaf_fd), proc_root=tmp_path / "proc"
-        )
-        probe = snapshot["cgroup_kill_control"]
-        assert probe["present"] is True
-        assert probe["regular"] is True
-        assert probe["write_open"] == "ALLOWED_NO_WRITE"
-        assert probe["write_performed"] is False
-        assert (leaf / "cgroup.kill").read_text(encoding="ascii") == "sentinel"
-    finally:
-        os.close(leaf_fd)
-
-
-def test_delegated_leaf_snapshot_records_cgroup_kill_open_denial_without_writing(tmp_path, monkeypatch):
-    import errno
-
+def test_delegated_leaf_snapshot_records_pid1_only_cgroup_kill_authority(tmp_path):
     leaf = tmp_path / "init"
     leaf.mkdir()
     kill_file = leaf / "cgroup.kill"
     kill_file.write_text("sentinel", encoding="ascii")
+    kill_file.chmod(0o200)
     (leaf / "cgroup.events").write_text("populated 0\n", encoding="ascii")
     (leaf / "cgroup.procs").write_text("", encoding="ascii")
     (leaf / "pids.current").write_text("0\n", encoding="ascii")
     leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    real_open = os.open
-
-    def deny_kill_open(path, flags, *args, **kwargs):
-        if path == "cgroup.kill" and kwargs.get("dir_fd") == leaf_fd and flags & os.O_WRONLY:
-            raise PermissionError(errno.EACCES, "synthetic DAC denial", str(path))
-        return real_open(path, flags, *args, **kwargs)
-
-    monkeypatch.setattr(os, "open", deny_kill_open)
     try:
         snapshot = SystemdTcbController._read_leaf_cgroup_diagnostic(
             SimpleNamespace(leaf_fd=leaf_fd), proc_root=tmp_path / "proc"
         )
         probe = snapshot["cgroup_kill_control"]
+        assert probe["authority"] == "SYSTEMD_PID1_ONLY"
         assert probe["present"] is True
-        assert probe["write_open"] == "DENIED"
-        assert probe["errno"] == errno.EACCES
+        assert probe["regular"] is True
+        assert probe["write_open"] == "NOT_ATTEMPTED_TCB_READ_ONLY"
         assert probe["write_performed"] is False
-        assert kill_file.read_text(encoding="ascii") == "sentinel"
+        assert probe["mode"] == "0o200"
+        assert (leaf / "cgroup.kill").stat().st_mode & 0o777 == 0o200
+    finally:
+        os.close(leaf_fd)
+
+
+def test_pid1_cgroup_kill_verifier_rejects_non_root_writer(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    leaf = tmp_path / "init"
+    leaf.mkdir()
+    leaf_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    fake = SimpleNamespace(
+        st_mode=stat.S_IFREG | 0o200,
+        st_uid=os.getuid() + 1000,
+        st_gid=os.getgid() + 1000,
+    )
+    monkeypatch.setattr(os, "stat", lambda *_args, **_kwargs: fake)
+    try:
+        with pytest.raises(TcbBlocked, match="sole cgroup.kill writer"):
+            SystemdTcbController._verify_systemd_pid1_kill_control(
+                leaf_fd, name="cgroup.kill"
+            )
     finally:
         os.close(leaf_fd)
