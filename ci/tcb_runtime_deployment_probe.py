@@ -72,36 +72,38 @@ def _diagnostic_cgroup_paths(
 
 
 def _bind_run_template_to_delegated_slice(
-    template_source: str, delegated_slice: str
+    template_source: str, delegated_slice: str, worker_cgroup_helper: str
 ) -> str:
-    """Bind both the unit Slice and its worker leaf path to one isolated slice."""
+    """Bind the unit to its isolated slice and immutable root setup helper."""
     if type(template_source) is not str:
         raise TypeError("run-unit template source must be a string")
     if type(delegated_slice) is not str or re.fullmatch(
         r"system-frontier[0-9a-f]{10}[.]slice", delegated_slice, re.ASCII
     ) is None:
         raise ValueError("delegated slice name is not a canonical probe slice")
+    if type(worker_cgroup_helper) is not str or re.fullmatch(
+        r"/usr/libexec/frontier-tcb-runtime-[0-9a-f]{10}/setup-worker-cgroup",
+        worker_cgroup_helper,
+        re.ASCII,
+    ) is None:
+        raise ValueError("worker cgroup helper path is not a canonical probe path")
     replacements = (
+        ("Slice=system-frontierruntime.slice", f"Slice={delegated_slice}"),
         (
-            "Slice=system-frontierruntime.slice",
-            f"Slice={delegated_slice}",
-        ),
-        (
-            "/sys/fs/cgroup/system.slice/system-frontierruntime.slice/",
-            f"/sys/fs/cgroup/system.slice/{delegated_slice}/",
+            "ExecStartPost=+/usr/bin/python3 /usr/libexec/frontier-tcb/setup-worker-cgroup",
+            f"ExecStartPost=+/usr/bin/python3 {worker_cgroup_helper}",
         ),
     )
     for old, new in replacements:
         if template_source.count(old) != 1:
-            raise RuntimeError(
-                "run-unit template must contain exactly one canonical slice binding"
-            )
+            raise RuntimeError("run-unit template does not contain one canonical setup binding")
         template_source = template_source.replace(old, new, 1)
     if (
         "system-frontierruntime.slice" in template_source
-        or f"/sys/fs/cgroup/system.slice/{delegated_slice}/%n/init" not in template_source
+        or "/usr/libexec/frontier-tcb/setup-worker-cgroup" in template_source
+        or f"ExecStartPost=+/usr/bin/python3 {worker_cgroup_helper}" not in template_source
     ):
-        raise RuntimeError("run-unit template slice and worker leaf paths diverged")
+        raise RuntimeError("run-unit slice or root setup helper binding diverged")
     return template_source
 
 
@@ -1462,6 +1464,12 @@ def main():
         wrapper_path = libexec / "daemon-wrapper"
         write(wrapper_path, wrapper, 0o755, 0, 0)
 
+        worker_cgroup_helper_path = libexec / "setup-worker-cgroup"
+        worker_cgroup_helper_source = (
+            REPO / "sandbox/setup_worker_cgroup.py"
+        ).read_bytes()
+        write(worker_cgroup_helper_path, worker_cgroup_helper_source, 0o755, 0, 0)
+
         anchor_wrapper_path = libexec / "anchor-wrapper"
         anchor_wrapper = (
             "#!/bin/sh\n"
@@ -1521,7 +1529,7 @@ def main():
         _register_owned_path(service_path, owned_paths)
         template_source = (REPO / "systemd/frontier-run@.service").read_text(encoding="utf-8")
         template_source = _bind_run_template_to_delegated_slice(
-            template_source, delegated_slice
+            template_source, delegated_slice, str(worker_cgroup_helper_path)
         )
         write(run_template_path, template_source.encode(), 0o644, 0, 0)
         _register_owned_path(run_template_path, owned_paths)
