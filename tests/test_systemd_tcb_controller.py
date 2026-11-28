@@ -445,7 +445,7 @@ def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
     assert policy["Restart"] == "no"
     assert policy["Slice"] == "system-frontiertest.slice"
     assert policy["Delegate"] is True
-    assert policy["DelegateSubgroup"] == "init"
+    assert policy["DelegateSubgroup"] == "keeper"
     assert policy["KillMode"] == "control-group"
     assert policy["KillSignal"] == 15
     assert policy["FinalKillSignal"] == 9
@@ -472,6 +472,9 @@ def test_run_template_pins_one_shot_control_group_lifecycle():
     assert "TimeoutStopFailureMode=terminate" in unit
     assert "OOMPolicy=kill" in unit
     assert "ExecStart=/usr/bin/sleep infinity" in unit
+    assert "DelegateSubgroup=keeper" in unit
+    assert "ExecStartPost=/usr/bin/mkdir -m 0700" in unit
+    assert "/%n/init" in unit
     assert "MainPID must never be treated as worker identity" in unit
 
 
@@ -482,7 +485,7 @@ def test_pinned_dbus_policy_rejects_dropins_and_daemon_reload_drift():
         "Type": "exec",
         "ExitType": "cgroup",
         "Delegate": True,
-        "DelegateSubgroup": "init",
+        "DelegateSubgroup": "keeper",
         "Slice": "system-frontiertest.slice",
         "SendSIGKILL": True,
         "KillSignal": 15,
@@ -613,7 +616,7 @@ def test_initial_systemd_policy_read_uses_typed_properties_and_exact_invocation(
         "Type": "exec",
         "ExitType": "cgroup",
         "Delegate": True,
-        "DelegateSubgroup": "init",
+        "DelegateSubgroup": "keeper",
         "Slice": "system-frontiertest.slice",
         "DropInPaths": [],
         "NeedDaemonReload": False,
@@ -814,7 +817,7 @@ def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
         "Slice": "system-frontiertest.slice",
         "Group": "frontier-backend",
         "Delegate": True,
-        "DelegateSubgroup": "init",
+        "DelegateSubgroup": "keeper",
         "KillMode": "control-group",
         "KillSignal": 15,
         "FinalKillSignal": 9,
@@ -906,7 +909,7 @@ def test_tcb_rejects_unit_root_limits_more_permissive_than_manifest(tmp_path):
         "Slice": "system-frontiertest.slice",
         "Group": "frontier-backend",
         "Delegate": "yes",
-        "DelegateSubgroup": "init",
+        "DelegateSubgroup": "keeper",
         "KillMode": "control-group",
         "TimeoutStopUSec": "5s",
         "TasksMax": str(SandboxLimits().pids_max),
