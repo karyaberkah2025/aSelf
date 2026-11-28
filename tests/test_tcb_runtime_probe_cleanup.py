@@ -3,7 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-from ci.tcb_runtime_deployment_probe import _register_owned_path, _remove_owned_path, _termination_mode_is_closed
+from ci.tcb_runtime_deployment_probe import (
+    _register_owned_path,
+    _remove_owned_path,
+    _termination_mode_is_closed,
+    backend_probe_source,
+)
 
 
 def test_cleanup_never_removes_a_path_not_created_by_the_probe(tmp_path: Path):
@@ -338,3 +343,19 @@ def test_cleanup_refuses_parent_owner_change_when_root_can_chown(tmp_path: Path)
             entry = registry.pop(owned, None)
             if entry is not None:
                 entry.close()
+
+
+def test_backend_probe_source_generates_compilable_python(tmp_path: Path):
+    generated = backend_probe_source(
+        repo_path=tmp_path,
+        runtime=tmp_path / "runtime",
+        ready=tmp_path / "ready.json",
+        go=tmp_path / "go",
+        final_path=tmp_path / "final.json",
+        run_id="run-" + "a" * 24,
+        socket_path=tmp_path / "tcb.sock",
+    )
+
+    compile(generated, "<generated-tcb-backend-probe>", "exec")
+    assert 'self.input_bytes = b"{}"' in generated
+    assert "self.objects = {}" in generated
