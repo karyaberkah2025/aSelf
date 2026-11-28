@@ -278,6 +278,7 @@ jobs:
             artifacts/worker-syscall-inventory.sha256
             artifacts/root-only-cleanup.junit.xml
             artifacts/clone3-build.json
+            artifacts/tcb-runtime-deployment.log
             evidence/*.json
             evidence/*.log
             evidence/*.txt
