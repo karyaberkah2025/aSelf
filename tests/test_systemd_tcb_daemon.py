@@ -985,13 +985,12 @@ def test_failed_enrollment_rollback_retains_handle_when_stop_is_ambiguous(monkey
 
         assert run_id in controller._runs
         assert controller.close_called is False
-        assert daemon.startup_recovery == [{
-            "run_id": run_id,
-            "unit_name": "frontier-run@" + run_id + ".service",
-            "status": "PENDING_TCB_CLEANUP",
-            "reason": pytest.approx if False else daemon.startup_recovery[0]["reason"],
-        }]
-        assert "ambiguous Stop" in daemon.startup_recovery[0]["reason"]
+        assert len(daemon.startup_recovery) == 1
+        pending = daemon.startup_recovery[0]
+        assert pending["run_id"] == run_id
+        assert pending["unit_name"] == "frontier-run@" + run_id + ".service"
+        assert pending["status"] == "PENDING_TCB_CLEANUP"
+        assert "ambiguous Stop" in pending["reason"]
         assert run_id not in daemon._operation_capabilities
         assert any("identity-bearing handle retained" in note for note in caught.value.__notes__)
         with pytest.raises(OSError):
