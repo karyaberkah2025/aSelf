@@ -466,6 +466,8 @@ def test_run_template_pins_one_shot_control_group_lifecycle():
     assert "Type=exec" in unit
     assert "ExitType=cgroup" in unit
     assert "Restart=no" in unit
+    assert "ExecStartPost=+/usr/bin/python3 /usr/libexec/frontier-tcb/setup-worker-cgroup" in unit
+    assert "ExecStartPost=/usr/bin/mkdir" not in unit
     assert "KillMode=control-group" in unit
     assert "KillSignal=SIGTERM" in unit
     assert "FinalKillSignal=SIGKILL" in unit
