@@ -2910,13 +2910,13 @@ class SandboxExecutionBackend:
         native_launcher_fd: int | None = None,
         process_pidfd: int | None = None,
         worker_pidfd: int | None = None,
-        tcb_cgroup_kill_fd: int | None = None,
     ) -> dict[str, Any]:
         """Finalize one run exactly once and return supervisor-owned observations.
 
-        Resource usage is sampled while the cgroup still exists. cgroup.kill plus
-        a verified `populated 0` is the sole termination authority. A failed
-        verification never permits cgroup removal or workspace deletion.
+        For externally managed TCB runs, only systemd PID 1 performs cgroup
+        termination through the exact TCB StopUnit transaction. The backend
+        never writes cgroup.kill in parallel with that transaction.
+        A failed verification never permits cgroup removal or workspace deletion.
         """
         resource_usage: dict[str, int] = {}
         resource_usage_error: str | None = None
@@ -2936,17 +2936,11 @@ class SandboxExecutionBackend:
                     resource_usage = self.cgroup.resource_usage(cgroup_leaf)
                 except Exception as exc:
                     resource_usage_error = f"{type(exc).__name__}: {exc}"
-            try:
-                if tcb_cgroup_kill_fd is None:
-                    raise SandboxUnavailable("retained backend cgroup termination FD is unavailable")
-                backend_cgroup_termination = _kill_backend_owned_tcb_leaf(
-                    tcb_run, tcb_cgroup_kill_fd
-                )
-            except Exception as kill_exc:
-                backend_cgroup_termination = {
-                    "status": "FAILED",
-                    "error": f"{type(kill_exc).__name__}: {str(kill_exc)[:512]}",
-                }
+            backend_cgroup_termination = {
+                "status": "DELEGATED_TO_SYSTEMD_PID1_STOPUNIT",
+                "writer": "systemd-pid1",
+                "backend_write_attempted": False,
+            }
             try:
                 tcb_attestation = dict(self.tcb_client.finalize(tcb_run))
                 observation = tcb_attestation.get("observation", {})
@@ -3190,7 +3184,6 @@ class SandboxExecutionBackend:
                 interpreter_fd,
                 native_launcher_fd,
                 worker_pidfd,
-                tcb_cgroup_kill_fd,
             )
             if item is not None
         }:
@@ -3281,7 +3274,6 @@ class SandboxExecutionBackend:
         cgroup_leaf: Path | None = None
         workspace: Path | None = None
         tcb_run: RemoteTcbRun | None = None
-        tcb_cgroup_kill_fd: int | None = None
         payload_fd: int | None = None
         payload_binding: dict[str, Any] | None = None
         worker_source_bytes: bytes | None = None
@@ -3626,12 +3618,7 @@ class SandboxExecutionBackend:
                         "TCB rejected cgroup resource-control read-back; worker NOT_RUN: "
                         + repr(prelaunch_policy)
                     )
-                # Keep a non-inheritable directory FD for the backend-owned
-                # cgroup.kill operation. It is never included in worker FDs.
-                tcb_cgroup_kill_fd = os.dup(tcb_run.leaf_fd)
-                os.set_inheritable(tcb_cgroup_kill_fd, False)
-                if os.get_inheritable(tcb_cgroup_kill_fd):
-                    raise SandboxUnavailable("backend cgroup termination FD became inheritable")
+                # TCB owns lifecycle; systemd PID 1 is the sole cgroup.kill writer.
                 workspace = self._prepare_workspace(
                     source_artifact_id,
                     input_artifact_id,
@@ -3889,7 +3876,6 @@ class SandboxExecutionBackend:
                 native_launcher_fd=native_launcher_fd,
                 process_pidfd=process_pidfd,
                 worker_pidfd=worker_pidfd,
-                tcb_cgroup_kill_fd=tcb_cgroup_kill_fd,
             )
             cleanup_done = True
             exit_code = cleanup_evidence["process_exit_code"]
@@ -4001,5 +3987,4 @@ class SandboxExecutionBackend:
                     native_launcher_fd=native_launcher_fd,
                     process_pidfd=process_pidfd,
                     worker_pidfd=worker_pidfd,
-                    tcb_cgroup_kill_fd=tcb_cgroup_kill_fd,
                 )
