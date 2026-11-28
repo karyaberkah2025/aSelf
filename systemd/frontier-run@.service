@@ -18,7 +18,7 @@ Group=frontier-backend
 # the pinned run-envelope subtree to be empty and its identity to match.
 ExecStart=/usr/bin/sleep infinity
 # Create a sibling worker leaf; the keeper stays isolated in /keeper.
-ExecStartPost=/usr/bin/mkdir -m 0700 /sys/fs/cgroup/system.slice/system-frontierruntime.slice/%n/init
+ExecStartPost=/usr/bin/mkdir -m 0750 /sys/fs/cgroup/system.slice/system-frontierruntime.slice/%n/init
 Restart=no
 
 # TCB owns the start/stop decision. This root-installed template fixes the
