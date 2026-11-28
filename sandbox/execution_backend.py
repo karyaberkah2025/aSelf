@@ -3095,7 +3095,6 @@ class SandboxExecutionBackend:
                 interpreter_fd,
                 native_launcher_fd,
                 worker_pidfd,
-                tcb_cgroup_kill_fd,
             )
             if item is not None
         }:
