@@ -35,6 +35,21 @@ def test_non_done_expected_job_result_is_rejected(result):
         _validate((77, JOB, UNIT, result))
 
 
+def test_failed_start_job_is_not_misreported_as_stop():
+    with pytest.raises(
+        JobRemovedSignalError,
+        match="systemd StartUnit job completed with non-success result 'failed'",
+    ):
+        validate_job_removed(
+            sender=SENDER,
+            body=(77, JOB, UNIT, "failed"),
+            expected_sender=SENDER,
+            expected_unit=UNIT,
+            expected_job_path=JOB,
+            operation="StartUnit",
+        )
+
+
 def test_other_job_for_same_unit_is_ignored():
     assert _validate((76, "/org/freedesktop/systemd1/job/76", UNIT, "done")) is None
 
