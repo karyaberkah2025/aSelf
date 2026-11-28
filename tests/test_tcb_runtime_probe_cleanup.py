@@ -3,12 +3,32 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from ci.tcb_runtime_deployment_probe import (
+    _bind_run_template_to_delegated_slice,
     _register_owned_path,
     _remove_owned_path,
     _termination_mode_is_closed,
     backend_probe_source,
 )
+
+
+def test_runtime_probe_binds_unit_slice_and_worker_leaf_to_same_delegated_slice():
+    template = (
+        Path(__file__).resolve().parents[1] / "systemd/frontier-run@.service"
+    ).read_text(encoding="utf-8")
+    delegated_slice = "system-frontierdeadbeef01.slice"
+
+    bound = _bind_run_template_to_delegated_slice(template, delegated_slice)
+
+    assert f"Slice={delegated_slice}" in bound
+    assert (
+        f"/sys/fs/cgroup/system.slice/{delegated_slice}/%n/init" in bound
+    )
+    assert "system-frontierruntime.slice" not in bound
+    with pytest.raises(ValueError, match="canonical probe slice"):
+        _bind_run_template_to_delegated_slice(template, "system-frontier.slice")
 
 
 def test_cleanup_never_removes_a_path_not_created_by_the_probe(tmp_path: Path):
