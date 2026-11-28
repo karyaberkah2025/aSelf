@@ -476,8 +476,10 @@ def test_run_template_pins_one_shot_control_group_lifecycle():
     assert "OOMPolicy=kill" in unit
     assert "ExecStart=/usr/bin/sleep infinity" in unit
     assert "DelegateSubgroup=keeper" in unit
-    assert "ExecStartPost=/usr/bin/mkdir -m 0750" in unit
-    assert "/%n/init" in unit
+    assert "ExecStartPost=/usr/bin/mkdir -m 0750" not in unit
+    # The helper creates the exact init leaf relative to the pinned unit cgroup.
+    # The unit template must not construct a path with an unescaped specifier.
+    assert "%n/init" not in unit
     assert "MainPID must never be treated as worker identity" in unit
 
 
