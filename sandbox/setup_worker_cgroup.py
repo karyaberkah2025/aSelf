@@ -24,14 +24,13 @@ _CONTROL_ROOT = "/sys/fs/cgroup"
 
 
 def _unified_cgroup_path(raw: str) -> str:
-    matches = []
-    for line in raw.splitlines():
-        fields = line.split(":", 2)
-        if len(fields) == 3 and fields[0] == "0" and fields[1] == "":
-            matches.append(fields[2])
-    if len(matches) != 1:
+    lines = raw.splitlines()
+    if len(lines) != 1:
+        raise RuntimeError("process must use only the unified cgroup hierarchy")
+    fields = lines[0].split(":", 2)
+    if len(fields) != 3 or fields[0] != "0" or fields[1] != "":
         raise RuntimeError("process must have exactly one unified cgroup membership")
-    path = matches[0]
+    path = fields[2]
     if (
         not path.startswith("/")
         or path.endswith("/")
@@ -249,7 +248,8 @@ def prepare_worker_cgroup(
 
 def main() -> int:
     try:
-        raw = open("/proc/self/cgroup", "r", encoding="ascii").read()
+        with open("/proc/self/cgroup", "r", encoding="ascii") as stream:
+            raw = stream.read()
         cgroup_path = _unified_cgroup_path(raw)
         import pwd
 
