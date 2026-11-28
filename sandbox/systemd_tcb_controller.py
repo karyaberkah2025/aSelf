@@ -103,6 +103,85 @@ class TcbBlocked(RuntimeError):
     """TCB admission or finalization failed closed."""
 
 
+def _acquire_unit_pin(
+    handle,
+    pending_unit_pins: dict[str, object],
+    run_id: str,
+    unit_name: str,
+    timeout_seconds: float,
+    factory,
+):
+    """Transfer one unambiguous UnitPin owner to the active run handle.
+
+    A closed handle pointer is cleared before creating/recovering a new pin.
+    The pending map is a transfer slot, not a second owner. Unknown close
+    state or two distinct live pins is a hard invariant failure.
+    """
+    def state_of(pin):
+        if pin is None:
+            return "NONE"
+        closed = getattr(pin, "_closed", None)
+        if closed is True:
+            return "RELEASED"
+        if closed is not False:
+            return "UNKNOWN"
+
+        close_state = getattr(pin, "_close_state", None)
+        if close_state in ("RELEASING", "GC_UNPROVEN"):
+            try:
+                pin.close()
+            except Exception as exc:
+                raise TcbBlocked(
+                    "UnitPin release remains uncertain; refusing to reuse it"
+                ) from exc
+            if getattr(pin, "_closed", None) is True:
+                return "RELEASED"
+            raise TcbBlocked(
+                "UnitPin close retry did not establish RELEASED state"
+            )
+        if close_state not in (None, "HELD"):
+            return "UNKNOWN"
+        return "LIVE"
+
+    current = handle.systemd_pin
+    pending = pending_unit_pins.get(run_id)
+    current_state = state_of(current)
+    pending_state = state_of(pending)
+
+    if current_state == "LIVE":
+        if pending is current:
+            pending_unit_pins.pop(run_id, None)
+        elif pending_state == "LIVE":
+            raise TcbBlocked("two distinct live UnitPin owners exist for one run")
+        elif pending is not None and pending_state == "UNKNOWN":
+            raise TcbBlocked("pending UnitPin close state is unknown")
+        elif pending_state == "RELEASED":
+            pending_unit_pins.pop(run_id, None)
+        return current
+
+    if current_state == "UNKNOWN":
+        raise TcbBlocked("run handle UnitPin close state is unknown")
+    if current_state == "RELEASED":
+        handle.systemd_pin = None
+        if pending is current:
+            pending_unit_pins.pop(run_id, None)
+
+    pending = pending_unit_pins.pop(run_id, None)
+    pending_state = state_of(pending)
+    if pending_state == "LIVE":
+        handle.systemd_pin = pending
+        return pending
+    if pending_state == "UNKNOWN":
+        pending_unit_pins[run_id] = pending
+        raise TcbBlocked("pending UnitPin close state is unknown")
+
+    pin = factory(unit_name, timeout=timeout_seconds)
+    if getattr(pin, "_closed", None) is not False:
+        raise TcbBlocked("new UnitPin did not establish a live ownership state")
+    handle.systemd_pin = pin
+    return pin
+
+
 @dataclass(frozen=True)
 class SystemdTcbLimits:
     # Align fixed unit ceilings with the backend's default cgroup contract.
@@ -602,7 +681,7 @@ class SystemdTcbController:
                 ).name,
                 "Group": "frontier-backend",
                 "Delegate": True,
-                "DelegateSubgroup": "init",
+                "DelegateSubgroup": "keeper",
                 "KillMode": "control-group",
                 "KillSignal": 15,
                 "FinalKillSignal": 9,
@@ -1301,9 +1380,15 @@ class SystemdTcbController:
                 if fields[0] in memory_events:
                     raise ValueError("duplicate memory.events key")
                 memory_events[fields[0]] = int(fields[1], 10)
-            oom_kill_count = memory_events.get("oom_kill")
-            if type(oom_kill_count) is not int or oom_kill_count < 0:
-                raise ValueError("memory.events omitted a valid oom_kill counter")
+            required_memory_events = ("oom", "oom_kill", "oom_group_kill")
+            if any(
+                type(memory_events.get(key)) is not int or memory_events[key] < 0
+                for key in required_memory_events
+            ):
+                raise ValueError("memory.events omitted a valid required OOM counter")
+            oom_count = memory_events["oom"]
+            oom_kill_count = memory_events["oom_kill"]
+            oom_group_kill_count = memory_events["oom_group_kill"]
             populated = events.get("populated")
             pids_raw = reads["pids.current"].decode("ascii", "strict").strip()
             if not pids_raw.isdecimal():
@@ -1321,7 +1406,12 @@ class SystemdTcbController:
                 pre_stop_kill = {}
             return {
                 "state": state, "populated": populated, "procs_empty": procs_empty,
-                "pids_current": pids_current, "oom_kill_count": oom_kill_count,
+                "pids_current": pids_current, "oom_count": oom_count,
+                "oom_kill_count": oom_kill_count,
+                "oom_group_kill_count": oom_group_kill_count,
+                "memory_events": {
+                    key: memory_events[key] for key in required_memory_events
+                },
                 "root_dev": root_st.st_dev, "root_ino": root_st.st_ino, "parent_dev": parent_st.st_dev,
                 "parent_ino": parent_st.st_ino,
                 "leaf_diagnostic": leaf_diagnostic,
@@ -2669,18 +2759,16 @@ class SystemdTcbController:
             raise TcbBlocked("real Jeepney/SystemdUnitPin is required for StopUnit") from exc
 
         def unit_pin_factory(unit_name: str, *, timeout: float):
-            current = handle.systemd_pin
-            if current is not None and getattr(current, "_closed", False) is False:
-                return current
-            pending = self._pending_unit_pins.pop(identity.run_id, None)
-            if pending is not None and getattr(pending, "_closed", False) is False:
-                handle.systemd_pin = pending
-                return pending
-            pin = SystemdUnitPin(
-                unit_name, timeout=timeout, hold_ref=True
+            return _acquire_unit_pin(
+                handle,
+                self._pending_unit_pins,
+                identity.run_id,
+                unit_name,
+                timeout,
+                lambda name, *, timeout: SystemdUnitPin(
+                    name, timeout=timeout, hold_ref=True
+                ),
             )
-            handle.systemd_pin = pin
-            return pin
 
         handle.pre_stop_cgroup_kill_diagnostic = dict(
             self._read_leaf_cgroup_diagnostic(handle).get("cgroup_kill_control", {})
@@ -2705,21 +2793,53 @@ class SystemdTcbController:
             result = coordinator.execute()
         except StopRecoveryBlocked as exc:
             # The coordinator returns ownership of its still-live UnitPin on
-            # every blocked exit. Prefer that explicit handoff and retain it
-            # until retry succeeds or the run is deliberately quarantined.
+            # blocked exits. A successfully closed pin is not retained as a
+            # live handle or pending resource; an uncertain close remains owned.
             preserved_pin = getattr(exc, "unit_pin", None)
             if preserved_pin is not None:
                 handle.systemd_pin = preserved_pin
-            if (
-                handle.systemd_pin is not None
-                and getattr(handle.systemd_pin, "_closed", False) is False
+
+            current_pin = handle.systemd_pin
+            current_state = (
+                getattr(current_pin, "_closed", None)
+                if current_pin is not None else None
+            )
+            pending_pin = self._pending_unit_pins.get(identity.run_id)
+
+            if current_pin is not None and current_state is True:
+                handle.systemd_pin = None
+                if pending_pin is current_pin:
+                    self._pending_unit_pins.pop(identity.run_id, None)
+                current_pin = None
+            elif current_pin is not None and current_state is None:
+                raise TcbBlocked(
+                    "Stop recovery failed with unknown UnitPin ownership state"
+                ) from exc
+
+            if current_pin is not None and current_state is False:
+                self._pending_unit_pins[identity.run_id] = current_pin
+            elif (
+                pending_pin is not None
+                and getattr(pending_pin, "_closed", None) is True
             ):
-                self._pending_unit_pins[identity.run_id] = handle.systemd_pin
+                self._pending_unit_pins.pop(identity.run_id, None)
             raise TcbBlocked(f"StopUnit recovery is blocked: {exc}") from exc
         except JournalIntegrityError as exc:
             raise TcbBlocked(f"stop WAL verification failed: {exc}") from exc
 
         handle.systemd_pin = result.unit_pin
+        pending_pin = self._pending_unit_pins.get(identity.run_id)
+        if pending_pin is not None:
+            if pending_pin is result.unit_pin or getattr(pending_pin, "_closed", None) is True:
+                self._pending_unit_pins.pop(identity.run_id, None)
+            elif getattr(pending_pin, "_closed", None) is False:
+                raise TcbBlocked(
+                    "successful Stop recovery left a distinct live pending UnitPin"
+                )
+            else:
+                raise TcbBlocked(
+                    "successful Stop recovery left uncertain pending UnitPin ownership"
+                )
         handle.systemd_job_result = result.job_result
         handle.termination_mode = result.mode
         handle.stop_wal_sequence = result.wal_sequence
