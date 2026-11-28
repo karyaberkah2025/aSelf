@@ -1,0 +1,53 @@
+name: FRONTIER Linux lifecycle policy preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontier-linux-policy-preflight-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  policy-preflight:
+    name: AppArmor stack policy preflight (not runtime acceptance)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout exact triggering commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify source and tracked policy identity
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+          expected_blob="$(git rev-parse "HEAD:policy/frontier-ci-userns.apparmor")"
+          actual_blob="$(git hash-object policy/frontier-ci-userns.apparmor)"
+          test "${actual_blob}" = "${expected_blob}"
+          printf 'SOURCE_COMMIT=%s\n' "${GITHUB_SHA}"
+          printf 'POLICY_BLOB=%s\n' "${actual_blob}"
+          printf 'policy_hash_match=true\n'
+
+      - name: Require kernel AppArmor stacking feature
+        run: |
+          set -euo pipefail
+          feature=/sys/kernel/security/apparmor/features/domain/stack
+          test -r "${feature}"
+          printf 'APPARMOR_STACK_FEATURE=present\n'
+
+      - name: Parse policy without loading it into the runner
+        run: |
+          set -euo pipefail
+          command -v apparmor_parser
+          sudo apparmor_parser -Q -W policy/frontier-ci-userns.apparmor
+          printf 'APPARMOR_POLICY_PARSE=PASS\n'
