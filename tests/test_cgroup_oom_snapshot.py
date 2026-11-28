@@ -34,6 +34,7 @@ def test_pinned_cgroup_snapshot_reads_all_required_oom_counters(tmp_path):
         parent_st = os.fstat(parent_fd)
         handle = SimpleNamespace(
             root_pin=SimpleNamespace(fd=root_fd),
+            leaf_fd=root_fd,
             parent_pin=SimpleNamespace(fd=parent_fd),
             identity=SimpleNamespace(
                 cgroup_dev=root_st.st_dev,

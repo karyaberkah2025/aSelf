@@ -393,6 +393,37 @@ class StopRecoveryCoordinator:
             raise StopRecoveryBlocked("WAL STOP_INTENT does not bind the enrolled identity")
         return n_restarts
 
+    def _wait_for_unit_gc(self) -> None:
+        """Wait for systemd to unload the exact stopped Unit after UnitPin release.
+
+        systemd garbage collection is asynchronous. A transient GetUnit success
+        after Unref/connection close is not proof that GC failed permanently.
+        Only the exact NoSuchUnit result exposed as False by unit_is_loaded()
+        closes this gate; errors and malformed observations remain blocked.
+        """
+        deadline = self.clock() + self.timeout_seconds
+        while True:
+            try:
+                loaded = self.unit_is_loaded(self.identity.unit_name)
+            except Exception as exc:
+                raise StopRecoveryBlocked(
+                    "fresh NoSuchUnit observation is unavailable"
+                ) from exc
+
+            if loaded is False:
+                return
+            if loaded is not True:
+                raise StopRecoveryBlocked(
+                    "systemd Unit existence observation returned a non-boolean result"
+                )
+
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                raise StopRecoveryBlocked(
+                    "systemd Unit remained loaded after UnitPin release; GC is unproven"
+                )
+            self.sleep(min(0.05, remaining))
+
     def execute(self) -> StopRecoveryResult:
         pin = None
         try:
@@ -506,10 +537,40 @@ class StopRecoveryCoordinator:
                     # previously verified systemd GC cleanup) can bridge the
                     # disappearance. A pathname miss alone is insufficient.
                     path_absent = path_state == "absent"
-                    if not path_absent or not cleanup_entries:
+                    if not path_absent:
                         raise StopRecoveryBlocked(
-                            "NoSuchUnit is not accompanied by anchored cgroup cleanup evidence"
+                            "NoSuchUnit is not accompanied by an absent enrolled cgroup path"
                         )
+
+                    if not cleanup_entries:
+                        # A prior attempt may have released UnitPin and timed out
+                        # while systemd's asynchronous GC was pending. On retry,
+                        # exact NoSuchUnit plus anchored Stop/POST_STOP evidence and
+                        # the matching dead cgroup identity can complete cleanup.
+                        if snapshot.get("state") != "dead":
+                            raise StopRecoveryBlocked(
+                                "NoSuchUnit recovery without prior cleanup requires a dead cgroup"
+                            )
+                        head = self.journal.append(
+                            "CLEANUP_VERIFIED",
+                            {
+                                "mode": "VERIFIED_GC",
+                                "cgroup_state": "dead",
+                                "path_state": "absent",
+                                "root_dev": self.identity.cgroup_dev,
+                                "root_ino": self.identity.cgroup_ino,
+                                "parent_dev": self.identity.parent_dev,
+                                "parent_ino": self.identity.parent_ino,
+                                "job_path": job["job_path"],
+                                "oom_kill_count": None,
+                            },
+                        )
+                        head, entries = self.journal.verify()
+                        cleanup_entries = [
+                            entry for entry in entries
+                            if entry.event == "CLEANUP_VERIFIED"
+                        ]
+
                     cleanup = dict(cleanup_entries[-1].body)
                     direct_cleanup = (
                         cleanup.get("cgroup_state") == "empty"
@@ -731,16 +792,7 @@ class StopRecoveryCoordinator:
                     snapshot["oom_kill_count"] = None
                     pin.close()
                     pin = None
-                    try:
-                        loaded = self.unit_is_loaded(self.identity.unit_name)
-                    except Exception as exc:
-                        raise StopRecoveryBlocked(
-                            "fresh NoSuchUnit observation is unavailable"
-                        ) from exc
-                    if loaded is not False:
-                        raise StopRecoveryBlocked(
-                            "systemd Unit was not proven garbage-collected"
-                        )
+                    self._wait_for_unit_gc()
                     head, entries = self.journal.verify()
                     if entries[-1].event != "CLEANUP_VERIFIED" and entries[-1].event != "UNIT_GC_VERIFIED":
                         head = self.journal.append(
