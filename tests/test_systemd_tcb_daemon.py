@@ -552,7 +552,12 @@ def test_recovered_capabilities_wait_for_fresh_authenticated_reconnect(monkeypat
     assert run_id not in daemon._operation_capabilities
 
 
-def test_pending_rebind_is_autonomously_reaped_by_tcb_without_backend_capability(monkeypatch):
+@pytest.mark.parametrize(
+    "pending_status", ["CAPABILITY_REBIND_PENDING", "PENDING_TCB_CLEANUP"]
+)
+def test_pending_tcb_recovery_is_autonomously_reaped_without_backend_capability(
+    monkeypatch, pending_status
+):
     from types import SimpleNamespace
 
     daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
@@ -599,7 +604,7 @@ def test_pending_rebind_is_autonomously_reaped_by_tcb_without_backend_capability
     daemon.controller = Controller()
     daemon.startup_recovery = [{
         "run_id": run_id,
-        "status": "CAPABILITY_REBIND_PENDING",
+        "status": pending_status,
     }]
     daemon._operation_capabilities = {}
     daemon._pending_reap_retry_at = {}
@@ -621,7 +626,10 @@ def test_pending_rebind_is_autonomously_reaped_by_tcb_without_backend_capability
     assert not daemon._pending_reap_retry_at
 
 
-def test_pending_rebind_reaper_retries_without_restoring_peer_capability():
+@pytest.mark.parametrize(
+    "pending_status", ["CAPABILITY_REBIND_PENDING", "PENDING_TCB_CLEANUP"]
+)
+def test_pending_tcb_reaper_retries_without_restoring_peer_capability(pending_status):
     from types import SimpleNamespace
 
     daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
@@ -640,13 +648,13 @@ def test_pending_rebind_reaper_retries_without_restoring_peer_capability():
     daemon.controller = Controller()
     daemon.startup_recovery = [{
         "run_id": run_id,
-        "status": "CAPABILITY_REBIND_PENDING",
+        "status": pending_status,
     }]
     daemon._pending_reap_retry_at = {}
     daemon._pending_reap_attempts = {}
     daemon._reap_pending_recoveries()
 
-    assert daemon.startup_recovery[0]["status"] == "CAPABILITY_REBIND_PENDING"
+    assert daemon.startup_recovery[0]["status"] == pending_status
     assert "temporary systemd failure" in daemon.startup_recovery[0]["reason"]
     assert daemon._pending_reap_retry_at[run_id] > time.monotonic()
 
