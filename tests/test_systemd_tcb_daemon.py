@@ -927,7 +927,18 @@ def test_tcb_policy_binding_is_a_separate_authenticated_operation(monkeypatch):
 
 @pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
 def test_failed_enrollment_rollback_retains_handle_when_stop_is_ambiguous(monkeypatch):
+    from dataclasses import dataclass
     from types import SimpleNamespace
+
+    @dataclass(frozen=True)
+    class Identity:
+        run_id: str
+        unit_name: str
+
+    @dataclass(frozen=True)
+    class Signature:
+        key_id: str
+        signature: str
 
     run_id = "run-" + "f" * 24
     peer = (os.getpid(), os.getuid(), os.getgid())
@@ -935,6 +946,10 @@ def test_failed_enrollment_rollback_retains_handle_when_stop_is_ambiguous(monkey
     pidfd = os.pidfd_open(peer[0], 0)
 
     class Controller:
+        expected_public_key_fingerprint = "a" * 64
+        worker_uid = 65534
+        worker_gid = 65534
+
         def __init__(self):
             self._runs = {}
             self.close_called = False
@@ -942,10 +957,12 @@ def test_failed_enrollment_rollback_retains_handle_when_stop_is_ambiguous(monkey
 
         def begin_run(self, **_kwargs):
             handle = SimpleNamespace(
-                identity=SimpleNamespace(
+                identity=Identity(
                     run_id=run_id,
                     unit_name="frontier-run@" + run_id + ".service",
                 ),
+                enrollment_signature=Signature("test-key", "b" * 64),
+                leaf_path=Path("/unused/init"),
                 leaf_fd=payload_fd,
             )
             self._runs[run_id] = handle
