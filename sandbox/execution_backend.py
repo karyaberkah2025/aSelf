@@ -292,6 +292,166 @@ def _open_verified_tcb_cgroup_target(
                 except OSError:
                     pass
 
+def _read_cgroup_file_at(directory_fd: int, name: str, *, max_bytes: int = 65536) -> bytes:
+    """Read one allowlisted control file relative to a pinned cgroup directory."""
+    if type(name) is not str or name not in {
+        "cgroup.type", "cgroup.events", "cgroup.procs", "pids.current"
+    }:
+        raise ValueError("cgroup proof filename is not allowlisted")
+    fd = os.open(
+        name,
+        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        dir_fd=directory_fd,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SandboxUnavailable(f"{name} is not a regular cgroup control file")
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            block = os.read(fd, min(8192, max_bytes + 1 - size))
+            if not block:
+                break
+            chunks.append(block)
+            size += len(block)
+            if size > max_bytes:
+                raise SandboxUnavailable(f"{name} exceeded the cgroup evidence size limit")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _kill_backend_owned_tcb_leaf(
+    run: RemoteTcbRun,
+    leaf_directory_fd: int,
+    *,
+    timeout_seconds: float = 3.0,
+) -> dict[str, Any]:
+    """Kill only the exact TCB-enrolled init leaf through a backend-owned FD.
+
+    TCB retains StopUnit, WAL, and attestation authority. This operation uses
+    the backend's delegated DAC permission on the exact pinned init cgroup.
+    Worker access to this FD is prevented by the explicit FD allowlist and is
+    separately challenged by the runtime attack probe.
+    """
+    if (
+        type(timeout_seconds) not in (int, float)
+        or timeout_seconds <= 0
+        or not timeout_seconds < float("inf")
+    ):
+        raise ValueError("cgroup kill timeout must be finite and positive")
+    if type(leaf_directory_fd) is not int or leaf_directory_fd < 0:
+        raise SandboxUnavailable("backend cgroup termination FD is unavailable")
+    try:
+        run.identity.validate()
+    except (TypeError, ValueError) as exc:
+        raise SandboxUnavailable("TCB run identity is invalid before termination") from exc
+
+    leaf_path = Path(run.leaf_path)
+    expected_tail = (*Path(run.identity.control_group).parts[1:], "init")
+    if (
+        not leaf_path.is_absolute()
+        or leaf_path.name != "init"
+        or len(leaf_path.parts) <= len(expected_tail)
+        or leaf_path.parts[-len(expected_tail):] != expected_tail
+        or any(part in {"", ".", ".."} for part in leaf_path.parts)
+    ):
+        raise SandboxUnavailable("backend termination FD path is outside the exact enrolled init leaf")
+
+    try:
+        backend_st = os.fstat(leaf_directory_fd)
+        tcb_st = os.fstat(run.leaf_fd)
+        current_st = os.stat(leaf_path, follow_symlinks=False)
+    except OSError as exc:
+        raise SandboxUnavailable("cannot revalidate pinned backend/TCB cgroup directory identities") from exc
+    if (
+        not stat.S_ISDIR(backend_st.st_mode)
+        or not stat.S_ISDIR(tcb_st.st_mode)
+        or not stat.S_ISDIR(current_st.st_mode)
+        or (backend_st.st_dev, backend_st.st_ino) != (tcb_st.st_dev, tcb_st.st_ino)
+        or (backend_st.st_dev, backend_st.st_ino) != (current_st.st_dev, current_st.st_ino)
+        or backend_st.st_uid != os.getuid()
+        or backend_st.st_gid != os.getgid()
+    ):
+        raise SandboxUnavailable("backend termination FD no longer names the backend-owned enrolled init leaf")
+
+    cgroup_type = _read_cgroup_file_at(
+        leaf_directory_fd, "cgroup.type"
+    ).decode("ascii", "strict").strip()
+    if cgroup_type != "domain":
+        raise SandboxUnavailable(f"enrolled init cgroup is not a domain: {cgroup_type!r}")
+
+    kill_st = os.stat("cgroup.kill", dir_fd=leaf_directory_fd, follow_symlinks=False)
+    kill_mode = stat.S_IMODE(kill_st.st_mode)
+    if (
+        not stat.S_ISREG(kill_st.st_mode)
+        or kill_st.st_uid != os.getuid()
+        or kill_st.st_gid != os.getgid()
+        or not (kill_mode & stat.S_IWUSR)
+        or (kill_mode & (stat.S_IWGRP | stat.S_IWOTH))
+    ):
+        raise SandboxUnavailable("cgroup.kill is not writable exclusively by the trusted backend identity")
+
+    kill_fd = os.open(
+        "cgroup.kill",
+        os.O_WRONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        dir_fd=leaf_directory_fd,
+    )
+    try:
+        opened = os.fstat(kill_fd)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or (opened.st_dev, opened.st_ino) != (kill_st.st_dev, kill_st.st_ino)
+            or opened.st_uid != os.getuid()
+            or opened.st_gid != os.getgid()
+        ):
+            raise SandboxUnavailable("opened cgroup.kill identity differs from the pinned leaf entry")
+        written = os.write(kill_fd, b"1")
+        if written != 1:
+            raise OSError("short write to exact enrolled cgroup.kill")
+    finally:
+        os.close(kill_fd)
+
+    deadline = time.monotonic() + float(timeout_seconds)
+    last_state: dict[str, Any] = {}
+    while True:
+        events: dict[str, int] = {}
+        events_raw = _read_cgroup_file_at(leaf_directory_fd, "cgroup.events")
+        for line in events_raw.decode("ascii", "strict").splitlines():
+            fields = line.split()
+            if len(fields) != 2 or not fields[1].isdecimal() or fields[0] in events:
+                raise SandboxUnavailable("malformed or duplicate cgroup.events evidence")
+            events[fields[0]] = int(fields[1], 10)
+        procs_raw = _read_cgroup_file_at(leaf_directory_fd, "cgroup.procs")
+        pids_raw = _read_cgroup_file_at(
+            leaf_directory_fd, "pids.current"
+        ).decode("ascii", "strict").strip()
+        if not pids_raw.isdecimal() or "populated" not in events:
+            raise SandboxUnavailable("cgroup empty-state evidence is incomplete")
+        pids_current = int(pids_raw, 10)
+        last_state = {
+            "populated": events["populated"],
+            "direct_processes_empty": not procs_raw.strip(),
+            "pids_current": pids_current,
+            "leaf_dev": backend_st.st_dev,
+            "leaf_ino": backend_st.st_ino,
+        }
+        if events["populated"] == 0 and not procs_raw.strip() and pids_current == 0:
+            return {
+                "status": "KILL_REQUESTED_AND_EMPTY_VERIFIED",
+                "control": "cgroup.kill",
+                "write_bytes": written,
+                "evidence": last_state,
+            }
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                "backend cgroup.kill did not produce a complete empty-state proof: "
+                + repr(last_state)
+            )
+        time.sleep(0.02)
+
+
 def _read_backend_tcb_config(
     path: Path = _BACKEND_TCB_CONFIG_PATH,
     *,
@@ -2651,6 +2811,7 @@ class SandboxExecutionBackend:
         helper_fd: int | None = None,
         worker_bootstrap_fd: int | None = None,
         tcb_run: RemoteTcbRun | None = None,
+        tcb_cgroup_kill_fd: int | None = None,
         interpreter_fd: int | None = None,
         native_launcher_fd: int | None = None,
         process_pidfd: int | None = None,
@@ -2672,6 +2833,7 @@ class SandboxExecutionBackend:
         tcb_verdict_status: str | None = None
         tcb_verdict_code: str | None = None
         worker_pidfd_readable: bool | None = None
+        backend_cgroup_termination: dict[str, Any] = {"status": "NOT_ATTEMPTED"}
 
         if tcb_run is not None and self.tcb_client is not None:
             if cgroup_leaf is not None:
@@ -2679,6 +2841,17 @@ class SandboxExecutionBackend:
                     resource_usage = self.cgroup.resource_usage(cgroup_leaf)
                 except Exception as exc:
                     resource_usage_error = f"{type(exc).__name__}: {exc}"
+            try:
+                if tcb_cgroup_kill_fd is None:
+                    raise SandboxUnavailable("retained backend cgroup termination FD is unavailable")
+                backend_cgroup_termination = _kill_backend_owned_tcb_leaf(
+                    tcb_run, tcb_cgroup_kill_fd
+                )
+            except Exception as kill_exc:
+                backend_cgroup_termination = {
+                    "status": "FAILED",
+                    "error": f"{type(kill_exc).__name__}: {str(kill_exc)[:512]}",
+                }
             try:
                 tcb_attestation = dict(self.tcb_client.finalize(tcb_run))
                 observation = tcb_attestation.get("observation", {})
@@ -2922,6 +3095,7 @@ class SandboxExecutionBackend:
                 interpreter_fd,
                 native_launcher_fd,
                 worker_pidfd,
+                tcb_cgroup_kill_fd,
             )
             if item is not None
         }:
@@ -2983,6 +3157,7 @@ class SandboxExecutionBackend:
             "tcb_verdict_status": tcb_verdict_status,
             "tcb_verdict_code": tcb_verdict_code,
             "worker_pidfd_readable": worker_pidfd_readable,
+            "backend_cgroup_termination": backend_cgroup_termination,
         }
 
     def execute_artifacts(
@@ -3012,6 +3187,7 @@ class SandboxExecutionBackend:
         workspace: Path | None = None
         tcb_run: RemoteTcbRun | None = None
         tcb_cgroup_fd: int | None = None
+        tcb_cgroup_kill_fd: int | None = None
         payload_fd: int | None = None
         payload_binding: dict[str, Any] | None = None
         worker_source_bytes: bytes | None = None
@@ -3349,7 +3525,9 @@ class SandboxExecutionBackend:
                 cgroup_leaf = tcb_run.leaf_path
                 helper_command[5] = str(cgroup_leaf)
                 # Systemd/TCB owns resource controls at the unit root. The init
-                # FD is only a clone3 placement target; backend never writes it.
+                # FD grants the backend only the exact delegated leaf operations
+                # needed for clone3 placement and final termination; worker has
+                # a distinct UID and never receives this FD.
                 prelaunch_policy = self.tcb_client.verify_prelaunch(tcb_run)
                 if prelaunch_policy.get("verified") is not True:
                     raise SandboxUnavailable(
@@ -3359,6 +3537,12 @@ class SandboxExecutionBackend:
                 # Keep the TCB's original FD pinned, but reopen the same leaf in the
                 # backend's delegated writable mount and compare root/parent/leaf inodes.
                 tcb_cgroup_fd = _open_verified_tcb_cgroup_target(tcb_run)
+                # Retain a separate non-inheritable descriptor for backend-owned
+                # termination after the original FD is consumed by clone3.
+                tcb_cgroup_kill_fd = os.dup(tcb_cgroup_fd)
+                os.set_inheritable(tcb_cgroup_kill_fd, False)
+                if os.get_inheritable(tcb_cgroup_kill_fd):
+                    raise SandboxUnavailable("backend cgroup termination FD became inheritable")
                 workspace = self._prepare_workspace(
                     source_artifact_id,
                     input_artifact_id,
@@ -3609,6 +3793,7 @@ class SandboxExecutionBackend:
                 helper_fd,
                 worker_bootstrap_fd,
                 tcb_run=tcb_run,
+                tcb_cgroup_kill_fd=tcb_cgroup_kill_fd,
                 interpreter_fd=interpreter_fd,
                 native_launcher_fd=native_launcher_fd,
                 process_pidfd=process_pidfd,
@@ -3700,6 +3885,11 @@ class SandboxExecutionBackend:
                     os.close(tcb_cgroup_fd)
                 except OSError:
                     pass
+            if tcb_cgroup_kill_fd is not None:
+                try:
+                    os.close(tcb_cgroup_kill_fd)
+                except OSError:
+                    pass
             if payload_fd is not None:
                 try:
                     os.close(payload_fd)
@@ -3725,6 +3915,7 @@ class SandboxExecutionBackend:
                     helper_fd,
                     worker_bootstrap_fd,
                     tcb_run=tcb_run,
+                    tcb_cgroup_kill_fd=tcb_cgroup_kill_fd,
                     interpreter_fd=interpreter_fd,
                     native_launcher_fd=native_launcher_fd,
                     process_pidfd=process_pidfd,
