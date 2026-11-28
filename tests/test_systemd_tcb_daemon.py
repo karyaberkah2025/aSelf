@@ -917,6 +917,93 @@ def test_tcb_policy_binding_is_a_separate_authenticated_operation(monkeypatch):
 
 
 
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd_open required")
+def test_failed_enrollment_rollback_retains_handle_when_stop_is_ambiguous(monkeypatch):
+    from types import SimpleNamespace
+
+    run_id = "run-" + "f" * 24
+    peer = (os.getpid(), os.getuid(), os.getgid())
+    payload_fd, payload_writer = os.pipe()
+    pidfd = os.pidfd_open(peer[0], 0)
+
+    class Controller:
+        def __init__(self):
+            self._runs = {}
+            self.close_called = False
+            self.admission_snapshot = None
+
+        def begin_run(self, **_kwargs):
+            handle = SimpleNamespace(
+                identity=SimpleNamespace(
+                    run_id=run_id,
+                    unit_name="frontier-run@" + run_id + ".service",
+                ),
+                leaf_fd=payload_fd,
+            )
+            self._runs[run_id] = handle
+            return handle
+
+        def stop_exact_invocation(self, _identity, _timeout):
+            raise RuntimeError("stop outcome ambiguous")
+
+        def close_run(self, handle):
+            self.close_called = True
+            self._runs.pop(handle.identity.run_id, None)
+
+        def configure_startup_admission(self, recovery):
+            self.admission_snapshot = [dict(item) for item in recovery]
+
+    controller = Controller()
+    daemon = systemd_tcb_daemon.SystemdTcbDaemon.__new__(
+        systemd_tcb_daemon.SystemdTcbDaemon
+    )
+    daemon.backend_gid = peer[2]
+    daemon.allowed_client_uids = {peer[1]}
+    daemon.controller = controller
+    daemon.startup_recovery = []
+    daemon._pending_reap_retry_at = {}
+    daemon._pending_reap_attempts = {}
+    daemon._operation_capabilities = {}
+    daemon._pin_peer_pidfd = lambda _conn, _peer: (
+        pidfd, daemon._process_start_time(peer[0]), "TEST_PIDFD"
+    )
+
+    def fail_send(_conn, _payload, **_kwargs):
+        raise BrokenPipeError("backend disconnected before enrollment response")
+
+    monkeypatch.setattr(systemd_tcb_daemon, "_send", fail_send)
+    request = {
+        "op": "enroll",
+        "run_id": run_id,
+        "policy_manifest": {},
+    }
+    try:
+        with pytest.raises(BrokenPipeError, match="backend disconnected") as caught:
+            daemon._handle_packet(
+                object(), peer, json.dumps(request).encode("utf-8"), [payload_fd]
+            )
+
+        assert run_id in controller._runs
+        assert controller.close_called is False
+        assert daemon.startup_recovery == [{
+            "run_id": run_id,
+            "unit_name": "frontier-run@" + run_id + ".service",
+            "status": "PENDING_TCB_CLEANUP",
+            "reason": pytest.approx if False else daemon.startup_recovery[0]["reason"],
+        }]
+        assert "ambiguous Stop" in daemon.startup_recovery[0]["reason"]
+        assert run_id not in daemon._operation_capabilities
+        assert any("identity-bearing handle retained" in note for note in caught.value.__notes__)
+        with pytest.raises(OSError):
+            os.fstat(pidfd)
+    finally:
+        for fd in (payload_fd, payload_writer):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _start_selector_daemon(tmp_path: Path, *, max_connections=8, timeout=1.0):
     socket_path = tmp_path / "tcb-selector.sock"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
