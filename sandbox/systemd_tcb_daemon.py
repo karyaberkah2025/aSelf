@@ -497,7 +497,7 @@ class SystemdTcbDaemon:
             item.get("run_id")
             for item in recovery_items
             if type(item) is dict
-            and item.get("status") == "CAPABILITY_REBIND_PENDING"
+            and item.get("status") in ("CAPABILITY_REBIND_PENDING", "PENDING_TCB_CLEANUP")
             and type(item.get("run_id")) is str
         }
         # Remove deadlines for terminal or disappeared runs.
@@ -510,7 +510,10 @@ class SystemdTcbDaemon:
 
         selected = None
         for item in recovery_items:
-            if type(item) is not dict or item.get("status") != "CAPABILITY_REBIND_PENDING":
+            if (
+                type(item) is not dict
+                or item.get("status") not in ("CAPABILITY_REBIND_PENDING", "PENDING_TCB_CLEANUP")
+            ):
                 continue
             run_id = item.get("run_id")
             if type(run_id) is not str:
@@ -532,7 +535,11 @@ class SystemdTcbDaemon:
         item, run_id = selected
         handle = self.controller._runs.get(run_id)
         if handle is None:
-            item["status"] = "CAPABILITY_REBIND_BLOCKED"
+            item["status"] = (
+                "TCB_CLEANUP_BLOCKED"
+                if item.get("status") == "PENDING_TCB_CLEANUP"
+                else "CAPABILITY_REBIND_BLOCKED"
+            )
             item["reason"] = "pending recovery has no identity-bearing TCB handle"
             retry_schedule.pop(run_id, None)
             retry_attempts.pop(run_id, None)
@@ -574,7 +581,11 @@ class SystemdTcbDaemon:
             attempts = retry_attempts.get(run_id, 0) + 1
             retry_attempts[run_id] = attempts
             if attempts >= _MAX_PENDING_REAP_ATTEMPTS:
-                item["status"] = "CAPABILITY_REBIND_BLOCKED"
+                item["status"] = (
+                    "TCB_CLEANUP_BLOCKED"
+                    if item.get("status") == "PENDING_TCB_CLEANUP"
+                    else "CAPABILITY_REBIND_BLOCKED"
+                )
                 item["reason"] = (
                     "TCB autonomous cleanup exhausted its bounded retry budget; "
                     "the run remains quarantined and the systemd RuntimeMaxSec "
@@ -614,6 +625,38 @@ class SystemdTcbDaemon:
         if not deadlines:
             return None
         return max(0.0, min(deadlines) - now)
+
+    def _queue_pending_tcb_cleanup(self, handle, cause: BaseException) -> None:
+        """Retain and schedule an identity-bearing run after ambiguous enrollment rollback."""
+        run_id = handle.identity.run_id
+        unit_name = handle.identity.unit_name
+        recovery_items = self.startup_recovery
+        if type(recovery_items) is not list:
+            raise RuntimeError("TCB startup recovery queue invariant is violated")
+        existing = next(
+            (
+                item for item in recovery_items
+                if type(item) is dict and item.get("run_id") == run_id
+            ),
+            None,
+        )
+        if existing is None:
+            existing = {
+                "run_id": run_id,
+                "unit_name": unit_name,
+                "status": "PENDING_TCB_CLEANUP",
+            }
+            recovery_items.append(existing)
+        else:
+            existing["unit_name"] = unit_name
+            existing["status"] = "PENDING_TCB_CLEANUP"
+        existing["reason"] = (
+            "enrollment response/registration failed; TCB retained the exact "
+            f"run handle after ambiguous Stop: {type(cause).__name__}: {str(cause)[:160]}"
+        )
+        self._pending_reap_retry_at.pop(run_id, None)
+        self._pending_reap_attempts.pop(run_id, None)
+        self.controller.configure_startup_admission(recovery_items)
 
     def _revoke_operation_capabilities(self, run_id: str) -> None:
         record = self._operation_capabilities.pop(run_id, None)
@@ -774,12 +817,38 @@ class SystemdTcbDaemon:
                     },
                     fd=handle.leaf_fd,
                 )
-            except Exception:
-                self._revoke_operation_capabilities(handle.identity.run_id)
+            except Exception as primary_exc:
+                run_id = handle.identity.run_id
+                self._revoke_operation_capabilities(run_id)
                 try:
                     self.controller.stop_exact_invocation(handle.identity, 5.0)
-                finally:
-                    self.controller.close_run(handle)
+                except Exception as stop_exc:
+                    # A failed/ambiguous Stop must not release the exact
+                    # identity-bearing handle or UnitPin. Queue it for the
+                    # serial TCB reaper; RuntimeMaxSec remains the independent
+                    # dead-man boundary if bounded retries are exhausted.
+                    try:
+                        self._queue_pending_tcb_cleanup(handle, stop_exc)
+                    except Exception as queue_exc:
+                        if hasattr(primary_exc, "add_note"):
+                            primary_exc.add_note(
+                                "TCB rollback could not be queued; identity-bearing "
+                                f"handle retained in controller: {type(queue_exc).__name__}: {queue_exc}"
+                            )
+                    if hasattr(primary_exc, "add_note"):
+                        primary_exc.add_note(
+                            "TCB rollback Stop was not verified; identity-bearing "
+                            f"handle retained for retry: {type(stop_exc).__name__}: {stop_exc}"
+                        )
+                else:
+                    try:
+                        self.controller.close_run(handle)
+                    except Exception as close_exc:
+                        if hasattr(primary_exc, "add_note"):
+                            primary_exc.add_note(
+                                "TCB rollback Stop succeeded but local resource close "
+                                f"was incomplete: {type(close_exc).__name__}: {close_exc}"
+                            )
                 raise
             finally:
                 if pidfd >= 0:
@@ -926,7 +995,7 @@ class SystemdTcbDaemon:
                     item.get("run_id")
                     for item in self.startup_recovery
                     if type(item) is dict
-                    and item.get("status") == "CAPABILITY_REBIND_PENDING"
+                    and item.get("status") in ("CAPABILITY_REBIND_PENDING", "PENDING_TCB_CLEANUP")
                     and type(item.get("run_id")) is str
                 )
                 retry_timeout = self._pending_reap_select_timeout(
