@@ -1169,53 +1169,34 @@ class SystemdTcbController:
             return result
 
         kill_probe: dict[str, object] = {
-            "authority": "TCB_PROCESS_OPEN_TEST_ONLY_NO_WRITE",
+            "authority": "SYSTEMD_PID1_ONLY",
             "write_performed": False,
             "present": False,
-            "write_open": "NOT_ATTEMPTED",
+            "write_open": "NOT_ATTEMPTED_TCB_READ_ONLY",
         }
-        kill_fd = -1
         try:
             kill_st = os.stat(
                 "cgroup.kill", dir_fd=handle.leaf_fd, follow_symlinks=False
             )
+            kill_mode = stat.S_IMODE(kill_st.st_mode)
             kill_probe.update({
                 "present": True,
                 "uid": kill_st.st_uid,
                 "gid": kill_st.st_gid,
-                "mode": oct(stat.S_IMODE(kill_st.st_mode)),
+                "mode": oct(kill_mode),
                 "dev": kill_st.st_dev,
                 "ino": kill_st.st_ino,
                 "regular": stat.S_ISREG(kill_st.st_mode),
+                "pid1_owner_mode_verified": (
+                    stat.S_ISREG(kill_st.st_mode)
+                    and kill_st.st_uid == 0
+                    and kill_st.st_gid == 0
+                    and kill_mode == 0o200
+                ),
             })
-            if not stat.S_ISREG(kill_st.st_mode):
-                kill_probe["write_open"] = "DENIED_NOT_REGULAR"
-            else:
-                kill_fd = os.open(
-                    "cgroup.kill",
-                    os.O_WRONLY
-                    | getattr(os, "O_CLOEXEC", 0)
-                    | getattr(os, "O_NOFOLLOW", 0),
-                    dir_fd=handle.leaf_fd,
-                )
-                opened_st = os.fstat(kill_fd)
-                kill_probe["write_open"] = (
-                    "ALLOWED_NO_WRITE"
-                    if (opened_st.st_dev, opened_st.st_ino)
-                    == (kill_st.st_dev, kill_st.st_ino)
-                    and stat.S_ISREG(opened_st.st_mode)
-                    else "DENIED_IDENTITY_MISMATCH"
-                )
         except OSError as exc:
-            kill_probe["write_open"] = "DENIED"
-            kill_probe["errno"] = exc.errno
-            kill_probe["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
-        finally:
-            if kill_fd >= 0:
-                try:
-                    os.close(kill_fd)
-                except OSError as exc:
-                    kill_probe["close_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+            kill_probe["present"] = False
+            kill_probe["stat_error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
         result["cgroup_kill_control"] = kill_probe
 
         reads: dict[str, bytes] = {}
@@ -1338,6 +1319,26 @@ class SystemdTcbController:
         result["file_errors"] = file_errors
         result["snapshot_complete"] = not file_errors
         return result
+
+    @staticmethod
+    def _verify_systemd_pid1_kill_control(directory_fd: int, *, name: str) -> os.stat_result:
+        try:
+            kill_st = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise TcbBlocked(
+                f"systemd PID 1 cgroup.kill control is unavailable: {name}: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        if (
+            not stat.S_ISREG(kill_st.st_mode)
+            or kill_st.st_uid != 0
+            or kill_st.st_gid != 0
+            or stat.S_IMODE(kill_st.st_mode) != 0o200
+        ):
+            raise TcbBlocked(
+                f"systemd PID 1 must be the sole cgroup.kill writer: {name}"
+            )
+        return kill_st
 
     def _read_cgroup_proof_snapshot(self, handle: TcbRunHandle) -> dict[str, object]:
         leaf_diagnostic = self._read_leaf_cgroup_diagnostic(handle)
