@@ -1901,6 +1901,63 @@ def main():
         while time.monotonic() < deadline and not ready.is_file():
             if backend_proc.poll() is not None:
                 out, err = backend_proc.communicate()
+                evidence["backend_probe_exit"] = {
+                    "returncode": backend_proc.returncode,
+                    "stdout": out[-6000:],
+                    "stderr": err[-6000:],
+                }
+                # Capture the exact failed run unit before the outer cleanup
+                # loop stops units and removes the temporary deployment. This
+                # is host diagnostic evidence only, never TCB cleanup proof.
+                failed_unit = _diagnostic_unit_name(evidence.get("run_id"))
+                if failed_unit is not None:
+                    show = run(
+                        [
+                            "systemctl", "show", failed_unit,
+                            "--property=LoadState", "--property=ActiveState",
+                            "--property=SubState", "--property=Result",
+                            "--property=Slice", "--property=ControlGroup",
+                            "--property=InvocationID", "--property=ExecStart",
+                            "--property=ExecStartPost", "--property=ExecMainCode",
+                            "--property=ExecMainStatus",
+                        ],
+                        check=False,
+                        timeout=8,
+                    )
+                    status = run(
+                        ["systemctl", "status", "--no-pager", "--full", failed_unit],
+                        check=False,
+                        timeout=8,
+                    )
+                    journal = run(
+                        [
+                            "journalctl", "-b", "--no-pager",
+                            "-o", "short-monotonic", "-n", "100",
+                            "-u", failed_unit,
+                        ],
+                        check=False,
+                        timeout=8,
+                    )
+                    evidence["initial_run_unit_failure"] = {
+                        "authority": "CI_ROOT_ONLY_DIAGNOSTIC_NOT_TCB_RECOVERY",
+                        "not_tcb_cleanup_evidence": True,
+                        "unit_name": failed_unit,
+                        "systemctl_show": {
+                            "returncode": show.returncode,
+                            "stdout": show.stdout[-6000:],
+                            "stderr": show.stderr[-2000:],
+                        },
+                        "systemctl_status": {
+                            "returncode": status.returncode,
+                            "stdout": status.stdout[-8000:],
+                            "stderr": status.stderr[-2000:],
+                        },
+                        "journal": {
+                            "returncode": journal.returncode,
+                            "stdout": journal.stdout[-12000:],
+                            "stderr": journal.stderr[-2000:],
+                        },
+                    }
                 raise RuntimeError(f"backend enrollment/clone3 probe exited early\n{out}\n{err}")
             time.sleep(0.1)
         if not ready.is_file():
