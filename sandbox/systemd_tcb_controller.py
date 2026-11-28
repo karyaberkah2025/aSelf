@@ -1778,6 +1778,8 @@ class SystemdTcbController:
                 )
             from sandbox.clone3_enrollment import validate_clone3_target
             validate_clone3_target(leaf_fd)
+            self._verify_systemd_pid1_kill_control(root_pin.fd, name="cgroup.kill")
+            self._verify_systemd_pid1_kill_control(leaf_fd, name="cgroup.kill")
             root_type = (root_path / "cgroup.type").read_text(encoding="ascii").strip()
             if root_type != "domain":
                 raise TcbBlocked(f"systemd unit root is not a domain cgroup: {root_type!r}")
@@ -2374,6 +2376,8 @@ class SystemdTcbController:
                     recovery_policy_error = (
                         f"{type(policy_exc).__name__}: {str(policy_exc)[:256]}"
                     )
+                self._verify_systemd_pid1_kill_control(root_pin.fd, name="cgroup.kill")
+                self._verify_systemd_pid1_kill_control(leaf_fd, name="cgroup.kill")
                 handle = TcbRunHandle(
                     identity=identity,
                     enrollment_signature=signature,
@@ -2771,6 +2775,8 @@ class SystemdTcbController:
                 ),
             )
 
+        self._verify_systemd_pid1_kill_control(handle.root_pin.fd, name="cgroup.kill")
+        self._verify_systemd_pid1_kill_control(handle.leaf_fd, name="cgroup.kill")
         handle.pre_stop_cgroup_kill_diagnostic = dict(
             self._read_leaf_cgroup_diagnostic(handle).get("cgroup_kill_control", {})
         )
