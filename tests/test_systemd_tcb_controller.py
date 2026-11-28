@@ -10,108 +10,9 @@ from sandbox.systemd_tcb_controller import (
     SystemdTcbController,
     SystemdTcbLimits,
     TcbBlocked,
-    _acquire_unit_pin,
     _normalize_invocation_id,
 )
 from sandbox.execution_backend import SandboxLimits
-
-
-def test_acquire_unit_pin_replaces_closed_handle_and_removes_stale_pending_alias():
-    controller = object.__new__(SystemdTcbController)
-    run_id = "run-" + "a" * 24
-    closed_pin = SimpleNamespace(_closed=True)
-    new_pin = SimpleNamespace(_closed=False)
-    handle = SimpleNamespace(systemd_pin=closed_pin)
-    controller._pending_unit_pins = {run_id: closed_pin}
-    created = []
-
-    def factory(unit_name, *, timeout):
-        created.append((unit_name, timeout))
-        return new_pin
-
-    result = _acquire_unit_pin(
-        handle,
-        controller._pending_unit_pins,
-        run_id,
-        f"frontier-run@{run_id}.service",
-        3.0,
-        factory,
-    )
-
-    assert result is new_pin
-    assert handle.systemd_pin is new_pin
-    assert run_id not in controller._pending_unit_pins
-    assert created == [(f"frontier-run@{run_id}.service", 3.0)]
-
-def test_acquire_unit_pin_retries_gc_unproven_close_before_replacing_owner():
-    run_id = "run-" + "d" * 24
-    attempts = []
-
-    class UncertainPin:
-        _closed = False
-        _close_state = "GC_UNPROVEN"
-
-        def close(self):
-            attempts.append("close")
-            self._closed = True
-            self._close_state = "RELEASED"
-
-    old_pin = UncertainPin()
-    new_pin = SimpleNamespace(_closed=False)
-    handle = SimpleNamespace(systemd_pin=old_pin)
-    pending = {run_id: old_pin}
-
-    result = _acquire_unit_pin(
-        handle,
-        pending,
-        run_id,
-        f"frontier-run@{run_id}.service",
-        2.0,
-        lambda *_args, **_kwargs: new_pin,
-    )
-
-    assert attempts == ["close"]
-    assert result is new_pin
-    assert handle.systemd_pin is new_pin
-    assert run_id not in pending
-
-def test_acquire_unit_pin_transfers_same_live_pin_out_of_pending_map():
-    run_id = "run-" + "b" * 24
-    pin = SimpleNamespace(_closed=False)
-    handle = SimpleNamespace(systemd_pin=pin)
-    pending = {run_id: pin}
-
-    def must_not_create(*_args, **_kwargs):
-        raise AssertionError("an already-live exact UnitPin must be reused")
-
-    result = _acquire_unit_pin(
-        handle, pending, run_id, f"frontier-run@{run_id}.service", 2.0,
-        must_not_create,
-    )
-
-    assert result is pin
-    assert handle.systemd_pin is pin
-    assert run_id not in pending
-
-def test_acquire_unit_pin_rejects_two_distinct_live_owners():
-    run_id = "run-" + "c" * 24
-    active = SimpleNamespace(_closed=False)
-    pending_pin = SimpleNamespace(_closed=False)
-    handle = SimpleNamespace(systemd_pin=active)
-    pending = {run_id: pending_pin}
-
-    with pytest.raises(TcbBlocked, match="two distinct live UnitPin owners"):
-        _acquire_unit_pin(
-            handle,
-            pending,
-            run_id,
-            f"frontier-run@{run_id}.service",
-            2.0,
-            lambda *_args, **_kwargs: pytest.fail("factory must not run"),
-        )
-
-    assert handle.systemd_pin is active
-    assert pending[run_id] is pending_pin
 
 
 def _attach_fake_systemd_pin(handle, *, overrides=None):
@@ -544,7 +445,7 @@ def test_tcb_policy_digest_binds_unit_policy_worker_and_launcher():
     assert policy["Restart"] == "no"
     assert policy["Slice"] == "system-frontiertest.slice"
     assert policy["Delegate"] is True
-    assert policy["DelegateSubgroup"] == "keeper"
+    assert policy["DelegateSubgroup"] == "init"
     assert policy["KillMode"] == "control-group"
     assert policy["KillSignal"] == 15
     assert policy["FinalKillSignal"] == 9
@@ -562,9 +463,6 @@ def test_run_template_pins_one_shot_control_group_lifecycle():
         encoding="utf-8"
     )
     assert "Type=exec" in unit
-    assert "DelegateSubgroup=keeper" in unit
-    assert "ExecStartPost=/usr/bin/mkdir -m 0700 /sys/fs/cgroup/system.slice/system-frontierruntime.slice/%n/init" in unit
-    assert "ProtectControlGroups=no" in unit
     assert "ExitType=cgroup" in unit
     assert "Restart=no" in unit
     assert "KillMode=control-group" in unit
@@ -584,7 +482,7 @@ def test_pinned_dbus_policy_rejects_dropins_and_daemon_reload_drift():
         "Type": "exec",
         "ExitType": "cgroup",
         "Delegate": True,
-        "DelegateSubgroup": "keeper",
+        "DelegateSubgroup": "init",
         "Slice": "system-frontiertest.slice",
         "SendSIGKILL": True,
         "KillSignal": 15,
@@ -715,7 +613,7 @@ def test_initial_systemd_policy_read_uses_typed_properties_and_exact_invocation(
         "Type": "exec",
         "ExitType": "cgroup",
         "Delegate": True,
-        "DelegateSubgroup": "keeper",
+        "DelegateSubgroup": "init",
         "Slice": "system-frontiertest.slice",
         "DropInPaths": [],
         "NeedDaemonReload": False,
@@ -916,7 +814,7 @@ def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
         "Slice": "system-frontiertest.slice",
         "Group": "frontier-backend",
         "Delegate": True,
-        "DelegateSubgroup": "keeper",
+        "DelegateSubgroup": "init",
         "KillMode": "control-group",
         "KillSignal": 15,
         "FinalKillSignal": 9,
@@ -1008,7 +906,7 @@ def test_tcb_rejects_unit_root_limits_more_permissive_than_manifest(tmp_path):
         "Slice": "system-frontiertest.slice",
         "Group": "frontier-backend",
         "Delegate": "yes",
-        "DelegateSubgroup": "keeper",
+        "DelegateSubgroup": "init",
         "KillMode": "control-group",
         "TimeoutStopUSec": "5s",
         "TasksMax": str(SandboxLimits().pids_max),

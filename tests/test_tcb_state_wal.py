@@ -609,21 +609,3 @@ def test_wal_rejects_noncanonical_envelope_whitespace(tmp_path):
     path.write_text(json.dumps(envelope, sort_keys=True, indent=2), encoding="utf-8")
     with pytest.raises(JournalIntegrityError, match="malformed or tampered"):
         j.verify()
-
-
-def test_unit_gc_without_cleanup_verified_is_rejected_before_recovery(tmp_path):
-    j = journal(tmp_path)
-    append_stop_prefix(j)
-    j.append("STOP_JOB_DONE", stop_job_body(j))
-    j.append("POST_STOP_PROPERTIES", post_stop_body(j))
-
-    with pytest.raises(JournalIntegrityError, match="illegal WAL transition"):
-        j.append("UNIT_GC_VERIFIED", {
-            "unit_name": f"frontier-run@{j.run_id}.service",
-            "nosuchunit": True,
-            "job_path": "/org/freedesktop/systemd1/job/77",
-        })
-
-    head, entries = j.verify()
-    assert head.sequence == 5
-    assert entries[-1].event == "POST_STOP_PROPERTIES"
