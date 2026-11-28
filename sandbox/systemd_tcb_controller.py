@@ -309,6 +309,7 @@ class SystemdTcbController:
         launcher_path: str | Path,
         launcher_sha256: str,
         cgroup_root: str | Path = "/sys/fs/cgroup",
+        delegated_parent: str = "/system.slice/system-frontierruntime.slice",
         systemd_run: str = "/usr/bin/systemd-run",
         systemctl: str = "/usr/bin/systemctl",
         limits: SystemdTcbLimits | None = None,
@@ -338,6 +339,8 @@ class SystemdTcbController:
         self.expected_public_key_fingerprint = expected_public_key_fingerprint
         self.state_dir = Path(state_dir)
         self.cgroup_root = Path(cgroup_root)
+        self.delegated_parent = self._validate_delegated_parent(delegated_parent)
+        self.delegated_parent_path = self.cgroup_root / self.delegated_parent.lstrip("/")
         self.systemd_run = systemd_run
         self.systemctl = systemctl
         self.limits = limits or SystemdTcbLimits()
@@ -431,6 +434,64 @@ class SystemdTcbController:
         return result.stdout.strip()
 
     @staticmethod
+    def _validate_delegated_parent(value: str) -> str:
+        if type(value) is not str or not value.startswith("/"):
+            raise ValueError("delegated_parent must be an absolute cgroup path")
+        path = PurePosixPath(value)
+        if path.as_posix() != value or any(part in {"", ".", ".."} for part in value.split("/")[1:]):
+            raise ValueError("delegated_parent must be canonical")
+        if path.parent != PurePosixPath("/system.slice") or not path.name.startswith("system-") or path.name.count("-") != 1 or not path.name.endswith(".slice"):
+            raise ValueError("delegated_parent must be a dedicated direct child system-<name>.slice")
+        return value
+
+    @staticmethod
+    def _read_process_cgroup_path(pid: int) -> PurePosixPath:
+        if type(pid) is not int or pid <= 0:
+            raise TcbBlocked("backend PID is malformed")
+        try:
+            rows = [line.split(":", 2)[2] for line in Path(f"/proc/{pid}/cgroup").read_text(encoding="ascii").splitlines() if line.startswith("0::")]
+        except OSError as exc:
+            raise TcbBlocked("cannot read authenticated backend cgroup membership") from exc
+        if len(rows) != 1:
+            raise TcbBlocked("backend must have exactly one unified cgroup membership")
+        path = PurePosixPath(rows[0])
+        if not path.is_absolute() or path.as_posix() != rows[0]:
+            raise TcbBlocked("backend unified cgroup membership is not canonical")
+        return path
+
+    def _verify_delegated_parent_contract(self) -> None:
+        parent = self.delegated_parent_path
+        try:
+            parent_st = parent.lstat()
+            procs_st = (parent / "cgroup.procs").lstat()
+            if (
+                not stat.S_ISDIR(parent_st.st_mode) or stat.S_ISLNK(parent_st.st_mode)
+                or parent_st.st_uid != 0 or stat.S_IMODE(parent_st.st_mode) & 0o022
+                or not stat.S_ISREG(procs_st.st_mode) or stat.S_ISLNK(procs_st.st_mode)
+                or procs_st.st_uid != self.backend_uid or procs_st.st_gid != self.backend_gid
+                or not (stat.S_IMODE(procs_st.st_mode) & stat.S_IWUSR)
+                or (stat.S_IMODE(procs_st.st_mode) & (stat.S_IWGRP | stat.S_IWOTH))
+            ):
+                raise TcbBlocked("delegated parent must be root-owned with cgroup.procs writable only by backend")
+            fd = os.open(parent / "cgroup.procs", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                if os.read(fd, 65536).strip():
+                    raise TcbBlocked("delegated parent cgroup must not contain direct processes")
+            finally:
+                os.close(fd)
+        except TcbBlocked:
+            raise
+        except OSError as exc:
+            raise TcbBlocked("delegated parent cgroup contract is unavailable") from exc
+
+    def _assert_backend_cgroup_placement(self, pid: int) -> None:
+        self._verify_delegated_parent_contract()
+        source = self._read_process_cgroup_path(pid)
+        parent = PurePosixPath(self.delegated_parent)
+        if source == parent or not source.is_relative_to(parent):
+            raise TcbBlocked("backend process is outside delegated slice; CLONE_INTO_CGROUP would cross an undelegated ancestor")
+
+    @staticmethod
     def _read_self_cgroup_path() -> str:
         rows = [
             line.split(":", 2)[2]
@@ -444,6 +505,8 @@ class SystemdTcbController:
     @property
     def tcb_authority_present(self) -> bool:
         if os.getuid() != self.tcb_uid or os.getgid() != self.tcb_gid:
+            return False
+        if self._self_cgroup_path == self.delegated_parent or self._self_cgroup_path.startswith(self.delegated_parent.rstrip("/") + "/"):
             return False
         if any(
             self._self_cgroup_path == handle.identity.control_group
@@ -468,7 +531,7 @@ class SystemdTcbController:
                 "Type": "exec",
                 "Restart": "no",
                 "User": "frontier-backend",
-                "Slice": "system.slice",
+                "Slice": PurePosixPath(self.delegated_parent).name,
                 "Group": "frontier-backend",
                 "Delegate": "yes",
                 "DelegateSubgroup": "init",
@@ -1226,6 +1289,7 @@ class SystemdTcbController:
             raise TcbBlocked(
                 "backend owner binding does not match authenticated SO_PEERCRED/process identity"
             )
+        self._assert_backend_cgroup_placement(peer_pid)
         try:
             payload = inspect_sealed_payload_fd(
                 payload_fd, policy_manifest["payload_binding"]
@@ -1307,7 +1371,7 @@ class SystemdTcbController:
             control_path = PurePosixPath(control_group)
             if (
                 control_path.name != unit
-                or control_path.parent.as_posix() != "/system.slice"
+                or control_path.parent.as_posix() != self.delegated_parent
                 or control_path.as_posix() != control_group
             ):
                 raise TcbBlocked(f"unexpected systemd ControlGroup path: {control_group!r}")
@@ -1526,17 +1590,18 @@ class SystemdTcbController:
         ):
             raise ValueError("startup recovery timeout must be finite and positive")
 
-        system_slice = self.cgroup_root / "system.slice"
+        delegated_parent = self.delegated_parent_path
         try:
-            system_slice_st = system_slice.lstat()
+            parent_st = delegated_parent.lstat()
         except OSError as exc:
-            raise TcbBlocked("system.slice cgroup directory is unavailable") from exc
-        if not stat.S_ISDIR(system_slice_st.st_mode) or stat.S_ISLNK(system_slice_st.st_mode):
-            raise TcbBlocked("system.slice cgroup path is not a real directory")
+            raise TcbBlocked("configured delegated parent cgroup is unavailable") from exc
+        if not stat.S_ISDIR(parent_st.st_mode) or stat.S_ISLNK(parent_st.st_mode):
+            raise TcbBlocked("configured delegated parent cgroup is not a real directory")
+        self._verify_delegated_parent_contract()
 
-        recovered: list[dict[str, str]] = []
+        recovered: list[dict[str, str]] = {}
         systemd_roots: dict[str, Path] = {}
-        for path in sorted(system_slice.iterdir()):
+        for path in sorted(delegated_parent.iterdir()):
             match = re.fullmatch(
                 r"frontier-run@(run-[0-9a-f]{24})\.service", path.name, re.ASCII
             )
@@ -1735,7 +1800,7 @@ class SystemdTcbController:
                     or record.get("public_key_fingerprint") != self.expected_public_key_fingerprint
                     or identity.run_id != run_id
                     or identity.unit_name != unit_name
-                    or identity.delegated_parent != "/system.slice"
+                    or identity.delegated_parent != self.delegated_parent
                     or not isinstance(policy_manifest, Mapping)
                     or build_policy_digest(policy_manifest) != identity.policy_digest
                     or not isinstance(policy_manifest.get("payload_binding"), Mapping)

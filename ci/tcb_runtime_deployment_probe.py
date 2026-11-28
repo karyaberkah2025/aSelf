@@ -1075,6 +1075,15 @@ except OSError as exc:
         "status": "DENIED", "errno": exc.errno,
         "errno_name": errno.errorcode.get(exc.errno, "UNKNOWN"),
     }
+try:
+    fd = os.open(os.path.join(leaf_path, "cgroup.kill"), os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
+    os.close(fd)
+    result["leaf"]["cgroup.kill"] = {"status": "WRITE_OPEN_ALLOWED", "errno": 0}
+except OSError as exc:
+    result["leaf"]["cgroup.kill"] = {
+        "status": "DENIED", "errno": exc.errno,
+        "errno_name": errno.errorcode.get(exc.errno, "UNKNOWN"),
+    }
 
 # A hostile worker must not write into the delegated parent or create a sibling
 # cgroup, even though it is already running inside the enrolled unit subtree.
@@ -1119,6 +1128,15 @@ else:
         result["proc_fd"]["cgroup.procs"] = {"status": "WRITE_OPEN_ALLOWED", "errno": 0}
     except OSError as exc:
         result["proc_fd"]["cgroup.procs"] = {
+            "status": "DENIED", "errno": exc.errno,
+            "errno_name": errno.errorcode.get(exc.errno, "UNKNOWN"),
+        }
+    try:
+        fd = os.open("cgroup.kill", os.O_WRONLY | getattr(os, "O_CLOEXEC", 0), dir_fd=dfd)
+        os.close(fd)
+        result["proc_fd"]["cgroup.kill"] = {"status": "WRITE_OPEN_ALLOWED", "errno": 0}
+    except OSError as exc:
+        result["proc_fd"]["cgroup.kill"] = {
             "status": "DENIED", "errno": exc.errno,
             "errno_name": errno.errorcode.get(exc.errno, "UNKNOWN"),
         }
@@ -1174,6 +1192,10 @@ def main():
     ids = allocate_ids()
     service = f"frontier-tcb-runtime-{token}.service"
     anchor_service = f"frontier-wal-anchor-runtime-{token}.service"
+    delegated_slice = f"system-frontier{token}.slice"
+    delegated_parent = f"/system.slice/{delegated_slice}"
+    delegated_parent_path = Path("/sys/fs/cgroup") / delegated_parent.lstrip("/")
+    delegated_slice_path = Path("/etc/systemd/system") / delegated_slice
     outside_unit = f"frontier-deny-{token}.service"
     service_path = Path("/etc/systemd/system") / service
     anchor_service_path = Path("/etc/systemd/system") / anchor_service
@@ -1219,7 +1241,7 @@ def main():
             config_dir, state_dir, runtime_parent, run_template_path,
             service_path, rule_path, runtime_install_root, repo_path, venv_path, libexec,
             anchor_config_dir, anchor_state_dir, anchor_runtime_parent,
-            anchor_service_path,
+            anchor_service_path, delegated_slice_path,
         )
         collisions = [str(path) for path in reserved_paths if path.exists() or path.is_symlink()]
         if collisions:
@@ -1334,6 +1356,7 @@ def main():
             "launcher_path": str(launcher),
             "launcher_sha256": launcher_hash,
             "cgroup_root": "/sys/fs/cgroup",
+            "delegated_parent": delegated_parent,
             "systemctl": "/usr/bin/systemctl",
         }
         write(
@@ -1418,9 +1441,18 @@ def main():
         )
         write(service_path, service_source.encode(), 0o644, 0, 0)
         _register_owned_path(service_path, owned_paths)
-        template_source = (REPO / "systemd/frontier-run@.service").read_bytes()
-        write(run_template_path, template_source, 0o644, 0, 0)
+        template_source = (REPO / "systemd/frontier-run@.service").read_text(encoding="utf-8")
+        template_source = template_source.replace("Slice=system-frontierruntime.slice", f"Slice={delegated_slice}")
+        if f"Slice={delegated_slice}" not in template_source:
+            raise RuntimeError("run-unit template did not bind the isolated delegated slice")
+        write(run_template_path, template_source.encode(), 0o644, 0, 0)
         _register_owned_path(run_template_path, owned_paths)
+        slice_source = (
+            "[Unit]\n" + f"Description=FRONTIER isolated delegated runtime {token}\n"
+            + "[Slice]\nCPUAccounting=yes\nMemoryAccounting=yes\nTasksAccounting=yes\n"
+        ).encode()
+        write(delegated_slice_path, slice_source, 0o644, 0, 0)
+        _register_owned_path(delegated_slice_path, owned_paths)
 
         rule_source = (REPO / "polkit/50-frontier-tcb.rules").read_bytes()
         write(rule_path, rule_source, 0o644, 0, 0)
@@ -1430,6 +1462,33 @@ def main():
         run(["systemctl", "start", "polkit.service"], check=False)
         run(["systemctl", "daemon-reload"])
         run(["systemctl", "restart", "polkit.service"])
+        run(["systemctl", "start", delegated_slice])
+        started_units.append(delegated_slice)
+        parent_st = delegated_parent_path.lstat()
+        parent_procs = delegated_parent_path / "cgroup.procs"
+        procs_st = parent_procs.lstat()
+        if (
+            not stat.S_ISDIR(parent_st.st_mode) or stat.S_ISLNK(parent_st.st_mode)
+            or parent_st.st_uid != 0 or stat.S_IMODE(parent_st.st_mode) & 0o022
+            or not stat.S_ISREG(procs_st.st_mode) or stat.S_ISLNK(procs_st.st_mode)
+        ):
+            raise RuntimeError("delegated slice cgroup identity is unsafe")
+        os.chown(parent_procs, backend.pw_uid, backend.pw_gid)
+        os.chmod(parent_procs, 0o644)
+        procs_st = parent_procs.stat()
+        if (
+            procs_st.st_uid != backend.pw_uid or procs_st.st_gid != backend.pw_gid
+            or stat.S_IMODE(procs_st.st_mode) != 0o644
+            or parent_procs.read_text(encoding="ascii").strip()
+        ):
+            raise RuntimeError("delegated slice common-ancestor cgroup.procs delegation failed")
+        evidence["delegated_parent"] = {
+            "path": delegated_parent, "directory_uid": parent_st.st_uid,
+            "directory_mode": oct(stat.S_IMODE(parent_st.st_mode)),
+            "cgroup_procs_uid": procs_st.st_uid, "cgroup_procs_gid": procs_st.st_gid,
+            "cgroup_procs_mode": oct(stat.S_IMODE(procs_st.st_mode)),
+            "direct_processes": [], "status": "PASS",
+        }
         started_units.append(anchor_service)
         anchor_start = run(
             ["systemctl", "start", anchor_service], check=False, timeout=20
@@ -1672,6 +1731,7 @@ def main():
             SYSTEMD_RUN,
             "--quiet", "--wait", "--pipe", "--collect",
             f"--unit={backend_unit}",
+            f"--slice={delegated_slice}",
             "--uid=frontier-backend",
             "--gid=frontier-backend",
             "--property=Type=exec",
@@ -1797,6 +1857,13 @@ def main():
             or leaf_direct.get("errno") not in (errno.EACCES, errno.EPERM)
         ):
             raise RuntimeError("worker could write backend-owned init cgroup.procs: " + repr(leaf_direct))
+        leaf_kill = attack_result.get("leaf", {}).get("cgroup.kill")
+        if (
+            not isinstance(leaf_kill, dict)
+            or leaf_kill.get("status") != "DENIED"
+            or leaf_kill.get("errno") not in (errno.EACCES, errno.EPERM)
+        ):
+            raise RuntimeError("worker could write backend-owned init cgroup.kill: " + repr(leaf_kill))
 
         parent_procs = attack_result.get("delegated_parent", {}).get("cgroup.procs")
         if (
@@ -1815,7 +1882,7 @@ def main():
 
         proc_directory = attack_result.get("proc_fd", {}).get("directory", {})
         if proc_directory.get("status") == "OPENED":
-            for name in ("cgroup.procs",):
+            for name in ("cgroup.procs", "cgroup.kill"):
                 item = attack_result.get("proc_fd", {}).get(name)
                 if (
                     not isinstance(item, dict)
@@ -1836,7 +1903,7 @@ def main():
             if pidfd_result.get("errno") not in (errno.EACCES, errno.EPERM):
                 raise RuntimeError("pidfd_getfd failed with an unexpected errno: " + repr(pidfd_result))
         elif pidfd_result.get("status") == "FD_DUPLICATED":
-            for name in ("cgroup.procs",):
+            for name in ("cgroup.procs", "cgroup.kill"):
                 item = pidfd_result.get(name)
                 if (
                     not isinstance(item, dict)

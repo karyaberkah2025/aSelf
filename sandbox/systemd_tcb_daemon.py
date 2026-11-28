@@ -240,6 +240,7 @@ class SystemdTcbDaemon:
             launcher_path=config["launcher_path"],
             launcher_sha256=config["launcher_sha256"],
             cgroup_root=config.get("cgroup_root", "/sys/fs/cgroup"),
+            delegated_parent=config.get("delegated_parent", "/system.slice/system-frontierruntime.slice"),
             systemd_run=config.get("systemd_run", "/usr/bin/systemd-run"),
             systemctl=config.get("systemctl", "/usr/bin/systemctl"),
             wal_anchor=self.wal_anchor,

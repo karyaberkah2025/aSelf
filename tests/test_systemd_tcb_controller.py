@@ -15,6 +15,36 @@ from sandbox.systemd_tcb_controller import (
 from sandbox.execution_backend import SandboxLimits
 
 
+def test_delegated_parent_must_be_a_dedicated_system_slice():
+    valid = "/system.slice/system-frontierruntime.slice"
+    assert SystemdTcbController._validate_delegated_parent(valid) == valid
+    for invalid in (
+        "/system.slice",
+        "/system.slice/system.slice",
+        "/system.slice/system-frontier.slice/child.slice",
+        "/system.slice/../system-frontierruntime.slice",
+        "system.slice/system-frontierruntime.slice",
+    ):
+        with pytest.raises(ValueError):
+            SystemdTcbController._validate_delegated_parent(invalid)
+
+
+def test_policy_binding_targets_the_configured_delegated_slice():
+    controller = SimpleNamespace(
+        delegated_parent="/system.slice/system-frontierruntime.slice",
+        limits=SystemdTcbLimits(),
+        worker_uid=62002,
+        worker_gid=62002,
+        backend_uid=62001,
+        backend_gid=62001,
+        launcher_path=Path("/usr/libexec/frontier/frontier-clone3-launcher"),
+        launcher_sha256="a" * 64,
+    )
+    binding = SystemdTcbController.policy_binding(controller)
+    assert binding["systemd_unit_policy"]["Slice"] == "system-frontierruntime.slice"
+
+
+
 
 @pytest.mark.parametrize(
     "value",
@@ -420,7 +450,7 @@ def test_tcb_owns_resource_controls_at_unit_root_not_init_leaf(tmp_path):
         "Type": "exec",
         "Restart": "no",
         "User": "frontier-backend",
-        "Slice": "system.slice",
+        "Slice": "system-frontierruntime.slice",
         "Group": "frontier-backend",
         "Delegate": "yes",
         "DelegateSubgroup": "init",
@@ -487,7 +517,7 @@ def test_tcb_rejects_unit_root_limits_more_permissive_than_manifest(tmp_path):
     handle.identity.unit_name = "frontier-run@unit.service"
     handle.unit_policy = {
         "User": "frontier-backend",
-        "Slice": "system.slice",
+        "Slice": "system-frontierruntime.slice",
         "Group": "frontier-backend",
         "Delegate": "yes",
         "DelegateSubgroup": "init",
