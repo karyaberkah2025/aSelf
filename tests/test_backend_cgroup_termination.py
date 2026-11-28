@@ -18,7 +18,9 @@ def _fake_run(tmp_path: Path, *, events="populated 0\n", procs="", pids="0\n"):
     (leaf / "pids.current").write_text(pids, encoding="ascii")
     (leaf / "cgroup.kill").write_text("", encoding="ascii")
     os.chown(leaf / "cgroup.kill", os.getuid(), os.getgid())
-    os.chmod(leaf / "cgroup.kill", 0o200)
+    # Make the regular-file test double readable so the write can be asserted.
+    # Production cgroupfs permissions are tested separately by the runtime probe.
+    os.chmod(leaf / "cgroup.kill", 0o600)
     tcb_fd = os.open(leaf, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     backend_fd = os.dup(tcb_fd)
     os.set_inheritable(backend_fd, False)

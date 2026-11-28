@@ -1557,8 +1557,19 @@ class SystemdTcbController:
     ) -> tuple[StopRecoveryJournal, tuple[object, ...]]:
         """Revalidate durable start attribution before reusing an in-memory handle."""
         identity = handle.identity
+        start_intent_sha256 = getattr(handle, "start_intent_sha256", None)
+        controller_nonce = getattr(handle, "controller_nonce", None)
+        if (
+            type(start_intent_sha256) is not str
+            or _SHA256_RE.fullmatch(start_intent_sha256) is None
+            or type(controller_nonce) is not str
+            or _SHA256_RE.fullmatch(controller_nonce) is None
+        ):
+            raise TcbBlocked(
+                "in-memory pending handle lacks a valid durable start-intent digest/nonce"
+            )
         _intent_record, start_body = self._verify_start_intent_for_identity(
-            identity, handle.start_intent_sha256, handle.controller_nonce
+            identity, start_intent_sha256, controller_nonce
         )
         journal = self._stop_journal(identity.run_id)
         _head, entries = journal.verify()
@@ -1599,7 +1610,7 @@ class SystemdTcbController:
             raise TcbBlocked("configured delegated parent cgroup is not a real directory")
         self._verify_delegated_parent_contract()
 
-        recovered: list[dict[str, str]] = {}
+        recovered: list[dict[str, str]] = []
         systemd_roots: dict[str, Path] = {}
         for path in sorted(delegated_parent.iterdir()):
             match = re.fullmatch(
