@@ -71,6 +71,40 @@ def _diagnostic_cgroup_paths(
     return expected_root, expected_leaf
 
 
+def _bind_run_template_to_delegated_slice(
+    template_source: str, delegated_slice: str
+) -> str:
+    """Bind both the unit Slice and its worker leaf path to one isolated slice."""
+    if type(template_source) is not str:
+        raise TypeError("run-unit template source must be a string")
+    if type(delegated_slice) is not str or re.fullmatch(
+        r"system-frontier[0-9a-f]{10}[.]slice", delegated_slice, re.ASCII
+    ) is None:
+        raise ValueError("delegated slice name is not a canonical probe slice")
+    replacements = (
+        (
+            "Slice=system-frontierruntime.slice",
+            f"Slice={delegated_slice}",
+        ),
+        (
+            "/sys/fs/cgroup/system.slice/system-frontierruntime.slice/",
+            f"/sys/fs/cgroup/system.slice/{delegated_slice}/",
+        ),
+    )
+    for old, new in replacements:
+        if template_source.count(old) != 1:
+            raise RuntimeError(
+                "run-unit template must contain exactly one canonical slice binding"
+            )
+        template_source = template_source.replace(old, new, 1)
+    if (
+        "system-frontierruntime.slice" in template_source
+        or f"/sys/fs/cgroup/system.slice/{delegated_slice}/%n/init" not in template_source
+    ):
+        raise RuntimeError("run-unit template slice and worker leaf paths diverged")
+    return template_source
+
+
 def run(argv, *, check=True, timeout=30, env=None):
     result = subprocess.run(
         argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -1486,11 +1520,9 @@ def main():
         write(service_path, service_source.encode(), 0o644, 0, 0)
         _register_owned_path(service_path, owned_paths)
         template_source = (REPO / "systemd/frontier-run@.service").read_text(encoding="utf-8")
-        template_source = template_source.replace(
-            "Slice=system-frontierruntime.slice", f"Slice={delegated_slice}"
+        template_source = _bind_run_template_to_delegated_slice(
+            template_source, delegated_slice
         )
-        if f"Slice={delegated_slice}" not in template_source:
-            raise RuntimeError("run-unit template did not bind the isolated delegated slice")
         write(run_template_path, template_source.encode(), 0o644, 0, 0)
         _register_owned_path(run_template_path, owned_paths)
 
