@@ -1144,9 +1144,9 @@ class SystemdTcbController:
     ) -> dict[str, object]:
         """Collect best-effort diagnostic evidence from the pinned delegated leaf.
 
-        Individual cgroup control files are read independently because not every
-        controller file is necessarily exposed in DelegateSubgroup=init. Missing
-        pids.current must not discard an otherwise readable cgroup.procs list.
+        Individual cgroup control files are read independently because the
+        backend-owned init worker leaf is distinct from systemd's keeper subgroup.
+        Missing pids.current must not discard an otherwise readable cgroup.procs list.
         This snapshot is diagnostic only and never participates in cleanup proof.
         """
         result: dict[str, object] = {
