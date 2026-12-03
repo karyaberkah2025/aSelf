@@ -5,7 +5,7 @@ import pytest
 from sandbox.cgroup_finalization import PinnedCgroupEntry
 
 
-def test_pinned_cgroup_entry_proves_removal_from_original_parent(tmp_path):
+def test_pinned_cgroup_entry_does_not_claim_removal_on_parent_entry_absence(tmp_path):
     parent = tmp_path / "parent"
     parent.mkdir()
     root = parent / "frontier-run-a"
@@ -14,6 +14,7 @@ def test_pinned_cgroup_entry_proves_removal_from_original_parent(tmp_path):
     try:
         before = pin.observe_removal()
         assert not before.entry_removed
+        assert not before.entry_missing_from_parent
         assert not before.proves_kernel_subtree_removal
 
         root.rmdir()
@@ -21,14 +22,15 @@ def test_pinned_cgroup_entry_proves_removal_from_original_parent(tmp_path):
         assert after.parent_identity_matches
         assert after.root_identity_matches
         assert after.original_entry_was_verified
-        assert after.entry_removed
+        assert after.entry_missing_from_parent
+        assert not after.entry_removed
         assert not after.replacement_detected
-        assert after.proves_kernel_subtree_removal
+        assert not after.proves_kernel_subtree_removal
     finally:
         pin.close()
 
 
-def test_pinned_cgroup_entry_rejects_replacement_at_same_name(tmp_path):
+def test_pinned_cgroup_entry_detects_replacement_at_same_name(tmp_path):
     parent = tmp_path / "parent"
     parent.mkdir()
     root = parent / "frontier-run-b"
@@ -39,7 +41,33 @@ def test_pinned_cgroup_entry_rejects_replacement_at_same_name(tmp_path):
         root.mkdir()
         after = pin.observe_removal()
         assert not after.entry_removed
+        assert not after.entry_missing_from_parent
         assert after.replacement_detected
+        assert not after.proves_kernel_subtree_removal
+    finally:
+        pin.close()
+
+
+def test_pinned_cgroup_entry_treats_sibling_move_as_indeterminate(tmp_path):
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    root = parent / "frontier-run-c"
+    root.mkdir()
+    pin = PinnedCgroupEntry.open(parent, root.name)
+    try:
+        moved = sibling / root.name
+        root.rename(moved)
+
+        after = pin.observe_removal()
+        assert after.parent_identity_matches
+        assert after.root_identity_matches
+        assert after.original_entry_was_verified
+        assert after.entry_missing_from_parent
+        assert not after.entry_removed
+        assert not after.replacement_detected
+        assert moved.is_dir()
         assert not after.proves_kernel_subtree_removal
     finally:
         pin.close()
@@ -48,7 +76,7 @@ def test_pinned_cgroup_entry_rejects_replacement_at_same_name(tmp_path):
 def test_pinned_cgroup_entry_is_bound_to_original_parent_even_if_path_replaced(tmp_path):
     parent = tmp_path / "parent"
     parent.mkdir()
-    root = parent / "frontier-run-c"
+    root = parent / "frontier-run-d"
     root.mkdir()
     pin = PinnedCgroupEntry.open(parent, root.name)
     try:

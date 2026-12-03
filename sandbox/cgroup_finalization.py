@@ -3,6 +3,8 @@
 The proof is deliberately based on a directory entry that was verified before
 stop and then checked through the same pinned parent dirfd after stop. It does
 not infer deletion from a pathname lookup in a freshly resolved hierarchy.
+A missing name in the pinned parent is indeterminate: the directory may have
+been removed or moved to another parent while its pinned FD remains valid.
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ class CgroupRemovalObservation:
     original_entry_was_verified: bool
     entry_removed: bool
     replacement_detected: bool
+    entry_missing_from_parent: bool = False
 
     @property
     def proves_kernel_subtree_removal(self) -> bool:
@@ -37,6 +40,7 @@ class CgroupRemovalObservation:
             and self.original_entry_was_verified
             and self.entry_removed
             and not self.replacement_detected
+            and not self.entry_missing_from_parent
         )
 
 
@@ -44,8 +48,9 @@ class PinnedCgroupEntry:
     """Pin both the cgroup directory and its parent/name relationship.
 
     Open this before starting the run. Keep it alive until finalization. A
-    successful cgroup-v2 directory removal is only accepted when the exact
-    pre-verified entry is absent from the same pinned parent directory.
+    missing name in the pinned parent is not proof of subtree removal: the
+    original directory may have been moved to another parent. The caller must
+    obtain independent evidence before claiming removal.
     """
 
     def __init__(
@@ -123,12 +128,16 @@ class PinnedCgroupEntry:
         try:
             current = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
         except FileNotFoundError:
+            # The pinned FD remains valid after both rename and unlink. A miss
+            # from this parent therefore cannot distinguish migration from
+            # deletion and must never be promoted to positive removal proof.
             return CgroupRemovalObservation(
                 parent_identity_matches=parent_matches,
                 root_identity_matches=root_matches,
                 original_entry_was_verified=True,
-                entry_removed=True,
+                entry_removed=False,
                 replacement_detected=False,
+                entry_missing_from_parent=True,
             )
         except OSError:
             return CgroupRemovalObservation(
