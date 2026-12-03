@@ -1,7 +1,7 @@
 # Qwen review adjudication — 3 December 2026
 
 **Repository:** `karyaberkah2025/aSelf`  
-**Adjudicated baseline:** `main` at `7c28768feb5db36cab952e3852c748a2f185cdd9`  
+**Adjudicated baseline before this patch:** `main` at `7c28768feb5db36cab952e3852c748a2f185cdd9`  
 **Review scope:** the three findings supplied in the owner message.  
 **Evidence class:** SOURCE_INSPECTED. The regression test changes below are committed but were not executed in a repository runtime.
 
@@ -43,9 +43,13 @@ The Qwen assertion that DIRECT necessarily means those properties cannot be blan
 
 ## Branch-selection decision
 
-`integration/green-baseline-run257-2026-11-28` is the selected reference path: its tree matches the current `main` tree except for its root `README.md`. That baseline is documented as source commit `b9ec88f27aa6a6fde8582061c8364137eac70af8`, with Run #257 evidence of 824 passed and 1 deselected. The README has been copied to `main`; no bulk merge from the later consolidation candidates was performed.
+At pre-change `main` HEAD `7c28768feb5db36cab952e3852c748a2f185cdd9`, `integration/green-baseline-run257-2026-11-28` had an identical tree except for its root `README.md`. That README and the documented baseline record were copied to `main`; no bulk merge from the later consolidation candidates was performed.
 
-The later mainline-consolidation candidate contains workflow files contrary to the repository contribution policy and is explicitly excluded by the existing integration evidence because later runs #330–#332 failed their TCB runtime probe. It is not promoted as a whole.
+The selected baseline is documented as source commit `b9ec88f27aa6a6fde8582061c8364137eac70af8`, with Run #257 evidence of 824 passed and 1 deselected. The evidence is scoped to that exact snapshot, not to later source changes.
+
+The later mainline-consolidation candidate contains workflow files contrary to the repository contribution policy and is excluded by the existing integration evidence because later runs #330–#332 failed their TCB runtime probe. It is not promoted as a whole.
+
+**Branch pruning is not complete.** The connected GitHub interface used for this work exposes branch listing and ref updates, but no branch-delete operation. The repository currently still has 11 non-main branch refs. No claim is made that the repository is already reduced to one branch.
 
 ## Validation and remaining limits
 
@@ -54,4 +58,5 @@ The later mainline-consolidation candidate contains workflow files contrary to t
 - Tests executed in this change: **NOT_RUN**.
 - GitHub Actions triggered: **No**; the repository contribution policy prohibits it during this phase.
 - Linux/systemd runtime validation: **NOT_RUN**.
+- Remaining non-main branch refs deleted: **No; deletion operation unavailable through the connected interface**.
 - Production security acceptance: **NOT_GRANTED**.
