@@ -47,9 +47,15 @@ At pre-change `main` HEAD `7c28768feb5db36cab952e3852c748a2f185cdd9`, `integrati
 
 The selected baseline is documented as source commit `b9ec88f27aa6a6fde8582061c8364137eac70af8`, with Run #257 evidence of 824 passed and 1 deselected. The evidence is scoped to that exact snapshot, not to later source changes.
 
+On 3 December 2026, `main` received explicit merge commit `95900a4b8f69c98444a9a75a0ea1e9ee5cd670b7`, whose second parent is the selected green-baseline branch head `833cc8fdd8e8eb407de46d17204e59bf3298d68c`. The merge preserved the then-current `main` tree: it did not reintroduce superseded handoff documents or revert the later fail-closed RT2-02 patch. This records baseline ancestry; it does not extend Run #257's test evidence to later changes.
+
 The later mainline-consolidation candidate contains workflow files contrary to the repository contribution policy and is excluded by the existing integration evidence because later runs #330–#332 failed their TCB runtime probe. It is not promoted as a whole.
 
 **Branch pruning is not complete.** The connected GitHub interface used for this work exposes branch listing and ref updates, but no branch-delete operation. The repository currently still has 11 non-main branch refs. No claim is made that the repository is already reduced to one branch.
+
+## Repository cleanup — 3 December 2026
+
+Twelve superseded handoff/status/index Markdown files were removed from `main`. Core governance, architecture, security, baseline evidence, source provenance, and current Qwen adjudication documents were retained. The remaining Markdown inventory still includes historical technical evidence and research references; no claim is made that every historical note is required.
 
 ## Validation and remaining limits
 
