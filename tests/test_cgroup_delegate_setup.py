@@ -53,7 +53,7 @@ def test_refuses_foreign_owned_cgroup_kill(tmp_path):
     cgroup.mkdir()
     (cgroup / "cgroup.type").write_text("domain\n", encoding="ascii")
     (cgroup / "cgroup.kill").write_text("", encoding="ascii")
-    os.chmod(cgroup / "cgroup.kill", 0o000)
+    os.chmod(cgroup / "cgroup.kill", 0o202)
     directory_fd = os.open(cgroup, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         with pytest.raises(PermissionError, match="private backend-owned"):
